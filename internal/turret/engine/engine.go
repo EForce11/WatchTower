@@ -167,11 +167,61 @@ func (e *Engine) initFirewall() error {
 		return fmt.Errorf("engine: set allow list: %w", err)
 	}
 	// bans.json is authoritative once it exists; without it (first run or
-	// lost state) whatever Ensure imported from the kernel is kept.
-	if haveState {
-		return e.replaceFromStore(now)
+	// lost state) what Ensure found in the kernel becomes the state.
+	if !haveState && !e.importKernel() {
+		return nil
 	}
-	return nil
+	err = e.replaceFromStore(now)
+	if errors.Is(err, nft.ErrTooLarge) {
+		// The records stay in bans.json. Not starting would protect even less.
+		e.d.Log.Error("not all bans are enforced", "err", err)
+		return nil
+	}
+	return err
+}
+
+// importKernel records and saves the bans and rate limits Ensure found in the
+// kernel, except on addresses that are protected now, and reports whether
+// there were any. The firewall must be brought in line afterwards.
+func (e *Engine) importKernel() bool {
+	found := e.d.FW.Imported()
+	if len(found) == 0 {
+		return false
+	}
+	for _, ent := range found {
+		var exp int64
+		if ent.Kind != nft.KindPerm {
+			exp = ceilUnix(ent.Deadline)
+		}
+		for _, p := range e.unprotected(ent.Prefix, ent.Kind) {
+			e.store.put(recKey{p, ent.Kind}, exp)
+		}
+	}
+	e.d.Log.Warn("no bans.json: imported the bans and rate limits found in the kernel", "found", len(found), "records", len(e.store.recs))
+	if err := e.save(); err != nil {
+		// Without bans.json the next start imports them again.
+		e.d.Log.Error("persist ban state", "err", err)
+	}
+	return true
+}
+
+// unprotected returns the parts of p that overlap no protected range, and logs
+// the others. The kernel merges neighboring bans, so dropping all of p could
+// lift bans that have nothing to do with the protected address.
+func (e *Engine) unprotected(p netip.Prefix, k nft.Kind) []netip.Prefix {
+	hit, bad := e.prot.Load().Overlaps(p)
+	if !bad {
+		return []netip.Prefix{p}
+	}
+	if hit.Bits() <= p.Bits() { // all of p is protected
+		e.d.Log.Warn("ban found in the kernel not imported: the address is protected", "kind", k.String(), "prefix", p.String(), "protected", hit.String())
+		return nil
+	}
+	b := p.Addr().AsSlice()
+	b[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+	upper, _ := netip.AddrFromSlice(b)
+	return append(e.unprotected(netip.PrefixFrom(p.Addr(), p.Bits()+1), k),
+		e.unprotected(netip.PrefixFrom(upper, p.Bits()+1), k)...)
 }
 
 // fillDefaults installs production implementations for unset optional deps.
@@ -468,7 +518,7 @@ func (e *Engine) netAction(c *cmd) outcome {
 			return refused("target %s overlaps protected range %s", prefix, hit)
 		}
 	}
-	if c.action == synapsev1.Action_ACTION_UNBAN && e.store.hasPerm(prefix) && c.origin != safety.OriginAdmin {
+	if c.action == synapsev1.Action_ACTION_UNBAN && e.store.onlyPerm(prefix) && c.origin != safety.OriginAdmin {
 		return refused("permanent ban requires admin to lift")
 	}
 	if o, ok := e.commit(c); !ok {
@@ -481,7 +531,10 @@ func (e *Engine) netAction(c *cmd) outcome {
 }
 
 func expiryUnix(now time.Time, ttl time.Duration) int64 {
-	t := now.Add(ttl)
+	return ceilUnix(now.Add(ttl))
+}
+
+func ceilUnix(t time.Time) int64 {
 	exp := t.Unix()
 	if t.Nanosecond() > 0 {
 		exp++ // round up: never shorten
