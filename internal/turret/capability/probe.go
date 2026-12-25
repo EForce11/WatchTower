@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -123,7 +124,7 @@ func probeNFT(installed func()) error { return withProbeTable(nil, installed) }
 
 func probeFlood(installed func()) error {
 	if err := withProbeTable(addFloodRules, installed); err != nil {
-		return fmt.Errorf("probing dynamic set, limit, ct state and ct count rules: %w", err)
+		return fmt.Errorf("probing dynamic set, limit, ct state, ct status and ct count rules: %w", err)
 	}
 	return nil
 }
@@ -205,14 +206,21 @@ func addFloodRules(c *nftables.Conn, t *nftables.Table) {
 	_ = c.AddSet(rate, nil)
 	_ = c.AddSet(conn, nil)
 	ch := c.AddChain(&nftables.Chain{Name: "probe", Table: t})
-	meter := func(set *nftables.Set, op uint32, e expr.Any) {
-		c.AddRule(&nftables.Rule{Table: t, Chain: ch, Exprs: []expr.Any{
-			&expr.Ct{Key: expr.CtKeySTATE, Register: 1}, // ct state new
-			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: make([]byte, 4)},
+	ct := func(key expr.CtKey, bit uint32) []expr.Any {
+		return []expr.Any{
+			&expr.Ct{Key: key, Register: 1},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(bit), Xor: make([]byte, 4)},
 			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+		}
+	}
+	const ipsDstNAT = 1 << 5 // IPS_DST_NAT, linux/netfilter/nf_conntrack_common.h
+	meter := func(set *nftables.Set, op uint32, e expr.Any) {
+		c.AddRule(&nftables.Rule{Table: t, Chain: ch, Exprs: append(slices.Concat(
+			ct(expr.CtKeySTATE, expr.CtStateBitNEW), // ct state new
+			ct(expr.CtKeySTATUS, ipsDstNAT)),        // ct status dnat
 			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4}, // ip saddr
 			&expr.Dynset{SrcRegKey: 1, SetName: set.Name, SetID: set.ID, Operation: op, Exprs: []expr.Any{e}},
-		}})
+		)})
 	}
 	meter(rate, unix.NFT_DYNSET_OP_UPDATE,
 		&expr.Limit{Type: expr.LimitTypePkts, Rate: 1, Unit: expr.LimitTimeSecond, Burst: 1, Over: true})

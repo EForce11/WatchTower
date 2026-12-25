@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -682,17 +683,20 @@ func TestPacketMeterIgnoresEstablished(t *testing.T) {
 	eachFamily(t, func(t *testing.T, fam *family) {
 		p := newPeer(t)
 		c := newContainer(t, p)
+		direct := func(_ *testing.T, _ string, _ uint16, addr string) string { return addr }
 		for _, at := range []struct {
 			chain string
 			ns    *peer
 			ip    string
-		}{{"input", nil, fam.server}, {"forward", c, fam.container}} {
+			via   func(t *testing.T, network string, port uint16, to string) string
+		}{{"input", nil, fam.server, direct}, {"forward", c, fam.container, publish}} {
 			t.Run(at.chain, func(t *testing.T) {
 				pol := lowPolicy(config.FloodEnforce)
 				pol.BlockFor = time.Minute // an offender would still be listed at the end
 				fw := floodFW(t, pol)
 				for network, addr := range map[string]string{
-					"tcp": echoIn(t, at.ns, at.ip), "udp": udpIn(t, at.ns, at.ip, true),
+					"tcp": at.via(t, "tcp", 8080, echoIn(t, at.ns, at.ip)),
+					"udp": at.via(t, "udp", 8080, udpIn(t, at.ns, at.ip, true)),
 				} {
 					conn := mustOpen(t, p, network, fam.host, addr)
 					before, start := rxPackets(t), time.Now()
@@ -705,7 +709,7 @@ func TestPacketMeterIgnoresEstablished(t *testing.T) {
 					mustHaveNoOffenders(t, fw)
 				}
 				// Control: the same number of packets that nobody answers.
-				udpBurst(t, p, messages, fam.host, udpIn(t, at.ns, at.ip, false))
+				udpBurst(t, p, messages, fam.host, at.via(t, "udp", 8081, udpIn(t, at.ns, at.ip, false)))
 				mustOffend(t, fw, MeterPkt, fam.host)
 			})
 		}
@@ -881,24 +885,33 @@ func newContainer(t *testing.T, p *peer) *peer {
 	return c
 }
 
-// dnatToContainer publishes to as A:8080, like a container runtime would, in a
-// table of its own.
-func dnatToContainer(t *testing.T, to netip.AddrPort) {
+// publish makes the container address to reachable at a port of A, like a
+// container runtime would, in a table of its own. It returns the published
+// address.
+func publish(t *testing.T, network string, port uint16, to string) string {
 	t.Helper()
+	dst := netip.MustParseAddrPort(to)
+	family, server := byte(unix.NFPROTO_IPV4), families[0].server
+	if dst.Addr().Is6() {
+		family, server = unix.NFPROTO_IPV6, families[1].server
+	}
+	proto := map[string]byte{"tcp": unix.IPPROTO_TCP, "udp": unix.IPPROTO_UDP}[network]
 	c := newConn(t)
 	tab := c.AddTable(inetTable("testnat"))
 	ch := c.AddChain(&nftables.Chain{Name: "prerouting", Table: tab, Type: nftables.ChainTypeNAT,
 		Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityNATDest})
 	c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: []expr.Any{
 		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{family}},
+		&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
 		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{8080 >> 8, 8080 & 0xff}},
-		&expr.Immediate{Register: 1, Data: to.Addr().AsSlice()},
-		&expr.Immediate{Register: 2, Data: []byte{byte(to.Port() >> 8), byte(to.Port())}},
-		&expr.NAT{Type: expr.NATTypeDestNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1, RegProtoMin: 2, Specified: true},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+		&expr.Immediate{Register: 1, Data: dst.Addr().AsSlice()},
+		&expr.Immediate{Register: 2, Data: binaryutil.BigEndian.PutUint16(dst.Port())},
+		&expr.NAT{Type: expr.NATTypeDestNAT, Family: uint32(family), RegAddrMin: 1, RegProtoMin: 2, Specified: true},
 	}})
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
@@ -906,15 +919,15 @@ func dnatToContainer(t *testing.T, to netip.AddrPort) {
 	t.Cleanup(func() {
 		cc := newConn(t)
 		cc.DelTable(inetTable("testnat"))
-		_ = cc.Flush()
+		_ = cc.Flush() // an earlier cleanup may have deleted it
 	})
+	return netip.AddrPortFrom(netip.MustParseAddr(server), port).String()
 }
 
 func TestForwardChainCoversDNAT(t *testing.T) {
 	p := newPeer(t)
 	c := newContainer(t, p)
-	dnatToContainer(t, netip.MustParseAddrPort(echoIn(t, c, "10.98.0.2")))
-	const published = "10.99.0.1:8080"
+	published := publish(t, "tcp", 8080, echoIn(t, c, "10.98.0.2"))
 	mustReachFrom(t, p, bHost, published)
 
 	fw := floodFW(t, lowPolicy(config.FloodEnforce))
@@ -957,8 +970,7 @@ func TestForwardChainIPv6(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustSynBurst(t, p, "fd99::2", addr)
-	mustOffend(t, fw, MeterSYN, "fd99::2")
-	mustBeBlockedFrom(t, p, "fd99::2", addr)
+	mustHaveNoOffenders(t, fw) // reached without DNAT: not metered
 	if err := fw.Add(KindRateLimit, mp("fd99::3/128"), time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -969,4 +981,144 @@ func TestForwardChainIPv6(t *testing.T) {
 	if n := answers(echo); n < 1 || n > 7 {
 		t.Fatalf("%d of 20 probes answered through the forward chain, want about 4", n)
 	}
+}
+
+// strictPolicy enforces limits that every test below exceeds, with blocks that
+// outlast it.
+func strictPolicy() FloodPolicy {
+	pol := lowPolicy(config.FloodEnforce)
+	pol.ConnLimit = 10
+	pol.BlockFor = time.Minute
+	return pol
+}
+
+// A container that opens many connections, like a torrent client, must not be
+// cut off from the network.
+func TestOutboundContainerTrafficIsNotMetered(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		c := newContainer(t, p)
+		addr := echoIn(t, p, fam.host)
+		pol := strictPolicy()
+		fw := floodFW(t, pol)
+
+		held := make([]net.Conn, 0, 3*pol.ConnLimit)
+		for range cap(held) {
+			held = append(held, mustOpen(t, c, "tcp", fam.container, addr))
+		}
+		mustSynBurst(t, c, fam.container, addr)
+		udpBurst(t, c, 1000, fam.container, udpIn(t, p, fam.host, false))
+		mustHaveNoOffenders(t, fw)
+		for _, set := range []string{"fgsyn", "fgpkt", "fgconn"} {
+			if hasStart(t, set+fam.suffix, netip.MustParseAddr(fam.container)) {
+				t.Errorf("outbound traffic was metered in %s", set)
+			}
+		}
+
+		// Nothing is dropped, on old and on new connections.
+		for _, h := range held {
+			pingPong(t, h, 1)
+		}
+		mustReachFrom(t, c, fam.container, addr)
+		var sink net.PacketConn
+		if err := p.in(func() (err error) {
+			sink, err = net.ListenPacket("udp", net.JoinHostPort(fam.host, "0"))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+		udpBurst(t, c, 50, fam.container, sink.LocalAddr().String())
+		received(t, sink, 50)
+	})
+}
+
+// The same rates from outside toward a published port are listed and dropped.
+func TestPublishedPortIsMetered(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		c := newContainer(t, p)
+		published := publish(t, "tcp", 8080, echoIn(t, c, fam.container))
+		silent := publish(t, "udp", 8081, udpIn(t, c, fam.container, false))
+		pol := strictPolicy()
+		for _, tc := range []struct {
+			meter Meter
+			flood func(t *testing.T)
+		}{
+			{MeterSYN, func(t *testing.T) { mustSynBurst(t, p, fam.host, published) }},
+			{MeterPkt, func(t *testing.T) { udpBurst(t, p, 1000, fam.host, silent) }},
+			{MeterConn, func(t *testing.T) {
+				for range pol.ConnLimit {
+					mustOpen(t, p, "tcp", fam.host, published)
+				}
+			}},
+		} {
+			t.Run(string(tc.meter), func(t *testing.T) {
+				fw := floodFW(t, pol)
+				mustReachFrom(t, p, fam.other, published)
+				mustHaveNoOffenders(t, fw)
+				tc.flood(t)
+				mustBeBlockedFrom(t, p, fam.host, published) // one connection more
+				mustOffend(t, fw, tc.meter, fam.host)
+				mustReachFrom(t, p, fam.other, published)
+				if isOffender(t, fw, tc.meter, fam.other) {
+					t.Fatal("the bystander is listed")
+				}
+			})
+		}
+	})
+}
+
+// The offenders sets are shared by both chains.
+func TestOffenderListedThroughInput(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		c := newContainer(t, p)
+		host, outside := echoIn(t, nil, fam.server), echoIn(t, p, fam.other)
+		published := publish(t, "tcp", 8080, echoIn(t, c, fam.container))
+		fw := floodFW(t, strictPolicy())
+
+		mustSynBurst(t, p, fam.host, host)
+		mustOffend(t, fw, MeterSYN, fam.host)
+		mustBeBlockedFrom(t, p, fam.host, published)
+		mustReachFrom(t, p, fam.other, published)
+
+		mustSynBurst(t, c, fam.container, host)
+		mustOffend(t, fw, MeterSYN, fam.container)
+		mustBeBlockedFrom(t, c, fam.container, host)
+		mustReachFrom(t, c, fam.container, outside)
+		// Its answers on a published port belong to a DNAT-ed connection.
+		mustBeBlockedFrom(t, p, fam.other, published)
+	})
+}
+
+// Bans are not limited to published ports.
+func TestBanCoversAllForwardedTraffic(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		c := newContainer(t, p)
+		outside, direct := echoIn(t, p, fam.host), echoIn(t, c, fam.container)
+		published := publish(t, "tcp", 8080, direct)
+		fw := floodFW(t, lowPolicy(config.FloodEnforce))
+		containerPfx := netip.PrefixFrom(netip.MustParseAddr(fam.container), fam.hostPfx.Bits())
+		for _, ban := range []netip.Prefix{fam.hostPfx, containerPfx} {
+			t.Run(ban.String(), func(t *testing.T) {
+				reach := func(check func(*testing.T, *peer, string, string)) {
+					t.Helper()
+					check(t, c, fam.container, outside)
+					check(t, p, fam.host, published)
+					check(t, p, fam.host, direct)
+				}
+				reach(mustReachFrom)
+				if err := fw.Add(KindBan, ban, time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				reach(mustBeBlockedFrom)
+				if err := fw.Remove(ban); err != nil {
+					t.Fatal(err)
+				}
+				reach(mustReachFrom)
+			})
+		}
+	})
 }

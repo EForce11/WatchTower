@@ -357,9 +357,9 @@ func wantSets(p FloodPolicy) []wantSet {
 	return out
 }
 
-// wantRules is the rule list of both chains for policy p, as describeRule
-// renders it: the §3.4.2 text with the address family check first.
-func wantRules(p FloodPolicy) []string {
+// wantRules is the rule list of the chain for policy p, as describeRule renders
+// it: the §3.4.2 text with the address family check first.
+func wantRules(p FloodPolicy, chain string) []string {
 	out := []string{
 		"ip saddr @allow4 accept", "ip6 saddr @allow6 accept",
 		"ip saddr @perm4 drop", "ip6 saddr @perm6 drop",
@@ -374,16 +374,22 @@ func wantRules(p FloodPolicy) []string {
 	if p.Mode == config.FloodOff {
 		return out
 	}
+	published := "" // the forward chain meters and blocks only DNAT-ed connections
+	if chain == "forward" {
+		published = "ct status&32!=0 "
+	}
 	for _, f := range []struct{ a, n string }{{"ip saddr", "4"}, {"ip6 saddr", "6"}} {
 		over := func(rate, burst uint32) string {
 			return fmt.Sprintf("{ %s limit rate over %d/1s burst %d }", f.a, rate, burst)
 		}
 		out = append(out,
-			"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
-			"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }",
-			fmt.Sprintf("ct state&8!=0 %s @offconn%s inverted limit rate 250/1s burst 250 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.a, f.n, f.n, f.a, p.ConnLimit, f.n, f.a))
+			published+"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
+			published+"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }",
+			published+fmt.Sprintf("ct state&8!=0 %s @offconn%s inverted limit rate 250/1s burst 250 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.a, f.n, f.n, f.a, p.ConnLimit, f.n, f.a))
 		if p.Mode == config.FloodEnforce {
-			out = append(out, f.a+" @offsyn"+f.n+" drop", f.a+" @offpkt"+f.n+" drop", f.a+" @offconn"+f.n+" drop")
+			for _, set := range []string{"offsyn", "offpkt", "offconn"} {
+				out = append(out, published+f.a+" @"+set+f.n+" drop")
+			}
 		}
 	}
 	return out
@@ -429,8 +435,11 @@ func describeLoad(e expr.Any, reg string, family byte) string {
 	case *expr.Meta:
 		return map[expr.MetaKey]string{expr.MetaKeyNFPROTO: "nfproto", expr.MetaKeyL4PROTO: "l4proto"}[x.Key]
 	case *expr.Ct:
-		if x.Key == expr.CtKeySTATE {
+		switch x.Key {
+		case expr.CtKeySTATE:
 			return "ct state"
+		case expr.CtKeySTATUS:
+			return "ct status"
 		}
 	case *expr.Payload:
 		switch loc := [3]uint32{uint32(x.Base), x.Offset, x.Len}; {
@@ -505,7 +514,7 @@ func assertLayout(t *testing.T, p FloodPolicy) {
 	assertSets(t, c, p)
 	assertChains(t, c)
 	for _, chain := range []string{"input", "forward"} {
-		if got, want := kernelRules(t, chain), wantRules(p); !slices.Equal(got, want) {
+		if got, want := kernelRules(t, chain), wantRules(p, chain); !slices.Equal(got, want) {
 			t.Errorf("chain %s:\n%s\nwant:\n%s", chain, strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 	}
@@ -695,6 +704,41 @@ func TestEnsureReplacesV040TableAtomically(t *testing.T) {
 			old.mustBeListed(t)
 		})
 	}
+}
+
+// An earlier layout had the rules of the input chain in the forward chain too.
+func TestEnsureReplacesTableThatMetersAllForwardedTraffic(t *testing.T) {
+	peer := newPeer(t)
+	addr, addr6 := listenA(t), echoIn(t, nil, "fd99::1")
+	p := auditPolicy()
+	p.Mode = config.FloodEnforce
+	fw := newFWWith(t, p)
+	if err := fw.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	old := seedOldTable(t, fw)
+	_ = fw.Close()
+	c := newConn(t)
+	tab := inetTable(TableName)
+	rules, err := c.GetRules(tab, &nftables.Chain{Name: "input"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := &nftables.Chain{Name: "forward", Table: tab}
+	c.FlushChain(forward)
+	for _, r := range rules {
+		c.AddRule(&nftables.Rule{Table: tab, Chain: forward, Exprs: r.Exprs})
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	gen := rulesetGen(t)
+	restartedWith(t, p)
+	if got := rulesetGen(t) - gen; got != 1 {
+		t.Errorf("Ensure took %d transactions, want 1", got)
+	}
+	assertLayout(t, p)
+	old.mustBeEnforced(t, peer, addr, addr6)
 }
 
 func TestEnsureKeepsTableWhenPolicyUnchanged(t *testing.T) {
@@ -1205,7 +1249,7 @@ func testTamperedRule(t *testing.T, chain string) {
 		t.Fatal(err)
 	}
 	// Sanity: the tampered table has the same rule/set/verdict shape.
-	if rs, _ := newConn(t).GetRules(tab, ch); len(rs) != len(wantRules(auditPolicy())) {
+	if rs, _ := newConn(t).GetRules(tab, ch); len(rs) != len(wantRules(auditPolicy(), chain)) {
 		t.Fatalf("setup: %d rules", len(rs))
 	}
 	if err := fw.Ensure(); err != nil {
