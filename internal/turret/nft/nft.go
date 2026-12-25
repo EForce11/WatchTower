@@ -47,9 +47,14 @@ var maxExpiryWait = time.Minute
 // writes into a timed set, is kept: as long as the longest automatic ban.
 const maxUntimed = 7 * 24 * time.Hour
 
+// clockSlack is how far the clock may go back before timed sets are written
+// again. It is well below expiryMargin, so that no ban ends early.
+const clockSlack = time.Second
+
 type nftFW struct {
-	layout layout // immutable, like now and log
+	layout layout // immutable, like now, mono and log
 	now    func() time.Time
+	mono   func() time.Duration // a clock that is never set, and stops during suspend
 	log    *slog.Logger
 
 	// The sets are always written so that they fit: removing a record, by command
@@ -64,6 +69,8 @@ type nftFW struct {
 	//	          not; nil: read them from the kernel      Reinstall, or read back
 	//	left      the part of recs that was not written    every rewrite of a set, for    a rewrite that writes all of the set;
 	//	          to the kernel                            lack of room or while stale    unknown (nil) after a lost answer
+	//	written   per set: wall clock minus mono when     every write or read of a set   -
+	//	          its kernel timeouts were computed
 	//	stale     the kernel's allow list may be old, so   a failed SetAllow, a lost      a successful SetAllow or Reinstall
 	//	          what is in left must stay out            answer of Reinstall
 	//	merged    per set: recs was read back, and the     reading the kernel, if it      Replace, Reinstall
@@ -79,14 +86,15 @@ type nftFW struct {
 	mu        sync.Mutex           // serializes read-modify-write sequences; guards the fields below
 	recs      map[string]recordSet // by set name, like the other maps
 	left      map[string]recordSet
+	written   map[string]time.Duration
 	stale     bool
 	merged    map[string]bool
 	unknown   bool
 	imported  map[string]recordSet
-	handle    uint64      // of the table that Ensure or Reinstall left in place; 0 if unknown
-	timer     *time.Timer // fires at the earliest record deadline; nil if none
-	notBefore time.Time   // of the next expiry rewrite
-	failures  int         // expiry rewrites that failed in a row
+	handle    uint64        // of the table that Ensure or Reinstall left in place; 0 if unknown
+	timer     *time.Timer   // fires at the earliest record deadline; nil if none
+	notBefore time.Duration // of the next expiry rewrite, by mono
+	failures  int           // expiry rewrites that failed in a row
 	onExpiry  func(error)
 	closed    bool
 }
@@ -104,7 +112,28 @@ func NewNFT(p FloodPolicy, log *slog.Logger) (Firewall, error) {
 	if _, err := c.ListTablesOfFamily(nftables.TableFamilyINet); err != nil {
 		return nil, fmt.Errorf("nft: nftables unavailable: %w", err)
 	}
-	return &nftFW{layout: newLayout(p), now: time.Now, log: log}, nil
+	start := time.Now()
+	mono := func() time.Duration { return time.Since(start) }
+	// Round(0): deadlines are times of day, like in bans.json. With its monotonic
+	// part a deadline would not follow when the clock is set.
+	now := func() time.Time { return time.Now().Round(0) }
+	return &nftFW{layout: newLayout(p), now: now, mono: mono, log: log, written: map[string]time.Duration{}}, nil
+}
+
+// clock returns the time and how far it is ahead of mono, which shows later
+// whether the clock was set back.
+func (f *nftFW) clock() (now time.Time, ahead time.Duration) {
+	now = f.now()
+	return now, time.Duration(now.UnixNano()) - f.mono()
+}
+
+// endsEarly reports whether the clock was set back since the kernel timeouts of
+// a set were computed: more is left of its bans now than the kernel counts down.
+// A step forward or a suspend, during which that countdown stands still, has
+// the opposite effect, and the expiry timer ends the bans.
+func (f *nftFW) endsEarly(sp *setSpec) bool {
+	_, ahead := f.clock()
+	return sp.timeout && len(f.recs[sp.name]) > 0 && ahead < f.written[sp.name]-clockSlack
 }
 
 // sendBuffer is the limit for one transaction, receiveBuffer the one for its
@@ -118,11 +147,11 @@ func bufferSize(n int64) *atomic.Int64 {
 	return v
 }
 
-// openConn returns a netlink connection that can carry a large transaction.
+// dialKernel returns a netlink connection that can carry a large transaction.
 // SetWriteBuffer and SetReadBuffer exceed net.core.{w,r}mem_max if Turret is
 // root in the initial user namespace, and are cut to them otherwise. A failure
 // is not an error: whatever does not fit is reported by commit.
-func openConn() (*nftables.Conn, error) {
+func dialKernel() (*nftables.Conn, error) {
 	return nftables.New(nftables.WithSockOptions(setBuffers))
 }
 
@@ -132,8 +161,8 @@ func setBuffers(c *netlink.Conn) error {
 	return nil
 }
 
-// sendLimit returns the size of the largest transaction the kernel accepts.
-func sendLimit() (int, error) {
+// socketLimit returns the size of the largest transaction the kernel accepts.
+func socketLimit() (int, error) {
 	c, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
 	if err != nil {
 		return 0, fmt.Errorf("nft: open netlink: %w", err)
@@ -155,7 +184,7 @@ func sendLimit() (int, error) {
 // commit applies everything queued on c as one transaction. After an error
 // nothing has changed, unless it wraps ErrOutcomeUnknown.
 func commit(c *nftables.Conn) error {
-	err := c.Flush()
+	err := flush(c)
 	var op *netlink.OpError
 	var call *os.SyscallError // a failed system call, not a refusal by nf_tables
 	if errors.As(err, &op) && errors.As(op.Err, &call) {
@@ -418,10 +447,14 @@ func (f *nftFW) Reinstall(allow []netip.Prefix, entries []Entry) error {
 	f.stale, f.imported = false, nil
 	clear(f.merged) // recs are the requested entries
 	f.noteHandle()
-	if tooLarge {
-		return f.replace(c, es)
+	if !tooLarge {
+		return nil
 	}
-	return nil
+	err = f.replace(c, es)
+	if err != nil && !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrOutcomeUnknown) {
+		return fmt.Errorf("%w: the table was replaced, but its entries could not be added: %w", ErrTooLarge, err)
+	}
+	return err
 }
 
 func allowRecords(ps []netip.Prefix) (map[string]recordSet, error) {
@@ -462,7 +495,7 @@ func (f *nftFW) Imported() []Entry {
 // install commits whatever is queued on c together with the whole layout,
 // already holding recs and allow, and adopts recs.
 func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]recordSet) error {
-	now := f.now()
+	now, ahead := f.clock()
 	sets := f.layout.build(c)
 	for _, group := range []map[string]recordSet{recs, allow} {
 		for name, rs := range group {
@@ -479,16 +512,18 @@ func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]recordSet) erro
 		}
 		return f.layout.explain(err)
 	}
-	f.adopt(recs)
+	f.adopt(recs, ahead)
 	f.schedule()
 	return nil
 }
 
-// adopt makes recs, which the kernel holds exactly, the records.
-func (f *nftFW) adopt(recs map[string]recordSet) {
+// adopt makes recs, which the kernel holds exactly, the records. ahead is from
+// clock, at the latest when they were written or read.
+func (f *nftFW) adopt(recs map[string]recordSet, ahead time.Duration) {
 	f.recs, f.left, f.merged, f.unknown = recs, map[string]recordSet{}, map[string]bool{}, false
 	for name, rs := range recs {
 		f.merged[name] = len(rs) > 0
+		f.written[name] = ahead
 	}
 }
 
@@ -579,6 +614,7 @@ func (f *nftFW) set(c *nftables.Conn, t *nftables.Table, name string) (*nftables
 // load imports the kernel's current ban/perm/ratelim elements as records.
 func (f *nftFW) load(c *nftables.Conn, t *nftables.Table) error {
 	recs := make(map[string]recordSet, len(recordSets))
+	_, ahead := f.clock()
 	for i := range recordSets {
 		rs, err := f.readSet(c, t, &recordSets[i])
 		if err != nil {
@@ -586,7 +622,7 @@ func (f *nftFW) load(c *nftables.Conn, t *nftables.Table) error {
 		}
 		recs[recordSets[i].name] = rs
 	}
-	f.adopt(recs)
+	f.adopt(recs, ahead)
 	return nil
 }
 
@@ -659,6 +695,9 @@ func (f *nftFW) ensureLoaded(c *nftables.Conn) (*nftables.Table, error) {
 		if err := f.load(c, t); err != nil {
 			return nil, err
 		}
+		if f.handle == 0 { // the answer to Reinstall was lost
+			f.noteHandle()
+		}
 	}
 	return t, nil
 }
@@ -674,7 +713,7 @@ func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, names ...string) (d
 	if err != nil {
 		return nil, err
 	}
-	now := f.now()
+	now, ahead := f.clock()
 	parts := make([]setContent, 0, len(names))
 	total := 0
 	for _, name := range names {
@@ -687,7 +726,7 @@ func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, names ...string) (d
 		parts = append(parts, p)
 	}
 	if total <= limit {
-		err = f.write(c, now, parts...)
+		err = f.write(c, now, ahead, parts...)
 		if err == nil {
 			return names, nil
 		}
@@ -697,7 +736,7 @@ func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, names ...string) (d
 	}
 	err = nil
 	for _, p := range parts {
-		werr := f.write(c, now, p)
+		werr := f.write(c, now, ahead, p)
 		switch {
 		case werr == nil:
 			done = append(done, p.name)
@@ -719,8 +758,9 @@ type setContent struct {
 	size  int
 }
 
-// write commits the parts as one transaction and forgets expired records.
-func (f *nftFW) write(c *nftables.Conn, now time.Time, parts ...setContent) error {
+// write commits the parts, rendered at the time given like clock returns it, as
+// one transaction and forgets expired records.
+func (f *nftFW) write(c *nftables.Conn, now time.Time, ahead time.Duration, parts ...setContent) error {
 	for _, p := range parts {
 		c.FlushSet(p.set)
 		if err := addElements(c, p.set, p.elems); err != nil {
@@ -736,6 +776,7 @@ func (f *nftFW) write(c *nftables.Conn, now time.Time, parts ...setContent) erro
 	for _, p := range parts {
 		f.recs[p.name].prune(now)
 		f.left[p.name] = p.left
+		f.written[p.name] = ahead
 	}
 	return nil
 }
@@ -1245,7 +1286,7 @@ func (f *nftFW) arm(d time.Duration) {
 		return
 	}
 	if f.timer == nil {
-		f.timer = time.AfterFunc(max(d, 0), f.expire)
+		f.timer = afterFunc(max(d, 0), f.expire)
 		return
 	}
 	f.timer.Reset(max(d, 0))
@@ -1254,7 +1295,11 @@ func (f *nftFW) arm(d time.Duration) {
 // schedule points the expiry timer at the earliest live record deadline, but
 // not before f.notBefore and at most maxExpiryWait away, or stops it when there
 // is no deadline; f.mu is held.
-// If the records were dropped it lets the timer read them again.
+// If the records were dropped it lets the timer read them again, and if the
+// clock was set back, write the timed sets again.
+// Unless rewrites fail, the timer fires before the kernel ends an element by
+// itself, whatever happens to the clock: both count the same time, and the
+// kernel's countdown is longer by expiryMargin.
 func (f *nftFW) schedule() {
 	var next time.Time
 	if f.unknown {
@@ -1271,10 +1316,13 @@ func (f *nftFW) schedule() {
 		f.stopTimer()
 		return
 	}
-	if next.Before(f.notBefore) {
-		next = f.notBefore
+	wait := next.Sub(f.now())
+	for i := range recordSets {
+		if f.endsEarly(&recordSets[i]) {
+			wait = 0
+		}
 	}
-	f.arm(min(next.Sub(f.now()), maxExpiryWait))
+	f.arm(min(max(wait, f.notBefore-f.mono()), maxExpiryWait))
 }
 
 // OnExpiry implements Firewall.
@@ -1285,7 +1333,7 @@ func (f *nftFW) OnExpiry(fn func(error)) {
 }
 
 // expire is the timer callback: it rewrites every set holding a record whose
-// deadline has passed, then reschedules. It takes f.mu; Close never waits for
+// deadline has passed, or one that the kernel would end early, then reschedules. It takes f.mu; Close never waits for
 // it, so the two cannot deadlock.
 func (f *nftFW) expire() {
 	f.mu.Lock()
@@ -1304,7 +1352,7 @@ func (f *nftFW) expireDue() error {
 	defer f.schedule()
 	rewritten, err := f.rewriteExpired()
 	if err != nil {
-		f.notBefore = f.now().Add(min(expiryInterval<<min(f.failures, 10), maxExpiryBackoff))
+		f.notBefore = f.mono() + min(expiryInterval<<min(f.failures, 10), maxExpiryBackoff)
 		f.failures++
 		return err
 	}
@@ -1312,14 +1360,15 @@ func (f *nftFW) expireDue() error {
 	if !rewritten {
 		return nil // only a look at the clock
 	}
-	f.notBefore = f.now().Add(expiryInterval)
+	f.notBefore = f.mono() + expiryInterval
 	if n := f.unenforced(); n > 0 {
 		return fmt.Errorf("%w: %d bans and rate limits are not enforced", f.leftOutReason(), n)
 	}
 	return nil
 }
 
-// rewriteExpired rewrites the sets that hold expired records, if there are any.
+// rewriteExpired rewrites the sets that hold expired records or records that the
+// kernel would end early, if there are any.
 func (f *nftFW) rewriteExpired() (rewritten bool, err error) {
 	if f.unknown {
 		if err := f.reload(); err != nil {
@@ -1328,7 +1377,12 @@ func (f *nftFW) rewriteExpired() (rewritten bool, err error) {
 	}
 	now := f.now()
 	var due []string
-	for _, sp := range recordSets {
+	for i := range recordSets {
+		sp := &recordSets[i]
+		if f.endsEarly(sp) {
+			due = append(due, sp.name)
+			continue
+		}
 		for _, deadline := range f.recs[sp.name] {
 			if !live(deadline, now) {
 				due = append(due, sp.name)

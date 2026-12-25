@@ -231,7 +231,7 @@ func TestTransactionSizeIsExact(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return fw.write(c, time.Now(), setContent{name: w.name, set: s, elems: rs.elements(w.interval, time.Now())})
+				return fw.write(c, time.Now(), 0, setContent{name: w.name, set: s, elems: rs.elements(w.interval, time.Now())})
 			}
 			if err := write(size); err != nil {
 				t.Errorf("%s with %d entries does not fit into %d bytes: %v", w.name, n, size, err)
