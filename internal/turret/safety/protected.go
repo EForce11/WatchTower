@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/turret/config"
 )
@@ -20,12 +23,21 @@ type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error)
 	RouteFiles     [2]string // default /proc/net/route, /proc/net/ipv6_route
 	ResolvConf     string    // default /etc/resolv.conf
+	// ResolvedConf is where systemd-resolved lists the resolvers it asks; its
+	// /etc/resolv.conf names only itself. Default /run/systemd/resolve/resolv.conf.
+	// Trouble with this file is no error: it is logged to Log, and the resolvers
+	// it gave Previous stay protected.
+	ResolvedConf string
+	Previous     *Protected   // result of the last Discover, if any
+	Log          *slog.Logger // default slog.Default()
 }
 
 // Protected is an immutable set of self-preservation prefixes. Discover
 // returns a new value each time, so readers may share one concurrently.
 type Protected struct {
-	prefixes []netip.Prefix
+	prefixes    []netip.Prefix
+	resolved    []netip.Addr // the part from Sources.ResolvedConf
+	resolvedErr string       // what was wrong with that file
 }
 
 // Discover collects every self-preservation range for cfg.
@@ -43,6 +55,12 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 	if src.ResolvConf == "" {
 		src.ResolvConf = "/etc/resolv.conf"
+	}
+	if src.ResolvedConf == "" {
+		src.ResolvedConf = "/run/systemd/resolve/resolv.conf"
+	}
+	if src.Log == nil {
+		src.Log = slog.Default()
 	}
 
 	ps := []netip.Prefix{
@@ -74,6 +92,8 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		return nil, err
 	}
 	ps = appendAddrs(ps, dns)
+	resolved, resolvedErr := resolvedServers(&src)
+	ps = appendAddrs(ps, resolved)
 
 	host, _, err := net.SplitHostPort(cfg.CoreEndpoint)
 	if err != nil {
@@ -101,7 +121,31 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 	ps = append(ps, wl...)
 
-	return &Protected{prefixes: dedupe(ps)}, nil
+	return &Protected{prefixes: dedupe(ps), resolved: resolved, resolvedErr: resolvedErr}, nil
+}
+
+// resolvedServers returns the resolvers systemd-resolved asks. If its file is
+// damaged they are the readable ones and the ones known before, and what is
+// wrong is returned, and logged once.
+func resolvedServers(src *Sources) (servers []netip.Addr, trouble string) {
+	servers, err := parseResolv(src.ResolvedConf)
+	if err == nil {
+		return servers, ""
+	}
+	trouble = err.Error()
+	var before Protected
+	if src.Previous != nil {
+		before = *src.Previous
+	}
+	for _, a := range before.resolved {
+		if !slices.Contains(servers, a) {
+			servers = append(servers, a)
+		}
+	}
+	if trouble != before.resolvedErr {
+		src.Log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "err", err, "known", len(servers))
+	}
+	return servers, trouble
 }
 
 // normalize returns the canonical form of p: zone stripped, IPv4-mapped IPv6
@@ -178,9 +222,11 @@ func systemInterfaceAddrs() ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// readLines returns the file's lines; a missing file yields none.
+// readLines returns the file's lines; a missing file yields none. Anything but
+// a regular file is refused, and opening it does not block: a FIFO would hang
+// the caller, and not every directory read here belongs to root.
 func readLines(path string) ([]string, error) {
-	f, err := os.Open(path) //nolint:gosec // paths come from daemon config / fixed system files
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0) //nolint:gosec // paths come from daemon config / fixed system files
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
@@ -188,6 +234,13 @@ func readLines(path string) ([]string, error) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
 	var lines []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -252,13 +305,15 @@ func parseRoute6(path string) ([]netip.Addr, error) {
 	return gws, nil
 }
 
-// parseResolv extracts nameserver addresses.
+// parseResolv extracts nameserver addresses. The error names the lines without a
+// usable address; the others are returned nevertheless.
 func parseResolv(path string) ([]netip.Addr, error) {
 	lines, err := readLines(path)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]netip.Addr, 0, len(lines))
+	var bad error
 	for _, l := range lines {
 		f := strings.Fields(l)
 		if len(f) < 2 || f[0] != "nameserver" {
@@ -266,11 +321,12 @@ func parseResolv(path string) ([]netip.Addr, error) {
 		}
 		a, err := netip.ParseAddr(f[1])
 		if err != nil {
-			return nil, fmt.Errorf("resolv.conf %s: nameserver %q: %w", path, f[1], err)
+			bad = errors.Join(bad, fmt.Errorf("resolv.conf %s: nameserver %q: %w", path, f[1], err))
+			continue
 		}
 		out = append(out, a.WithZone(""))
 	}
-	return out, nil
+	return out, bad
 }
 
 // parseWhitelist reads IPs and CIDRs, one per line, with # comments.
