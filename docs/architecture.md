@@ -583,8 +583,8 @@ Turret checks what it can actually do itself, at startup and on demand. It does 
 
 | Check | How | If it fails |
 |---|---|---|
-| nf_tables usable, with permission | create a probe table without hooks, read it back, then delete it | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
-| Flood Guard expressions (dynamic set, `limit`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; the per-source rate limit rules are not installed and `RATE_LIMIT` returns `FAILED "rate limiting unavailable: <reason>"`; bans still work, and stored rate limits are kept for a later start |
+| nf_tables usable, with permission | create a probe table without hooks, then delete it; each step must be accepted by the kernel | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
+| Flood Guard expressions (dynamic set, `limit`, `ct state`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; the per-source rate limit rules are not installed and `RATE_LIMIT` returns `FAILED "rate limiting unavailable: <reason>"`; bans still work, and stored rate limits are kept for a later start |
 | `pidfd_open` / `pidfd_send_signal` (Linux ≥ 5.3) | `pidfd_open(getpid())` | `KILL_PROCESS` / `KILL_TEMP_MALWARE` return `REFUSED_SAFETY "unsupported on this kernel"`. There is no fallback to `kill(2)`, because that would reintroduce PID reuse. |
 
 The result is logged at startup and printed by `wt-turret doctor`, which runs every check and exits `0` (full), `1` (degraded) or `2` (cannot run). If a Turret listens on the default socket while its table is missing or the `panic-flush` marker exists, `doctor` says so in an extra line; this does not change the exit code. From Phase 3 it is also reported to Core with the heartbeat. Turret never fails silently into a weaker mode: every degraded capability is named.
@@ -592,7 +592,7 @@ The result is logged at startup and printed by `wt-turret doctor`, which runs ev
 **Platform expectations for Turret** (kernel features, not distributions):
 - **Full support:** Linux ≥ 5.3 with nf_tables. That covers Debian 11+, Ubuntu 20.04+, RHEL/Rocky 9, current Fedora and Arch.
 - **Bans only, no kill:** Linux 4.18–5.2 (Debian 10, RHEL/Rocky 8).
-- **Observe-only:** containers without `CAP_NET_ADMIN` in their own network namespace (OpenVZ, unprivileged LXC). Turret cannot enforce there; Sentry still works.
+- **Observe-only:** containers without `CAP_NET_ADMIN` in their own network namespace. Turret cannot enforce there; Sentry still works. This depends on the container's configuration, not on its type: an unprivileged LXC container normally has that capability in a network namespace of its own, and Turret works there, with the lower ban limit of §3.4.2. `wt-turret doctor`, run inside the container, tells.
 
 The binary is static (`CGO_ENABLED=0`) and needs no `nft` userland tool, so the C library and the firewall front-end in use (iptables, nft, firewalld, ufw) do not matter.
 

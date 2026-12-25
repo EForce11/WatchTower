@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
@@ -122,7 +123,7 @@ func probeNFT(installed func()) error { return withProbeTable(nil, installed) }
 
 func probeFlood(installed func()) error {
 	if err := withProbeTable(addFloodRules, installed); err != nil {
-		return fmt.Errorf("probing dynamic set, limit and ct count rules: %w", err)
+		return fmt.Errorf("probing dynamic set, limit, ct state and ct count rules: %w", err)
 	}
 	return nil
 }
@@ -206,6 +207,9 @@ func addFloodRules(c *nftables.Conn, t *nftables.Table) {
 	ch := c.AddChain(&nftables.Chain{Name: "probe", Table: t})
 	meter := func(set *nftables.Set, op uint32, e expr.Any) {
 		c.AddRule(&nftables.Rule{Table: t, Chain: ch, Exprs: []expr.Any{
+			&expr.Ct{Key: expr.CtKeySTATE, Register: 1}, // ct state new
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: make([]byte, 4)},
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
 			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4}, // ip saddr
 			&expr.Dynset{SrcRegKey: 1, SetName: set.Name, SetID: set.ID, Operation: op, Exprs: []expr.Any{e}},
 		}})

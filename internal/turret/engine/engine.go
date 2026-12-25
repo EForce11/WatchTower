@@ -823,10 +823,10 @@ func describe(b *nft.Covering) string {
 	return fmt.Sprintf("%s %s (%s)", b.Kind, b.Prefixes[0], end)
 }
 
-// unban removes p from the firewall and the state; e.mu is held.
-// unban persists the removal before touching the firewall. bans.json is
-// authoritative on restart, so lifting a ban the state file still holds would
-// let the next start re-apply it after the caller was told it was removed.
+// unban removes p from the state and then from the firewall; e.mu is held.
+// bans.json is authoritative on restart, so lifting a ban the state file still
+// holds would let the next start re-apply it after the caller was told it was
+// removed.
 // Either step failing leaves the state as it was, and a sync makes the firewall
 // follow if it did change something.
 func (e *Engine) unban(p netip.Prefix) outcome {
@@ -855,11 +855,7 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 	if off != nil {
 		return applied("%s; nothing is enforced now: %v", detail, off)
 	}
-	if n := e.d.FW.Unenforced(); n > 0 {
-		reason := nft.ErrTooLarge
-		if e.allowStale {
-			reason = nft.ErrAllowStale
-		}
+	if n, reason := e.d.FW.Unenforced(); n > 0 {
 		e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", reason, n))
 		detail += fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
 	}
