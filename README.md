@@ -183,7 +183,14 @@ After building, first check what the host supports. This needs no configuration 
 sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 ```
 
-There is no package or service unit yet. To run it by hand, copy [`configs/turret.yaml`](configs/turret.yaml) to `/etc/watchtower/turret.yaml` and set `agent_id` and `core_endpoint`. Turret also needs the public key at `automation_key` (Ed25519, PEM), the group in `socket_group`, and a user `watchtower` or your own `allowed_uids`. Then:
+There is no package or service unit yet. To run it by hand, copy [`configs/turret.yaml`](configs/turret.yaml) to `/etc/watchtower/turret.yaml` and set `agent_id` and `core_endpoint`. Turret also needs the group in `socket_group`, a user `watchtower` or your own `allowed_uids`, and an Ed25519 public key at `automation_key`. Create the key pair on another machine:
+
+```bash
+openssl genpkey -algorithm ed25519 -out automation.key
+openssl pkey -in automation.key -pubout -out automation.pub
+```
+
+Copy only `automation.pub` to the protected host, as `/etc/watchtower/automation.pub`. The private key does not belong there: whoever has it can sign bans. Core will manage this key pair later. Then:
 
 ```bash
 sudo ./wt-turret serve --config /etc/watchtower/turret.yaml
@@ -191,18 +198,19 @@ sudo ./wt-turret serve --config /etc/watchtower/turret.yaml
 
 Until Core exists (Phase 3), nothing sends it commands, so the Flood Guard is the only part that acts by itself.
 
-**Review before you enforce.** In the default `audit` mode the Flood Guard drops nothing. Let it run for a while, then see which sources it would have blocked, and on which meter (`syn`, `pkt` or `conn`):
+**Review before you enforce.** In the default `audit` mode the Flood Guard drops nothing. Let it run for a while, then see which sources it would have blocked, and on which meter (`syn`, `pkt` or `conn`). This command needs `jq`:
 
 ```bash
 sudo jq -r 'select(.kind == "offender_started") | "\(.source) \(.meter)"' \
   /var/lib/watchtower/turret/flood-events.jsonl | sort | uniq -c | sort -rn
 ```
 
-Older events are in `flood-events.jsonl.1`. Look for addresses you know: a reverse proxy, a monitoring or backup host, or an address shared by many users. Forwarded traffic is metered in both directions, so a container that opens many connections can be listed too. Add trusted addresses to `whitelist_file` (Turret then never bans them either), or raise the thresholds under `flood_guard`. Then switch the mode and restart Turret; bans survive the restart:
+Without `jq`, `sudo grep offender_started /var/lib/watchtower/turret/flood-events.jsonl` shows the same events, one JSON object per line. Older events are in `flood-events.jsonl.1`. Look for addresses you know: a reverse proxy, a monitoring or backup host, or an address shared by many users. Forwarded traffic is metered in both directions, so a container that opens many connections can be listed too. Add trusted addresses to `whitelist_file` (Turret then never bans them either), or raise the thresholds under `flood_guard`. Then change `mode` in the existing `flood_guard` block (a second block keeps the config from loading) and restart Turret. Bans survive the restart:
 
 ```yaml
 flood_guard:
-  mode: enforce
+  mode: enforce    # was: audit
+  # leave the other keys as they are
 ```
 
 A blocked source is released `block_for` (default 60 seconds) after its flood ends.
