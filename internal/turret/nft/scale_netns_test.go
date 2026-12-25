@@ -131,10 +131,10 @@ func TestBansAtScale(t *testing.T) {
 // limitTransactions makes every transaction over size bytes too large.
 func limitTransactions(t *testing.T, size int) (undo func()) {
 	t.Helper()
-	old := socketBuffer
-	undo = func() { socketBuffer = old }
+	old := sendBuffer
+	undo = func() { sendBuffer = old }
 	t.Cleanup(undo)
-	socketBuffer = size / 2 // the kernel doubles it
+	sendBuffer = size / 2 // the kernel doubles it
 	return undo
 }
 
@@ -227,6 +227,96 @@ func TestRebuildThatDoesNotFit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The table is kept, so the kernel holds the older, merged bans.
+func TestTooLargeReplaceOnKeptTable(t *testing.T) {
+	old := ensured(t)
+	bans := separateBans("20.0.0.0", 2000)
+	neighbor := Entry{Kind: KindBan, Prefix: mp("20.0.0.1/32"), Deadline: bans[0].Deadline} // 20.0.0.0 has the same deadline
+	bans[1].Deadline = bans[0].Deadline                                                     // and 20.0.0.2 too: one interval
+	if err := old.Replace(append(slices.Clone(bans), neighbor)); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Close()
+	fw := restarted(t)
+	undo := limitTransactions(t, 80<<10)
+	longer := slices.Clone(bans)
+	longer[7].Deadline = longer[7].Deadline.Add(time.Hour)
+	longer = append(longer, Entry{Kind: KindPerm, Prefix: mp("203.0.113.9/32")})
+	// One is not enforced for long enough, one not at all.
+	if err := fw.Replace(longer); !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), "2 of 2001 ") {
+		t.Fatalf("err = %v, want ErrTooLarge and 2 of 2001", err)
+	}
+	o, err := fw.Overlap(mp("20.0.0.1/32"))
+	if err != nil || !o.Merged || len(o.Covering) != 1 || !slices.Equal(o.Covering[0].Prefixes, []netip.Prefix{mp("20.0.0.0/31"), mp("20.0.0.2/32")}) {
+		t.Fatalf("overlap = %+v, %v, want the merged range", o, err)
+	}
+	undo()
+	if err := fw.Replace(longer); err != nil {
+		t.Fatal(err)
+	}
+	mustHoldExactly(t, "ban4", longer[:2000])
+	if o, err := fw.Overlap(mp("20.0.0.1/32")); err != nil || o.Merged || len(o.Covering) != 0 || o.Inside != 0 {
+		t.Fatalf("overlap = %+v, %v, want none", o, err)
+	}
+}
+
+// loseAnswers makes the kernel drop the acknowledgements of large transactions,
+// which it has committed by then.
+func loseAnswers(t *testing.T) (undo func()) {
+	t.Helper()
+	old := receiveBuffer
+	undo = func() { receiveBuffer = old }
+	t.Cleanup(undo)
+	receiveBuffer = 1 // the kernel raises it to its minimum
+	return undo
+}
+
+func TestLostAnswerReloadsRecords(t *testing.T) {
+	bans := separateBans("20.0.0.0", 5000)
+	extra := Entry{Kind: KindBan, Prefix: mp("203.0.113.9/32"), Deadline: time.Now().Add(time.Hour)}
+	lost := func(t *testing.T) Firewall {
+		t.Helper()
+		fw := ensured(t)
+		undo := loseAnswers(t)
+		if err := fw.Replace(bans); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+		}
+		undo()
+		mustHoldExactly(t, "ban4", bans) // committed all the same
+		return fw
+	}
+	t.Run("next change", func(t *testing.T) {
+		fw := lost(t)
+		if err := fw.Add(KindBan, extra.Prefix, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		mustHoldExactly(t, "ban4", append(slices.Clone(bans), extra))
+	})
+	t.Run("remove", func(t *testing.T) {
+		fw := lost(t)
+		undo := loseAnswers(t)
+		if err := fw.Remove(bans[0].Prefix); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+		}
+		undo()
+		if o, err := fw.Overlap(bans[0].Prefix); err != nil || len(o.Covering) != 0 || !o.Merged {
+			t.Fatalf("overlap = %+v, %v, want what the kernel holds", o, err)
+		}
+	})
+	t.Run("expiry goes on", func(t *testing.T) {
+		fw := ensured(t)
+		short := slices.Clone(bans)
+		short[0].Deadline = time.Now().Add(3 * time.Second)
+		undo := loseAnswers(t)
+		if err := fw.Replace(short); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+		}
+		undo()
+		// The kernel alone would drop the start element, but not the end one.
+		eventually(t, 30*time.Second, "the short ban to end", func() bool { return len(setElems(t, "ban4")) == 2*(len(bans)-1) })
+	})
 }
 
 // Many bans that end shortly after each other must not cost a rewrite each.

@@ -105,24 +105,23 @@ func (s *banStore) put(k recKey, exp int64) {
 	s.recs[k] = exp
 }
 
-// onlyPerm reports whether lifting p would mean lifting a permanent ban: there
-// is one for exactly p, or a wider one and nothing else is recorded for p. The
-// second case matters for bans imported from the kernel, which merges neighbors.
-func (s *banStore) onlyPerm(p netip.Prefix) bool {
-	if _, ok := s.recs[recKey{p, nft.KindPerm}]; ok {
-		return true
-	}
-	for _, k := range kindByName {
-		if _, ok := s.recs[recKey{p, k}]; ok {
-			return false
+// overlap returns the recorded bans that affect p at now.
+func (s *banStore) overlap(p netip.Prefix, now time.Time) nft.Overlap {
+	var o nft.Overlap
+	for k, exp := range s.recs {
+		switch {
+		case k.kind == nft.KindRateLimit || (exp != 0 && exp <= now.Unix()) || !k.prefix.Overlaps(p):
+		case k.prefix.Bits() <= p.Bits():
+			c := nft.Covering{Kind: k.kind, Prefixes: []netip.Prefix{k.prefix}}
+			if exp != 0 {
+				c.Deadline = time.Unix(exp, 0)
+			}
+			o.Covering = append(o.Covering, c)
+		default:
+			o.Inside++
 		}
 	}
-	for bits := p.Bits() - 1; bits >= 0; bits-- {
-		if _, ok := s.recs[recKey{netip.PrefixFrom(p.Addr(), bits).Masked(), nft.KindPerm}]; ok {
-			return true
-		}
-	}
-	return false
+	return o
 }
 
 // deletePrefix removes every record with exactly this prefix.

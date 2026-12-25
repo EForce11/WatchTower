@@ -69,6 +69,24 @@ func validateEntries(entries []Entry, now time.Time) ([]Entry, error) {
 	return out, nil
 }
 
+// Overlap says which bans, temporary and permanent, affect a prefix. Rate limits
+// do not count.
+type Overlap struct {
+	Covering []Covering // the ones that block all of it
+	Inside   int        // how many block only a part of it
+	// Merged means the bans were read back from the kernel, which merges
+	// neighbors and cuts overlapping bans. One may then not be found under the
+	// prefix it was added with, until the next Replace.
+	Merged bool
+}
+
+// Covering is one ban that blocks all of a prefix.
+type Covering struct {
+	Kind     Kind
+	Prefixes []netip.Prefix // one, unless Overlap.Merged
+	Deadline time.Time      // zero = permanent
+}
+
 // Firewall is the enforcement surface the Turret engine drives.
 type Firewall interface {
 	// Ensure creates the table if missing and keeps the contents of an
@@ -96,11 +114,14 @@ type Firewall interface {
 	// Replace makes entries the complete content of the ban, perm and
 	// ratelimit sets (expired entries are skipped) in one transaction; the
 	// allow sets are untouched. The table must exist (Ensure). An error
-	// wrapping ErrTooLarge says how many entries are not enforced.
+	// wrapping ErrTooLarge says how many entries are not enforced. Like Add and
+	// Remove it changes nothing if it fails, except with ErrOutcomeUnknown.
 	Replace(entries []Entry) error
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
-	// missing entry is not an error.
+	// missing entry is not an error. Other bans can still block p: see Overlap.
 	Remove(p netip.Prefix) error
+	// Overlap returns the bans that affect p, one for exactly p included.
+	Overlap(p netip.Prefix) (Overlap, error)
 	// Offenders lists the sources currently held in the Flood Guard offenders
 	// sets, without expired ones. It is empty when the Flood Guard is off.
 	Offenders() ([]Offender, error)
@@ -176,6 +197,7 @@ type Fake struct {
 	mu        sync.Mutex
 	now       func() time.Time
 	state     map[Kind]recordSet
+	merged    bool // state came from a kernel table
 	allow     []netip.Prefix
 	offenders []Offender
 	calls     []Call
@@ -203,6 +225,7 @@ func NewFakeFrom(prev *Fake) *Fake {
 			f.state[k][seg.span] = seg.deadline
 		}
 	}
+	f.merged = true
 	f.allow = append([]netip.Prefix(nil), prev.allow...)
 	return f
 }
@@ -366,7 +389,23 @@ func (f *Fake) Replace(entries []Entry) error {
 	for _, e := range es {
 		f.records(e.Kind).add(prefixSpan(e.Prefix), e.Deadline)
 	}
+	f.merged = false
 	return nil
+}
+
+// Overlap reports on the current state. Like Imported it is not recorded.
+func (f *Fake) Overlap(p netip.Prefix) (Overlap, error) {
+	np, err := normalize(p)
+	if err != nil {
+		return Overlap{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := Overlap{Merged: f.merged}
+	for _, k := range []Kind{KindBan, KindPerm} {
+		f.records(k).overlap(&o, k, prefixSpan(np), f.now())
+	}
+	return o, nil
 }
 
 // Remove deletes exactly p from every kind.

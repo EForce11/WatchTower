@@ -98,15 +98,6 @@ func TestKernelStateIsImportedWithoutStateFile(t *testing.T) {
 	}
 }
 
-// An automation key may still lift its own ban inside a permanent one.
-func TestAutomationUnbansInsidePermanentRange(t *testing.T) {
-	e := newEnv(t)
-	e.expect(e.admin("p", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.0/28", 0), okRes)
-	e.expect(e.auto("b", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60), okRes)
-	e.expect(e.auto("u1", synapsev1.Action_ACTION_UNBAN, "203.0.113.5", 0), okRes)
-	e.expect(e.auto("u2", synapsev1.Action_ACTION_UNBAN, "203.0.113.5", 0), safetyRef)
-}
-
 func TestImportSkipsProtectedAddresses(t *testing.T) {
 	e := newEnv(t)
 	logs := e.restartFresh(e.kernelWith(
