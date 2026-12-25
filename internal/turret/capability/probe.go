@@ -124,7 +124,7 @@ func probeNFT(installed func()) error { return withProbeTable(nil, installed) }
 
 func probeFlood(installed func()) error {
 	if err := withProbeTable(addFloodRules, installed); err != nil {
-		return fmt.Errorf("probing dynamic set, limit, ct state, ct status and ct count rules: %w", err)
+		return fmt.Errorf("probing dynamic set, limit, ct state, ct status, ct direction and ct count rules: %w", err)
 	}
 	return nil
 }
@@ -218,6 +218,8 @@ func addFloodRules(c *nftables.Conn, t *nftables.Table) {
 		c.AddRule(&nftables.Rule{Table: t, Chain: ch, Exprs: append(slices.Concat(
 			ct(expr.CtKeySTATE, expr.CtStateBitNEW), // ct state new
 			ct(expr.CtKeySTATUS, ipsDstNAT)),        // ct status dnat
+			&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1}, // ct direction original
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
 			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4}, // ip saddr
 			&expr.Dynset{SrcRegKey: 1, SetName: set.Name, SetID: set.ID, Operation: op, Exprs: []expr.Any{e}},
 		)})

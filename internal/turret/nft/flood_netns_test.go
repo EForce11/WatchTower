@@ -343,12 +343,19 @@ func TestPacketFloodEnforce(t *testing.T) {
 // udpFlows sends n datagrams from as many source ports: n new connections.
 func (p *peer) udpFlows(t *testing.T, n int, local, addr string) {
 	t.Helper()
+	if err := p.newFlows(n, 0, local, addr); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newFlows is udpFlows with a pause after each datagram.
+func (p *peer) newFlows(n int, pause time.Duration, local, addr string) error {
 	src, dst := netip.MustParseAddr(local), netip.MustParseAddrPort(addr)
 	af := unix.AF_INET
 	if src.Is6() {
 		af = unix.AF_INET6
 	}
-	err := p.in(func() error {
+	return p.in(func() error {
 		fds := make([]int, 0, n) // kept open, so that no port is used twice
 		defer func() {
 			for _, fd := range fds {
@@ -367,12 +374,10 @@ func (p *peer) udpFlows(t *testing.T, n int, local, addr string) {
 			if err := unix.Sendto(fd, []byte("x"), 0, sockaddr(dst.Addr(), int(dst.Port()))); err != nil {
 				return err
 			}
+			time.Sleep(pause)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 // received waits until a silent UDP socket of the test got n datagrams and
@@ -576,6 +581,72 @@ func TestConnMeterTotalIsLimited(t *testing.T) {
 		mustHaveNoOffenders(t, fw) // exactly at the limit
 		p.udpFlows(t, 1, fam.host, sink.LocalAddr().String())
 		mustOffend(t, fw, MeterConn, fam.host)
+	})
+}
+
+// A source that another meter blocks must not use up what the connection meter
+// can count, or a flood would hide all other sources from it.
+func TestBlockedFlooderLeavesRoomInConnMeter(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		tcp, udp := echoIn(t, nil, fam.server), udpIn(t, nil, fam.server, false)
+		// Thousands of new connections per second; the meter counts 250.
+		for meter, flood := range map[Meter]func() error{
+			MeterSYN: func() error { return p.synBurst(200, fam.host, tcp) },
+			MeterPkt: func() error { return p.newFlows(200, 0, fam.host, udp) },
+		} {
+			t.Run(string(meter), func(t *testing.T) {
+				pol := lowPolicy(config.FloodEnforce)
+				pol.ConnLimit, pol.PktBurst, pol.BlockFor = 100, 50, time.Minute
+				fw := floodFW(t, pol)
+				if err := flood(); err != nil {
+					t.Fatal(err)
+				}
+				mustOffend(t, fw, meter, fam.host)
+				stop, done := make(chan struct{}), make(chan error, 1)
+				go func() {
+					for {
+						select {
+						case <-stop:
+							done <- nil
+							return
+						default:
+						}
+						if err := flood(); err != nil {
+							done <- err
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
+				// The bystander stays below the packet meter.
+				err := p.newFlows(int(pol.ConnLimit)+1, 6*time.Millisecond, fam.other, udp)
+				close(stop)
+				if err := errors.Join(err, <-done); err != nil {
+					t.Fatal(err)
+				}
+				mustOffend(t, fw, MeterConn, fam.other)
+				if isOffender(t, fw, MeterPkt, fam.other) || isOffender(t, fw, MeterConn, fam.host) {
+					t.Fatalf("offenders = %+v", offenders(t, fw))
+				}
+			})
+		}
+		// The other two meters go on: a block lasts while the flood does.
+		t.Run("still metered", func(t *testing.T) {
+			pol := lowPolicy(config.FloodEnforce)
+			pol.BlockFor = time.Minute
+			fw := floodFW(t, pol)
+			mustSynBurst(t, p, fam.host, tcp)
+			mustOffend(t, fw, MeterSYN, fam.host)
+			udpBurst(t, p, 1000, fam.host, udp)
+			mustOffend(t, fw, MeterPkt, fam.host)
+			before := offenders(t, fw)[0].Expires // of the SYN block
+			time.Sleep(time.Second)
+			mustSynBurst(t, p, fam.host, tcp)
+			if d := offenders(t, fw)[0].Expires.Sub(before); d < 500*time.Millisecond {
+				t.Fatalf("a flood during the block extended it by %v, want about a second", d)
+			}
+		})
 	})
 }
 
@@ -1087,8 +1158,9 @@ func TestOffenderListedThroughInput(t *testing.T) {
 		mustOffend(t, fw, MeterSYN, fam.container)
 		mustBeBlockedFrom(t, c, fam.container, host)
 		mustReachFrom(t, c, fam.container, outside)
-		// Its answers on a published port belong to a DNAT-ed connection.
-		mustBeBlockedFrom(t, p, fam.other, published)
+		// It still answers on its own published ports: those are not connections
+		// that it opened.
+		mustReachFrom(t, p, fam.other, published)
 	})
 }
 
