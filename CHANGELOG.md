@@ -22,7 +22,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 ### Changed
 - **Breaking:** Turret accepts only signed commands. Every unsigned request is refused
-- Bans, rate limits and the Flood Guard now also cover forwarded traffic, such as connections to published container ports. Before, a banned address could still reach containers
+- Bans and rate limits now also cover all forwarded traffic, in both directions. Before, a banned address could still reach containers. The Flood Guard also covers connections to published container ports, but not the connections that containers open to other machines, so a container with very many of them is not cut off
 - `RATE_LIMIT` is per source: each address has its own 2 packets per second. Before, all limited addresses shared one budget
 - `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`.
 - Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace

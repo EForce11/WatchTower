@@ -138,14 +138,26 @@ func probeRules(t *testing.T) []*nftables.Rule {
 	return rules
 }
 
+// assertCtMatches checks for the conntrack matches of the real rules.
+func assertCtMatches(t *testing.T, exprs []expr.Any) {
+	t.Helper()
+	if ct, ok := exprs[0].(*expr.Ct); !ok || ct.Key != expr.CtKeySTATE {
+		t.Errorf("rule does not begin with a ct state match, like the real ones: %+v", exprs)
+	}
+	if !slices.ContainsFunc(exprs, func(e expr.Any) bool {
+		ct, ok := e.(*expr.Ct)
+		return ok && ct.Key == expr.CtKeySTATUS
+	}) {
+		t.Errorf("rule has no ct status match, like those of the forward chain: %+v", exprs)
+	}
+}
+
 func assertFloodRules(t *testing.T) {
 	t.Helper()
 	rules := probeRules(t)
 	var limit, conn bool
 	for _, r := range rules {
-		if ct, ok := r.Exprs[0].(*expr.Ct); !ok || ct.Key != expr.CtKeySTATE {
-			t.Errorf("rule does not begin with a ct state match, like the real ones: %+v", r.Exprs)
-		}
+		assertCtMatches(t, r.Exprs)
 		d, ok := r.Exprs[len(r.Exprs)-1].(*expr.Dynset)
 		if !ok || len(d.Exprs) != 1 {
 			t.Fatalf("rule does not end in a dynset with one expression: %+v", r.Exprs)

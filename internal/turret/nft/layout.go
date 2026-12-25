@@ -18,13 +18,27 @@ import (
 // chainPriority runs before the default filter chains (priority 0).
 const chainPriority = -10
 
-// chainSpecs are the two base chains; both carry the same rule list.
-var chainSpecs = []struct {
-	name string
-	hook *nftables.ChainHook
-}{
-	{"input", nftables.ChainHookInput},
-	{"forward", nftables.ChainHookForward}, // DNAT-ed container traffic never reaches input
+type chainSpec struct {
+	name          string
+	hook          *nftables.ChainHook
+	publishedOnly bool // the Flood Guard rules apply only to DNAT-ed connections
+}
+
+// chainSpecs are the two base chains. DNAT-ed container traffic never reaches
+// input, so forward has the same rules. What containers send out passes through
+// forward too: bans apply to it, but the Flood Guard does not, or a container
+// that opens many connections would be cut off from the network.
+var chainSpecs = []chainSpec{
+	{"input", nftables.ChainHookInput, false},
+	{"forward", nftables.ChainHookForward, true},
+}
+
+// exprs returns the rule r as it is in this chain.
+func (cs *chainSpec) exprs(r *ruleSpec) []expr.Any {
+	if cs.publishedOnly && r.floodGuard {
+		return slices.Concat(ctStatusDNAT(), r.exprs)
+	}
+	return r.exprs
 }
 
 const (
@@ -108,20 +122,22 @@ var allowSets = []setSpec{
 // Features the kernel may lack, as named in ErrUnsupported errors.
 const (
 	featureRateLimit = "per-source rate limit (dynamic set with limit)"
-	featureSYN       = "flood guard SYN meter (dynamic set with limit, ct state)"
-	featurePkt       = "flood guard packet meter (dynamic set with limit, ct state)"
-	featureConn      = "flood guard connection meter (limit, dynamic set with ct count)"
+	featureSYN       = "flood guard SYN meter (dynamic set with limit, ct state, ct status)"
+	featurePkt       = "flood guard packet meter (dynamic set with limit, ct state, ct status)"
+	featureConn      = "flood guard connection meter (limit, dynamic set with ct count, ct state, ct status)"
+	featureDrop      = "flood guard drops (ct status)"
 )
 
 type ruleSpec struct {
-	feature string // "" for rules every nf_tables kernel accepts
-	exprs   []expr.Any
+	feature    string // "" for rules every nf_tables kernel accepts
+	floodGuard bool   // see chainSpec.publishedOnly
+	exprs      []expr.Any
 }
 
 // layout is the complete content of the table except set elements.
 type layout struct {
 	sets  []setSpec
-	rules []ruleSpec // of every chain, in order
+	rules []ruleSpec // of every chain, in order; see chainSpec.exprs
 }
 
 // newLayout returns the layout of docs/architecture.md §3.4.2 for p.
@@ -171,9 +187,9 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	isNew := ctState(expr.CtStateBitNEW, expr.CmpOpNeq)
 	unestablished := ctState(expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED, expr.CmpOpEq)
 	// A meter breaks off the rule unless the source is over its limit.
-	l.add(featureSYN, tcpSYN(), isNew, saddr(v6),
+	l.addFlood(featureSYN, tcpSYN(), isNew, saddr(v6),
 		update("fgsyn", v6, limitOver(p.SynRate, p.SynBurst)), update("offsyn", v6))
-	l.add(featurePkt, unestablished, saddr(v6),
+	l.addFlood(featurePkt, unestablished, saddr(v6),
 		update("fgpkt", v6, limitOver(p.PktRate, p.PktBurst)), update("offpkt", v6))
 	// ct count walks the source's list of connections for every new one. In audit
 	// nothing is dropped, so the list would grow to the size of the conntrack
@@ -181,7 +197,7 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	// therefore not counted until its entry expires, and all other sources
 	// together only up to a limit. The limit breaks off the rule before the
 	// address is added to the set, so an uncounted connection leaves no trace.
-	l.add(featureConn, isNew, saddr(v6), notIn("offconn", v6), []expr.Any{limitTo(connCountRate, connCountBurst)},
+	l.addFlood(featureConn, isNew, saddr(v6), notIn("offconn", v6), []expr.Any{limitTo(connCountRate, connCountBurst)},
 		dynset(unix.NFT_DYNSET_OP_ADD, "fgconn", v6, &expr.Connlimit{Count: p.ConnLimit, Flags: expr.NFT_CONNLIMIT_F_INV}),
 		update("offconn", v6))
 
@@ -189,7 +205,7 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 		return
 	}
 	for _, m := range offenderSets {
-		l.add("", saddr(v6), lookup(m.set, v6), verdict(expr.VerdictDrop))
+		l.addFlood(featureDrop, saddr(v6), lookup(m.set, v6), verdict(expr.VerdictDrop))
 	}
 }
 
@@ -231,6 +247,12 @@ func (l *layout) add(feature string, parts ...[]expr.Any) {
 		r.exprs = append(r.exprs, p...)
 	}
 	l.rules = append(l.rules, r)
+}
+
+// addFlood is add for a rule of the Flood Guard.
+func (l *layout) addFlood(feature string, parts ...[]expr.Any) {
+	l.add(feature, parts...)
+	l.rules[len(l.rules)-1].floodGuard = true
 }
 
 // saddr matches the address family and loads the source address, which stays
@@ -297,6 +319,18 @@ func ctState(bits uint32, op expr.CmpOp) []expr.Any {
 	}
 }
 
+// ctStatusDNAT is "ct status dnat": the destination of the packet's connection
+// was translated, as for a published container port. It matches the packets of
+// both directions, and none without a connection.
+func ctStatusDNAT() []expr.Any {
+	const ipsDstNAT = 1 << 5 // IPS_DST_NAT, linux/netfilter/nf_conntrack_common.h
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeySTATUS, Register: 1},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(ipsDstNAT), Xor: make([]byte, 4)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+	}
+}
+
 // ---- install and compare ------------------------------------------------------
 
 // build queues the creation of the whole table on c and returns its sets by
@@ -320,7 +354,8 @@ func (l *layout) build(c *nftables.Conn) map[string]*nftables.Set {
 		sets[s.name] = set
 	}
 	policy := nftables.ChainPolicyAccept
-	for _, cs := range chainSpecs {
+	for i := range chainSpecs {
+		cs := &chainSpecs[i]
 		ch := c.AddChain(&nftables.Chain{
 			Name:     cs.name,
 			Table:    tab,
@@ -329,8 +364,8 @@ func (l *layout) build(c *nftables.Conn) map[string]*nftables.Set {
 			Priority: nftables.ChainPriorityRef(chainPriority),
 			Policy:   &policy,
 		})
-		for _, r := range l.rules {
-			c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: r.exprs})
+		for j := range l.rules {
+			c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: cs.exprs(&l.rules[j])})
 		}
 	}
 	return sets
@@ -359,13 +394,14 @@ func (l *layout) matches(c *nftables.Conn, t *nftables.Table) (bool, error) {
 	if ok, err := chainsMatch(c); !ok || err != nil {
 		return false, err
 	}
-	for _, cs := range chainSpecs {
+	for i := range chainSpecs {
+		cs := &chainSpecs[i]
 		rules, err := c.GetRules(t, &nftables.Chain{Name: cs.name})
 		if err != nil || len(rules) != len(l.rules) {
 			return false, err
 		}
-		for i, r := range rules {
-			if !reflect.DeepEqual(r.Exprs, l.rules[i].exprs) {
+		for j, r := range rules {
+			if !reflect.DeepEqual(r.Exprs, cs.exprs(&l.rules[j])) {
 				return false, nil
 			}
 		}
