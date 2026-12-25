@@ -42,6 +42,11 @@ var ErrStateLost = errors.New("nft: table replaced, but not all of its entries c
 // except by Replace, which then enforces what fits.
 var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
+// ErrAllowStale is wrapped by an error that means recorded entries are kept out
+// of the kernel because the last SetAllow failed: they may cover an address that
+// is protected by now.
+var ErrAllowStale = errors.New("nft: the allow list is out of date")
+
 // ErrOutcomeUnknown is wrapped by an error that means the kernel got a change,
 // but its answer was lost: the change may or may not be in effect.
 var ErrOutcomeUnknown = errors.New("nft: the kernel's answer was lost, the change may be in effect")

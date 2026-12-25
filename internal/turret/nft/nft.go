@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/nftables"
@@ -49,7 +50,8 @@ type nftFW struct {
 	// promise that every ban can be lifted.
 	mu        sync.Mutex           // serializes read-modify-write sequences; guards the fields below
 	recs      map[string]recordSet // set name -> requested entries; nil until loaded
-	left      map[string]recordSet // the part of recs that did not fit into the kernel
+	left      map[string]recordSet // the part of recs that is not in the kernel
+	stale     bool                 // the last SetAllow failed: left stays out, see fitting
 	merged    map[string]bool      // sets whose recs came from the kernel, see Overlap
 	unknown   bool                 // recs was dropped by a change with an unknown outcome
 	imported  map[string]recordSet // what Ensure found, for Imported
@@ -79,10 +81,13 @@ func NewNFT(p FloodPolicy, log *slog.Logger) (Firewall, error) {
 // sendBuffer is the limit for one transaction, receiveBuffer the one for its
 // unread acknowledgements. The kernel allocates only what is used. 50 000 IPv6
 // bans take 4 MB. Variables for tests.
-var (
-	sendBuffer    = 32 << 20
-	receiveBuffer = 32 << 20
-)
+var sendBuffer, receiveBuffer = bufferSize(32 << 20), bufferSize(32 << 20)
+
+func bufferSize(n int64) *atomic.Int64 {
+	v := new(atomic.Int64)
+	v.Store(n)
+	return v
+}
 
 // openConn returns a netlink connection that can carry a large transaction.
 // SetWriteBuffer and SetReadBuffer exceed net.core.{w,r}mem_max if Turret is
@@ -93,8 +98,8 @@ func openConn() (*nftables.Conn, error) {
 }
 
 func setBuffers(c *netlink.Conn) error {
-	_ = c.SetWriteBuffer(sendBuffer)
-	_ = c.SetReadBuffer(receiveBuffer)
+	_ = c.SetWriteBuffer(int(sendBuffer.Load()))
+	_ = c.SetReadBuffer(int(receiveBuffer.Load()))
 	return nil
 }
 
@@ -500,7 +505,11 @@ func (f *nftFW) write(c *nftables.Conn, now time.Time, parts ...setContent) erro
 }
 
 // fitting renders the records of a set for a transaction of at most limit
-// bytes, and returns the ones it had to leave out.
+// bytes, and returns the ones it had to leave out. Every record that gets into
+// a set passes through here. While the allow list is stale, the ones already
+// left out stay out: they may cover an address that is protected by now, and
+// the kernel would drop its traffic. Add takes its record out of f.left first,
+// because its caller has checked that one.
 func (f *nftFW) fitting(w *setSpec, now time.Time, limit int) (el []nftables.SetElement, left recordSet, size int) {
 	render := func(rs recordSet) ([]nftables.SetElement, int) {
 		el := rs.elements(w.interval, now)
@@ -513,8 +522,18 @@ func (f *nftFW) fitting(w *setSpec, now time.Time, limit int) (el []nftables.Set
 		return el, w.transactionSize(len(el)-ends, ends)
 	}
 	rs := f.recs[w.name]
+	left = recordSet{}
+	if f.stale {
+		rs = maps.Clone(rs)
+		for sp := range f.left[w.name] {
+			if deadline, ok := rs[sp]; ok && live(deadline, now) {
+				left[sp] = deadline
+				delete(rs, sp)
+			}
+		}
+	}
 	if el, size = render(rs); size <= limit {
-		return el, nil, size
+		return el, left, size
 	}
 	order := rs.longest(now)
 	first := func(n int) recordSet {
@@ -526,7 +545,6 @@ func (f *nftFW) fitting(w *setSpec, now time.Time, limit int) (el []nftables.Set
 	}
 	most := min(len(order), limit/minElementSize)
 	n := sort.Search(most, func(n int) bool { return w.maxSize(first(n+1), now) > limit })
-	left = make(recordSet, len(order)-n)
 	for _, r := range order[n:] {
 		left[r.span] = r.deadline
 	}
@@ -574,6 +592,10 @@ func (f *nftFW) Replace(entries []Entry) error {
 	for _, e := range es {
 		wanted[entrySet(e.Kind, e.Prefix)].add(prefixSpan(e.Prefix), e.Deadline)
 	}
+	oldLeft := f.left
+	if f.stale {
+		f.left = f.notBlocked(wanted)
+	}
 	f.recs = maps.Clone(wanted)
 	done, err := f.rewrite(c, t, recordSetNames...)
 	if errors.Is(err, ErrOutcomeUnknown) {
@@ -584,7 +606,7 @@ func (f *nftFW) Replace(entries []Entry) error {
 		if slices.Contains(done, name) {
 			f.merged[name] = false
 		} else {
-			f.recs[name] = old[name]
+			f.recs[name], f.left[name] = old[name], oldLeft[name]
 		}
 		missing += f.missing(name, wanted[name])
 	}
@@ -593,22 +615,52 @@ func (f *nftFW) Replace(entries []Entry) error {
 	}
 	f.imported = nil
 	if missing > 0 || err != nil {
-		return errors.Join(fmt.Errorf("%w: %d of %d bans and rate limits are not enforced", ErrTooLarge, missing, len(es)), err)
+		return errors.Join(fmt.Errorf("%w: %d of %d bans and rate limits are not enforced", f.leftOutReason(), missing, len(es)), err)
 	}
 	return nil
 }
 
 func entrySet(k Kind, p netip.Prefix) string { return setName(baseName(k), p.Addr().Is6()) }
 
+// leftOutReason is the error for entries that are recorded, but left out.
+func (f *nftFW) leftOutReason() error {
+	if f.stale {
+		return ErrAllowStale
+	}
+	return ErrTooLarge
+}
+
+// enforced returns what the kernel blocks through a set.
+func (f *nftFW) enforced(name string, now time.Time) []segment {
+	in := maps.Clone(f.recs[name])
+	for sp := range f.left[name] {
+		delete(in, sp)
+	}
+	return in.segments(now)
+}
+
+// notBlocked returns the wanted records that cover something the kernel does
+// not block now.
+func (f *nftFW) notBlocked(wanted map[string]recordSet) map[string]recordSet {
+	now := f.now()
+	out := make(map[string]recordSet, len(wanted))
+	for name, rs := range wanted {
+		segs := f.enforced(name, now)
+		out[name] = recordSet{}
+		for sp, deadline := range rs {
+			if !covered(segs, sp, now) {
+				out[name][sp] = deadline
+			}
+		}
+	}
+	return out
+}
+
 // missing counts the entries wanted in a set that the kernel does not enforce,
 // or not for as long as wanted.
 func (f *nftFW) missing(name string, wanted recordSet) int {
 	now := f.now()
-	enforced := maps.Clone(f.recs[name])
-	for sp := range f.left[name] {
-		delete(enforced, sp)
-	}
-	segs := enforced.segments(now)
+	segs := f.enforced(name, now)
 	n := 0
 	for sp, deadline := range wanted {
 		if live(deadline, now) && !covered(segs, sp, deadline) {
@@ -658,25 +710,44 @@ func (f *nftFW) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 		deadline = f.now().Add(ttl)
 	}
 	rs, sp := f.recs[name], prefixSpan(np)
+	left := f.left[name]
 	old, had := rs[sp]
+	_, wasLeft := left[sp]
 	rs.add(sp, deadline)
-	err = f.hasRoom(name)
-	if err == nil {
-		_, err = f.rewrite(c, t, name)
-	}
-	if err != nil {
+	delete(left, sp)
+	undo := func() {
 		if had {
 			rs[sp] = old
 		} else {
 			delete(rs, sp)
 		}
+		if wasLeft {
+			left[sp] = old
+		}
 	}
-	return err
+	if err := f.hasRoom(name, sp, old, had); err != nil {
+		undo()
+		return err
+	}
+	if _, err := f.rewrite(c, t, name); err != nil {
+		undo()
+		return err
+	}
+	if now := f.now(); len(f.left[name]) > 0 && !covered(f.enforced(name, now), sp, rs[sp]) {
+		// Only a prefix that was recorded before can be left out: a new one had
+		// to have room.
+		left, wasLeft = f.left[name], true
+		undo()
+		return fmt.Errorf("%w: %s is recorded, but there is no room to enforce it", ErrTooLarge, np)
+	}
+	return nil
 }
 
 // hasRoom returns an error unless the records of the set, and whatever is left
-// of them after any removal or expiry, fit into one transaction.
-func (f *nftFW) hasRoom(name string) error {
+// of them after any removal or expiry, fit into one transaction. The record sp
+// was just added, or changed from the deadline old if had is set. A change that
+// needs no more room than before is always accepted.
+func (f *nftFW) hasRoom(name string, sp span, old time.Time, had bool) error {
 	limit, err := sendLimit()
 	if err != nil {
 		return err
@@ -685,10 +756,22 @@ func (f *nftFW) hasRoom(name string) error {
 	if w.transactionSize(2*len(rs), 2*len(rs)) <= limit { // never more than two segments each
 		return nil
 	}
-	if w.maxSize(rs, f.now()) > limit {
-		return fmt.Errorf("%w: %s has no room for more than the %d entries it holds", ErrTooLarge, name, len(rs)-1)
+	now := f.now()
+	size := w.maxSize(rs, now)
+	if size <= limit {
+		return nil
 	}
-	return nil
+	held := len(rs)
+	if had {
+		before := maps.Clone(rs)
+		before[sp] = old
+		if size <= w.maxSize(before, now) {
+			return nil
+		}
+	} else {
+		held--
+	}
+	return fmt.Errorf("%w: %s holds %d entries and has no room for more", ErrTooLarge, name, held)
 }
 
 // Remove deletes exactly the record p. Addresses still covered by other
@@ -803,6 +886,14 @@ func mergePrefixes(ps []netip.Prefix) []netip.Prefix {
 }
 
 func (f *nftFW) SetAllow(ps []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	err := f.setAllow(ps)
+	f.stale = err != nil
+	return err
+}
+
+func (f *nftFW) setAllow(ps []netip.Prefix) error {
 	nps, err := normalizeAll(ps)
 	if err != nil {
 		return err
@@ -815,8 +906,6 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 			v4 = append(v4, p)
 		}
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	c, err := openConn()
 	if err != nil {
 		return err
@@ -968,7 +1057,7 @@ func (f *nftFW) expireDue() error {
 	f.failures = 0
 	f.notBefore = f.now().Add(expiryInterval)
 	if n := f.unenforced(); n > 0 {
-		return fmt.Errorf("%w: %d bans and rate limits are not enforced", ErrTooLarge, n)
+		return fmt.Errorf("%w: %d bans and rate limits are not enforced", f.leftOutReason(), n)
 	}
 	return nil
 }

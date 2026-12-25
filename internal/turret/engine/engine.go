@@ -177,14 +177,14 @@ func (e *Engine) initFirewall() error {
 	if err := e.d.FW.SetAllow(e.d.Protected.Prefixes()); err != nil {
 		return fmt.Errorf("engine: set allow list: %w", err)
 	}
+	e.mu.Lock() // the firewall may report trouble from now on
+	defer e.mu.Unlock()
 	e.d.FW.OnExpiry(e.expiryTrouble)
 	// bans.json is authoritative once it exists; without it (first run or
 	// lost state) what Ensure found in the kernel becomes the state.
 	if !haveState && !e.importKernel() {
 		return nil
 	}
-	e.mu.Lock() // sync starts a timer
-	defer e.mu.Unlock()
 	if err = e.sync(); errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
 		return nil // sync logged it and tries again; not starting would protect even less
 	}
@@ -198,16 +198,16 @@ func (e *Engine) initFirewall() error {
 // logged, once per reason, and tried again later; e.mu is held.
 //
 // The allow list goes first: a recorded ban that is not in the kernel yet may
-// cover an address that became protected since.
+// cover an address that became protected since. If that fails the firewall keeps
+// such bans out, but still gets the recorded prefixes back, which UNBAN needs.
 func (e *Engine) sync() error {
-	var err error
+	var allowErr error
 	if e.allowStale {
-		err = e.setAllow(e.prot.Load())
+		if allowErr = e.setAllow(e.prot.Load()); allowErr != nil {
+			allowErr = fmt.Errorf("engine: set allow list: %w", allowErr)
+		}
 	}
-	if err == nil {
-		err = e.replaceFromStore(e.d.Now())
-	}
-	if err != nil {
+	if err := errors.Join(allowErr, e.replaceFromStore(e.d.Now())); err != nil {
 		e.notEnforced(err)
 		if e.retry != nil {
 			e.retry.Reset(e.retryEvery)
@@ -781,8 +781,12 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 		detail += fmt.Sprintf("; %d narrower ban(s) inside it stay recorded and enforced, or will be when there is room: unban them too to lift them", n)
 	}
 	if n := e.d.FW.Unenforced(); n > 0 {
-		e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", nft.ErrTooLarge, n))
-		detail += fmt.Sprintf("; %d recorded ban(s) do not fit into the firewall now", n)
+		reason := nft.ErrTooLarge
+		if e.allowStale {
+			reason = nft.ErrAllowStale
+		}
+		e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", reason, n))
+		detail += fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
 	}
 	return applied("%s", detail)
 }

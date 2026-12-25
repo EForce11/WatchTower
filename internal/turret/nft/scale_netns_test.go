@@ -132,10 +132,10 @@ func TestBansAtScale(t *testing.T) {
 // is exported for the tests of package nft_test.
 func LimitTransactions(t *testing.T, size int) (undo func()) {
 	t.Helper()
-	old := sendBuffer
-	undo = func() { sendBuffer = old }
+	old := sendBuffer.Load()
+	undo = func() { sendBuffer.Store(old) }
 	t.Cleanup(undo)
-	sendBuffer = size / 2 // the kernel doubles it
+	sendBuffer.Store(int64(size / 2)) // the kernel doubles it
 	return undo
 }
 
@@ -463,10 +463,10 @@ func TestTooLargeReplaceOnKeptTable(t *testing.T) {
 // which it has committed by then.
 func loseAnswers(t *testing.T) (undo func()) {
 	t.Helper()
-	old := receiveBuffer
-	undo = func() { receiveBuffer = old }
+	old := receiveBuffer.Load()
+	undo = func() { receiveBuffer.Store(old) }
 	t.Cleanup(undo)
-	receiveBuffer = 1 // the kernel raises it to its minimum
+	receiveBuffer.Store(1) // the kernel raises it to its minimum
 	return undo
 }
 
