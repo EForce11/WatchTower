@@ -32,6 +32,19 @@ const (
 	dynamicSetSize = 65535       // bounds kernel memory; a full set fails open
 )
 
+// The connection meter counts at most this many new connections, of all sources
+// together, per rule (two chains, two address families). To count one, the
+// kernel walks the list of its source's connections, which has about conn_limit
+// entries at most. Many sources that each stay below conn_limit are never
+// listed, so without this limit their walks add up to a whole CPU core. With it,
+// a rule visits at most about connCountRate * conn_limit entries per second:
+// 128 000 with the default of 512. New connections beyond the limit pass
+// uncounted.
+const (
+	connCountRate  = 250 // per second
+	connCountBurst = 250
+)
+
 type setSpec struct {
 	name           string
 	kind           Kind // of the entries, in recordSets
@@ -97,7 +110,7 @@ const (
 	featureRateLimit = "per-source rate limit (dynamic set with limit)"
 	featureSYN       = "flood guard SYN meter (dynamic set with limit, ct state)"
 	featurePkt       = "flood guard packet meter (dynamic set with limit, ct state)"
-	featureConn      = "flood guard connection meter (dynamic set with ct count)"
+	featureConn      = "flood guard connection meter (limit, dynamic set with ct count)"
 )
 
 type ruleSpec struct {
@@ -165,8 +178,10 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	// ct count walks the source's list of connections for every new one. In audit
 	// nothing is dropped, so the list would grow to the size of the conntrack
 	// table and one source could keep a CPU core busy. A listed source is
-	// therefore not counted until its entry expires.
-	l.add(featureConn, isNew, saddr(v6), notIn("offconn", v6),
+	// therefore not counted until its entry expires, and all other sources
+	// together only up to a limit. The limit breaks off the rule before the
+	// address is added to the set, so an uncounted connection leaves no trace.
+	l.add(featureConn, isNew, saddr(v6), notIn("offconn", v6), []expr.Any{limitTo(connCountRate, connCountBurst)},
 		dynset(unix.NFT_DYNSET_OP_ADD, "fgconn", v6, &expr.Connlimit{Count: p.ConnLimit, Flags: expr.NFT_CONNLIMIT_F_INV}),
 		update("offconn", v6))
 
@@ -253,8 +268,12 @@ func dynset(op uint32, base string, v6 bool, stateful ...expr.Any) []expr.Any {
 	return []expr.Any{&expr.Dynset{SrcRegKey: 1, SetName: setName(base, v6), Operation: op, Exprs: stateful}}
 }
 
-func limitOver(perSecond, burst uint32) expr.Any {
-	return &expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(perSecond), Unit: expr.LimitTimeSecond, Burst: burst, Over: true}
+// limitOver matches the packets beyond the limit, limitTo those within it.
+func limitOver(perSecond, burst uint32) expr.Any { return limit(perSecond, burst, true) }
+func limitTo(perSecond, burst uint32) expr.Any   { return limit(perSecond, burst, false) }
+
+func limit(perSecond, burst uint32, over bool) expr.Any {
+	return &expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(perSecond), Unit: expr.LimitTimeSecond, Burst: burst, Over: over}
 }
 
 // tcpSYN is "tcp flags syn": the SYN bit is set, whatever the others are.

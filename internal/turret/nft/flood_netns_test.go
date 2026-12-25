@@ -437,6 +437,44 @@ func TestConnLimitAudit(t *testing.T) {
 	})
 }
 
+// countBefore puts a counter right before the statement that adds to set, so it
+// sees every packet that gets there. Call it before Ensure.
+func countBefore(t *testing.T, fw Firewall, set string) {
+	t.Helper()
+	impl, ok := fw.(*nftFW)
+	if !ok {
+		t.Fatal("NewNFT returned another type")
+	}
+	for i := range impl.layout.rules {
+		r := &impl.layout.rules[i]
+		if at := meterIndex(r.exprs, set); at >= 0 {
+			r.exprs = slices.Insert(slices.Clone(r.exprs), at, expr.Any(&expr.Counter{}))
+		}
+	}
+}
+
+// counted returns what the counter of countBefore saw in the input chain.
+func counted(t *testing.T, set string) uint64 {
+	t.Helper()
+	rules, err := newConn(t).GetRules(inetTable(TableName), &nftables.Chain{Name: "input"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rules {
+		at := meterIndex(r.Exprs, set)
+		if at < 0 {
+			continue
+		}
+		c, ok := r.Exprs[at-1].(*expr.Counter)
+		if !ok {
+			t.Fatalf("no counter in %s", describeRule(r.Exprs))
+		}
+		return c.Packets
+	}
+	t.Fatalf("no rule uses %s", set)
+	return 0
+}
+
 // The kernel walks the list of a source's connections for every new one it
 // counts. In audit nothing is dropped, so without a bound a single source could
 // keep a CPU core busy.
@@ -448,18 +486,8 @@ func TestListedSourceIsNotCounted(t *testing.T) {
 		pol.ConnLimit = 10
 		pol.BlockFor = time.Minute
 		fw := newFWWith(t, pol)
-		impl, ok := fw.(*nftFW)
-		if !ok {
-			t.Fatal("NewNFT returned another type")
-		}
-		// A counter right before the count sees every connection that gets there.
 		set := "fgconn" + fam.suffix
-		for i := range impl.layout.rules {
-			r := &impl.layout.rules[i]
-			if at := meterIndex(r.exprs, set); at >= 0 {
-				r.exprs = slices.Insert(slices.Clone(r.exprs), at, expr.Any(&expr.Counter{}))
-			}
-		}
+		countBefore(t, fw, set)
 		if err := fw.Ensure(); err != nil {
 			t.Fatal(err)
 		}
@@ -469,26 +497,84 @@ func TestListedSourceIsNotCounted(t *testing.T) {
 			received(t, sink, 50) // audit drops nothing
 		}
 		mustOffend(t, fw, MeterConn, fam.host)
-		rules, err := newConn(t).GetRules(inetTable(TableName), &nftables.Chain{Name: "input"})
-		if err != nil {
+		// The one over the limit lists the source.
+		if got, want := counted(t, set), uint64(pol.ConnLimit)+1; got != want {
+			t.Fatalf("%d of %d connections were counted, want %d", got, flows, want)
+		}
+	})
+}
+
+// addSources gives the peer n more addresses and returns them.
+func (p *peer) addSources(t *testing.T, fam *family, n int) []string {
+	t.Helper()
+	h, err := netlink.NewHandleAt(p.ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	l, err := h.LinkByName("wtb0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	format, bits := "10.99.0.%d", 24
+	if fam.suffix == "6" {
+		format, bits = "fd99::1:%d", 64
+	}
+	out := make([]string, 0, n)
+	for i := range n {
+		ip := fmt.Sprintf(format, 100+i)
+		a := &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(bits, netip.MustParseAddr(ip).BitLen())}, Flags: unix.IFA_F_NODAD}
+		if err := h.AddrAdd(l, a); err != nil {
 			t.Fatal(err)
 		}
-		for _, r := range rules {
-			at := meterIndex(r.Exprs, set)
-			if at < 0 {
-				continue
-			}
-			c, ok := r.Exprs[at-1].(*expr.Counter)
-			if !ok {
-				t.Fatalf("no counter in %s", describeRule(r.Exprs))
-			}
-			// The one over the limit lists the source.
-			if want := uint64(pol.ConnLimit) + 1; c.Packets != want {
-				t.Fatalf("%d of %d connections were counted, want %d", c.Packets, flows, want)
-			}
-			return
+		out = append(out, ip)
+	}
+	return out
+}
+
+// Many sources, each below conn_limit, must not add up to an unbounded number of
+// list walks. What is over the total limit passes uncounted, the other meters
+// still see it, and the meter works again after the flood.
+func TestConnMeterTotalIsLimited(t *testing.T) {
+	const sources, flows, perSecond, burst = 100, 40, 250, 250
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		addrs := p.addSources(t, fam, sources)
+		pol := auditPolicy()
+		pol.ConnLimit = 100
+		fw := newFWWith(t, pol)
+		set := "fgconn" + fam.suffix
+		countBefore(t, fw, set)
+		if err := fw.Ensure(); err != nil {
+			t.Fatal(err)
 		}
-		t.Fatalf("no rule uses %s", set)
+		sink := listenUDP(t, fam.server)
+		start := time.Now()
+		for _, a := range addrs {
+			p.udpFlows(t, flows, a, sink.LocalAddr().String())
+			received(t, sink, flows) // an uncounted connection passes
+		}
+		elapsed := time.Since(start)
+		got, limit := counted(t, set), uint64(burst+perSecond*elapsed.Seconds())+1
+		t.Logf("%d of %d new connections in %v were counted, at most %d allowed", got, sources*flows, elapsed.Round(time.Millisecond), limit)
+		if sources*flows < 2*limit {
+			t.Fatal("too slow: proves nothing")
+		}
+		if got < burst || got > limit {
+			t.Fatalf("counted %d, want %d to %d", got, burst, limit)
+		}
+		mustHaveNoOffenders(t, fw)
+		for _, a := range addrs {
+			if !hasStart(t, "fgpkt"+fam.suffix, netip.MustParseAddr(a)) {
+				t.Fatalf("the packet meter missed %s", a)
+			}
+		}
+
+		time.Sleep(burst * time.Second / perSecond) // the full burst is available again
+		p.udpFlows(t, int(pol.ConnLimit), fam.host, sink.LocalAddr().String())
+		mustHaveNoOffenders(t, fw) // exactly at the limit
+		p.udpFlows(t, 1, fam.host, sink.LocalAddr().String())
+		mustOffend(t, fw, MeterConn, fam.host)
 	})
 }
 
