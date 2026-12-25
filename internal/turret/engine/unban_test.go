@@ -2,10 +2,14 @@ package engine
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,30 +97,40 @@ func TestUnbanRangeSaysWhatRemains(t *testing.T) {
 	e.expect(e.auto("b2", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60), okRes)
 	e.expect(e.admin("b3", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.6", 0), okRes)
 	e.expect(e.auto("b4", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.77", 60), okRes)
-	e.expectDetail(e.auto("u", unbanAction, "203.0.113.0/28", 0), okRes, "unban 203.0.113.0/28; 2 narrower ban(s) inside it remain")
+	e.expectDetail(e.auto("u", unbanAction, "203.0.113.0/28", 0), okRes, "unban 203.0.113.0/28; 2 narrower ban(s) inside it stay recorded and enforced, or will be when there is room: unban them too to lift them")
 	if e.blocked("203.0.113.1") || !e.blocked("203.0.113.5") || !e.blocked("203.0.113.6") {
 		t.Fatal("want only the /28 lifted")
 	}
 	e.expectDetail(e.auto("none", unbanAction, "203.0.113.200", 0), okRes, "unban 203.0.113.200/32") // never banned
 }
 
-// tightFirewall has no room for the persisted bans while full is set.
+// tightFirewall has room for a single ban while full is set.
 type tightFirewall struct {
 	*nft.Fake
 	full     atomic.Bool
+	left     atomic.Int32
 	replaces atomic.Int32
+	onExpiry func(error)
 }
 
 func (f *tightFirewall) Replace(es []nft.Entry) error {
 	f.replaces.Add(1)
-	if f.full.Load() {
-		return fullFirewall{}.Replace(es)
+	if !f.full.Load() || len(es) < 2 {
+		f.left.Store(0)
+		return f.Fake.Replace(es)
 	}
-	return f.Fake.Replace(es)
+	f.left.Store(int32(len(es) - 1))
+	if err := f.Fake.Replace(es[:1]); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %d of %d bans are not enforced", nft.ErrTooLarge, len(es)-1, len(es))
 }
 
-// keptTable restarts on the merged kernel state of two bans, .4 and .5, that
-// bans.json could not replace.
+func (f *tightFirewall) Unenforced() int         { return int(f.left.Load()) }
+func (f *tightFirewall) OnExpiry(fn func(error)) { f.onExpiry = fn }
+
+// keptTable restarts on the merged kernel state of two bans, .4 and .5, with
+// room for only one of them.
 func (e *env) keptTable() *tightFirewall {
 	e.t.Helper()
 	e.expect(e.auto("k1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 600), okRes)
@@ -126,23 +140,98 @@ func (e *env) keptTable() *tightFirewall {
 	}
 	fw := &tightFirewall{Fake: nft.NewFakeFrom(e.fw)}
 	fw.full.Store(true)
-	if logs := e.startOn(fw.Fake, fw); !strings.Contains(logs, "level=ERROR") {
+	if logs := e.startOn(fw.Fake, fw); !strings.Contains(logs, "level=ERROR") || !strings.Contains(logs, "1 of 2 bans are not enforced") {
 		e.t.Fatalf("log = %s", logs)
 	}
 	return fw
 }
 
-func TestUnbanAfterTooLargeReplaceOnKeptTable(t *testing.T) {
+func TestUnbanWhileBansDoNotFit(t *testing.T) {
 	e := newEnv(t)
-	fw := e.keptTable()
-	e.expectNotLifted(e.auto("u1", unbanAction, "203.0.113.4", 0), "203.0.113.4", failedRes, "203.0.113.4/31")
-	fw.full.Store(false)
-	e.expect(e.auto("u2", unbanAction, "203.0.113.4", 0), okRes)
-	if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
-		t.Fatal("want exactly .4 lifted")
+	e.keptTable()
+	r := e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), okRes)
+	if !strings.Contains(r.GetDetail(), "1 recorded ban(s) do not fit") {
+		t.Errorf("detail = %q", r.GetDetail())
+	}
+	if e.blocked("203.0.113.4") {
+		t.Fatal("still blocked after APPLIED")
 	}
 	if s := e.stateFile(); strings.Contains(s, "203.0.113.4/32") || !strings.Contains(s, "203.0.113.5/32") {
 		t.Fatalf("bans.json = %s", s)
+	}
+}
+
+// A ban can be wider than any command may add: the kernel merged two /16.
+func TestUnbanImportedRangeWiderThanBansMayBe(t *testing.T) {
+	e := newEnv(t)
+	e.restartFresh(e.kernelWith(
+		nft.Entry{Kind: nft.KindPerm, Prefix: pfx("198.18.0.0/16")},
+		nft.Entry{Kind: nft.KindPerm, Prefix: pfx("198.19.0.0/16")},
+	))
+	e.expectNotLifted(e.admin("a", unbanAction, "198.18.0.1", 0), "198.18.0.1", failedRes, "unban 198.18.0.0/15 instead")
+	e.expect(e.admin("b", unbanAction, "198.18.0.0/15", 0), okRes)
+	if e.blocked("198.18.0.1") {
+		t.Fatal("still blocked after APPLIED")
+	}
+	e.expect(e.admin("c", synapsev1.Action_ACTION_BAN_PERM, "198.18.0.0/15", 0), safetyRef)
+}
+
+func TestFirewallTroubleDoesNotPostponeSync(t *testing.T) {
+	old := syncRetry
+	t.Cleanup(func() { syncRetry = old })
+	syncRetry = 300 * time.Millisecond
+	e := newEnv(t)
+	fw := &tightFirewall{Fake: nft.NewFakeAt(e.clk.Now)}
+	e.startOn(fw.Fake, fw)
+	e.expect(e.auto("b", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 600), okRes)
+	n := 0
+	waitFor(t, "a sync in spite of new trouble every few milliseconds", func() bool {
+		n++
+		e.fw.FailNext(nft.ErrOutcomeUnknown)
+		e.eng.Handle(e.auto(fmt.Sprintf("t%d", n), synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 600))
+		return fw.replaces.Load() > 0
+	})
+}
+
+func TestExpiryTroubleStartsSync(t *testing.T) {
+	retryFast(t)
+	e := newEnv(t)
+	fw := &tightFirewall{Fake: nft.NewFakeAt(e.clk.Now)}
+	e.startOn(fw.Fake, fw)
+	fw.onExpiry(nft.ErrTooLarge)
+	waitFor(t, "a sync", func() bool { return fw.replaces.Load() > 0 })
+}
+
+// A recorded ban that is not in the kernel yet may cover an address that is
+// protected since: the allow list must be there first.
+func TestSyncInstallsStaleAllowListFirst(t *testing.T) {
+	retryFast(t)
+	e := newEnv(t)
+	fw := e.keptTable()
+	var mu sync.Mutex
+	refuse := true
+	fw.OnCall(func(c nft.Call) {
+		mu.Lock()
+		defer mu.Unlock()
+		if c.Op == "SetAllow" && refuse {
+			fw.FailNext(errors.New("no allow list"))
+		}
+	})
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "203.0.113.5")); err == nil {
+		t.Fatal("SetProtected hid the failure")
+	}
+	fw.full.Store(false)
+	n := fw.replaces.Load()
+	time.Sleep(10 * syncRetry)
+	if fw.replaces.Load() != n || e.blocked("203.0.113.5") {
+		t.Fatal("bans were enforced before the allow list")
+	}
+	mu.Lock()
+	refuse = false
+	mu.Unlock()
+	waitFor(t, "the bans", func() bool { return fw.replaces.Load() > n })
+	if !slices.Contains(fw.Allow(), pfx("203.0.113.5/32")) {
+		t.Fatalf("allow = %v", fw.Allow())
 	}
 }
 
@@ -173,7 +262,7 @@ func TestBansThatDidNotFitAreRetried(t *testing.T) {
 		t.Fatalf("%d attempts in %v, want at most %d", n, time.Since(started), most)
 	}
 	fw.full.Store(false)
-	waitFor(t, "the bans to be enforced", func() bool { return fw.Has(nft.KindBan, pfx("203.0.113.4/32")) })
+	waitFor(t, "the bans to be enforced", func() bool { return fw.Has(nft.KindBan, pfx("203.0.113.5/32")) })
 	if err := e.eng.Close(); err != nil { // waits for a running retry
 		t.Fatal(err)
 	}
@@ -197,7 +286,7 @@ func TestSyncIsLoggedOncePerReason(t *testing.T) {
 	e.start()
 	waitFor(t, "a few retries", func() bool { return fw.replaces.Load() >= 4 })
 	fw.full.Store(false)
-	waitFor(t, "the bans to be enforced", func() bool { return fw.Has(nft.KindBan, pfx("203.0.113.4/32")) })
+	waitFor(t, "the bans to be enforced", func() bool { return fw.Has(nft.KindBan, pfx("203.0.113.5/32")) })
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +327,10 @@ func TestUnknownOutcomeIsRepaired(t *testing.T) {
 func TestImportThatIsNeitherSavedNorEnforced(t *testing.T) {
 	retryFast(t)
 	e := newEnv(t)
-	fake := e.kernelWith(nft.Entry{Kind: nft.KindPerm, Prefix: pfx("203.0.113.4/32")})
+	fake := e.kernelWith(
+		nft.Entry{Kind: nft.KindPerm, Prefix: pfx("203.0.113.4/32")},
+		nft.Entry{Kind: nft.KindPerm, Prefix: pfx("203.0.113.9/32")},
+	)
 	fw := &tightFirewall{Fake: fake}
 	fw.full.Store(true)
 	var logs bytes.Buffer

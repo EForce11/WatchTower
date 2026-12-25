@@ -54,6 +54,37 @@ var recordSets = []setSpec{
 	{name: "ratelim6", kind: KindRateLimit, v6: true, timeout: true},
 }
 
+// recordSetNames lists recordSets in the order they are written if each needs
+// its own transaction: permanent bans first.
+var recordSetNames = []string{"perm4", "perm6", "ban4", "ban6", "ratelim4", "ratelim6"}
+
+func recordSpec(name string) *setSpec {
+	return &recordSets[slices.IndexFunc(recordSets, func(s setSpec) bool { return s.name == name })]
+}
+
+// transactionSize returns the bytes of the transaction that replaces the
+// content of the set with that many start (or single) and end elements.
+func (w *setSpec) transactionSize(starts, ends int) int {
+	attr := func(n int) int { return 4 + (n+3)&^3 }
+	header := 16 + 4 + attr(len(TableName)+1) + attr(len(w.name)+1) // nlmsghdr, nfgenmsg, names
+	key := attr(attr(int(keyType(w.v6).Bytes)))
+	start, end := 4+key, 4+key+attr(4) // the list entry, the key, the flags
+	if w.timeout {
+		start += attr(8)
+	}
+	messages := (starts + ends + maxElementsPerMessage - 1) / maxElementsPerMessage
+	return 2*(16+4) + header + messages*(header+attr(4)+4) + starts*start + ends*end
+}
+
+// maxSize bounds the size for rs and for every part of it.
+func (w *setSpec) maxSize(rs recordSet, now time.Time) int {
+	if !w.interval {
+		return w.transactionSize(len(rs), 0)
+	}
+	n := rs.maxSegments(now)
+	return w.transactionSize(n, n)
+}
+
 // allowSets mirror the protected addresses. SetAllow owns them; they are read
 // only to carry them over when the table is replaced.
 var allowSets = []setSpec{

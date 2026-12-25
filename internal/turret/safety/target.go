@@ -36,6 +36,23 @@ const (
 // ParseNetTarget parses a single IP (to /32 or /128; IPv4-mapped IPv6 is
 // unmapped) or a CIDR no broader than /16 (IPv4) or /32 (IPv6).
 func ParseNetTarget(s string) (netip.Prefix, error) {
+	p, err := ParseUnbanTarget(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	limit := minPrefixV6
+	if p.Addr().Is4() {
+		limit = minPrefixV4
+	}
+	if p.Bits() < limit {
+		return netip.Prefix{}, fmt.Errorf("target %q: prefix broader than /%d", s, limit)
+	}
+	return p, nil
+}
+
+// ParseUnbanTarget is ParseNetTarget without the limit on the width: a ban
+// imported from the kernel can be wider, and must not be impossible to lift.
+func ParseUnbanTarget(s string) (netip.Prefix, error) {
 	if !strings.Contains(s, "/") {
 		a, err := netip.ParseAddr(s)
 		if err != nil || a.Zone() != "" {
@@ -50,13 +67,6 @@ func ParseNetTarget(s string) (netip.Prefix, error) {
 	}
 	if p.Addr().Zone() != "" || p.Addr().Is4In6() {
 		return netip.Prefix{}, fmt.Errorf("invalid target %q", s)
-	}
-	limit := minPrefixV6
-	if p.Addr().Is4() {
-		limit = minPrefixV4
-	}
-	if p.Bits() < limit {
-		return netip.Prefix{}, fmt.Errorf("target %q: prefix broader than /%d", s, limit)
 	}
 	return p.Masked(), nil
 }

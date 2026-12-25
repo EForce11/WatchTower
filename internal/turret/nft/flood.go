@@ -38,7 +38,8 @@ var ErrUnsupported = errors.New("nft: not supported by this kernel")
 var ErrStateLost = errors.New("nft: table replaced, but not all of its entries could be kept")
 
 // ErrTooLarge is wrapped by an error that means a change needs a bigger
-// transaction than the kernel accepts from this process. Nothing was changed.
+// transaction than the kernel accepts from this process. Nothing was changed,
+// except by Replace, which then enforces what fits.
 var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
 // ErrOutcomeUnknown is wrapped by an error that means the kernel got a change,
