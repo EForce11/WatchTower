@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
+
 ---
 
 ## [0.4.0] — 2026-11-27

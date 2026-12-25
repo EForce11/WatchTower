@@ -1,9 +1,9 @@
-# 🏛️ WatchTower XDR — System Design Document v3.3
+# 🏛️ WatchTower XDR — System Design Document v3.4
 
-**Project Status:** Pre-Alpha, Single-Maintainer, Active Development ⚠️ | Code: Pre-Release (`v0.2.0` → v3.2 architectural transition)
-**Last Updated:** 2026-11-27
+**Project Status:** Pre-Alpha, Single-Maintainer, Active Development ⚠️ | Code: Pre-Release (`v0.4.0`, Phase 1 complete)
+**Last Updated:** 2026-12-25
 **Architect & Developer:** Emir Furkan Ulu
-**Vision:** "Simple setup, bounded and reversible self-inflicted risk, explainable fleet-wide detection and response powered by deterministic rules — with AI as an optional, advisory analyst."
+**Vision:** "Simple setup, bounded and reversible self-inflicted risk, explainable detection and response for everything you run at home and in the cloud, powered by deterministic rules — with AI as an optional, advisory analyst."
 
 > **Documentation rule (carried over from v2.2):** a ✅ in this document means *verified in code and CI*, not *designed*. Everything in this document is a design target unless explicitly marked ✅.
 
@@ -13,7 +13,20 @@ Previous revisions live in [`docs/archive/`](archive/).
 
 ## 🔍 Version History
 
-### v3.2 → v3.3 (Core Decides, Kernel Flood Guard, Audit by Default) ⭐ CURRENT
+### v3.3 → v3.4 (Homelab, IoT and Small Cloud) ⭐ CURRENT
+
+The trust model and the enforcement design of v3.3 are unchanged. v3.4 widens what WatchTower can protect and makes installation part of the design.
+
+1. **Agentless devices** (§3.7). Cameras, plugs, TVs and other devices that cannot run an agent become first-class entities. An optional network sensor role in Sentry discovers them; DNS, DHCP, router and Home Assistant data describe what they do.
+2. **Device response** (§3.7.4). WatchTower first blocks the device's DNS through Pi-hole or AdGuard Home. If that is not enough, it cuts the device's access to every host with an agent.
+3. **Services behind a proxy** (§3.3.7). The real client address is read from logs, only through proxies the operator trusts. A trusted proxy is never banned, and WatchTower says so when it cannot block an attacker at the host.
+4. **Per-group enforcement** (§3.1.3). `audit`/`enforce` can be set per agent or group, and the console summarises what enforcement would have done.
+5. **Installation and connectivity** (§6.1–§6.3). Core ships as a Docker Compose stack for a dedicated machine or VM; agents ship as signed packages. Tailscale or WireGuard is optional, and `doctor` explains connection and permission problems.
+6. **Console access corrected** (§3.6.3). Passkeys need a domain name and a trusted certificate, so they could not have worked on `https://10.8.0.1:8443` as v3.3 described.
+7. **Resilience** (§3.1.7, §3.3.6, §5.6). Protection against banning your own home, a bounded event spool while Core is unreachable, and encrypted backup and restore.
+8. **Roadmap** (§7). A usable single-server release comes at v0.7.0. eBPF, baselines, CTI feeds, decoys and the AI analyst move after v1.0.
+
+### v3.2 → v3.3 (Core Decides, Kernel Flood Guard, Audit by Default)
 
 Response decisions move to Core. Agents become sensors and executors; the only local, automatic response left is a kernel-level flood guard.
 
@@ -80,7 +93,7 @@ v3.1 got the direction right (scope cut, privilege split, CSR PKI, read-only FIM
 3. [Component Specifications](#3-component-specifications)
 4. [Data Model, Detection & Storage](#4-data-model-detection--storage)
 5. [Security, PKI & Trust Boundaries](#5-security-pki--trust-boundaries)
-6. [Operational Procedures & CLI](#6-operational-procedures--cli)
+6. [Installation, Operations & CLI](#6-installation-operations--cli)
 7. [Development Roadmap](#7-development-roadmap)
 8. [Migration From the Current Codebase](#8-migration-from-the-current-codebase)
 9. [Threat Model & Known Limitations](#9-threat-model--known-limitations)
@@ -91,7 +104,17 @@ v3.1 got the direction right (scope cut, privilege split, CSR PKI, read-only FIM
 
 ### 1.1 Project Vision
 
-WatchTower XDR is a self-hosted, open-source detection and response platform for small-to-medium Linux server fleets (VPS, bare metal, hybrid; roughly 1–200 hosts). It collects host, application and network telemetry into one normalized model, correlates weak signals **across layers and across hosts**, and responds with bounded, reversible actions — escalating to a human for anything destructive.
+WatchTower XDR is a self-hosted, open-source detection and response platform for homelabs and small fleets: home servers, the IoT devices around them, and the VPSes and containerised services that run in the cloud. It is useful on a single machine and designed for up to about 200 agents. It collects host, application and network telemetry into one normalized model, correlates weak signals **across layers and across hosts**, and responds with bounded, reversible actions — escalating to a human for anything destructive.
+
+**What it covers in v1:**
+
+| Asset | How it is seen | How WatchTower responds |
+|---|---|---|
+| Home server, VPS, Docker/Podman host | `wt-sentry` on the host | `wt-turret`: bans, rate limits, approved process kill |
+| IoT and other agentless devices | Network sensor, DNS/DHCP/router logs, Home Assistant (§3.7) | DNS block, then no access to hosts with an agent (§3.7.4) |
+| Service behind a proxy or tunnel | Real client address from logs (§3.3.7) | Detected and reported; not blockable at the host |
+
+**Not in v1:** Kubernetes, router integrations and blocking through the proxy (planned after v1). **Not planned:** running WatchTower as an inline gateway (if it failed, the home would lose its network), a relay service of our own, and agents for services without host access (Fargate, Cloud Run).
 
 **What makes it XDR rather than "Fail2Ban with a database":**
 
@@ -124,10 +147,11 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 | Process telemetry | `cilium/ebpf` (Tier A), auditd log (Tier B), `/proc` (Tier C) | See §3.3.3 |
 | Detection rules | Sigma-compatible YAML (subset) | Community format, reviewable, testable |
 | AI (optional) | Any OpenAI-compatible HTTP API (OpenRouter, Bedrock gateway, Ollama, vLLM, llama-server) | Provider-agnostic, local-model friendly |
-| Notifications | ntfy (self-hostable) | Push notifications with action buttons |
+| Notifications | ntfy (self-hostable), generic webhook | Push notifications with deep links; the webhook reaches Telegram, Discord, Home Assistant and others |
 | Web Console | Svelte 5 + TypeScript SPA, embedded in `wt-core` via `go:embed`; Connect RPC API | One binary to deploy; same API as `wt-cli`; Node.js only at build time |
 | Metrics exploration (optional) | Grafana 10+ | Read-only PostgreSQL role, no hard dependency |
-| Management plane | WireGuard | Kernel-native, simple, encrypted admin network |
+| Remote access (optional) | Tailscale or WireGuard | Connects agents and administrators outside the LAN (§6.2) |
+| Core packaging | Docker Compose | Core and PostgreSQL + TimescaleDB start with one command (§6.1) |
 
 ---
 
@@ -171,7 +195,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 │  │  • Midbrain: CTI feed poller → signed IOC bundles                   │  │
 │  │  • Policy Engine + Core Automation Key (network actions only)       │  │
 │  │  • Approval queue (destructive actions need admin signature)        │  │
-│  │  • Visual Cortex: embedded Web Console (WireGuard only)             │  │
+│  │  • Visual Cortex: embedded Web Console (LAN or tunnel only)         │  │
 │  └──────┬──────────────────────────┬───────────────────────────────────┘  │
 │         │ pgx                      │ gRPC, loopback, optional             │
 │         ▼                          ▼                                      │
@@ -182,7 +206,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 │  │ approvals, audit     │                                                 │
 │  └──────────────────────┘                                                 │
 └───────────┬───────────────────────────────────────────────────────────────┘
-            │ WireGuard (management network, e.g. 10.8.0.0/24)
+            │ LAN, Tailscale or WireGuard (never a public address by default)
 ┌───────────▼───────────────────────────────────────────────────────────────┐
 │ ADMINISTRATOR PLANE  (conscious override)                                 │
 │  • wt-cli with Administrator Approval Key (signs destructive actions)     │
@@ -200,11 +224,14 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 | `wt-sentry` → `wt-core` | gRPC :50051 | mTLS (agent cert from CSR enrollment) | Event batches, heartbeat (incl. collector tier), `CommandStream`, IOC/rule bundle sync |
 | `wt-core` → `wt-frontal` | gRPC 127.0.0.1:50052 | Loopback + shared secret (mTLS optional) | `IncidentContext` → `Assessment` |
 | `wt-frontal` → LLM | HTTPS | API key | Schema-constrained inference |
-| `wt-core` → ntfy | HTTPS | ntfy access token | Notifications with deep links |
-| `wt-cli` → `wt-core` | Connect/gRPC over WireGuard | mTLS (admin cert) | Queries, approvals (carrying admin signatures) |
-| Browser → `wt-core` console | Connect (HTTP/JSON) over HTTPS, WireGuard only | Passkey session cookie + CSRF header; per-approval passkey signature | Web Console (§3.6) |
+| `wt-core` → ntfy / webhook | HTTPS | Access token | Notifications with deep links |
+| `wt-cli` → `wt-core` | Connect/gRPC over LAN or tunnel | mTLS (admin cert) | Queries, approvals (carrying admin signatures) |
+| Browser → `wt-core` console | Connect (HTTP/JSON) over HTTPS, LAN or tunnel | Session cookie (passkey, or password + TOTP) + CSRF header; per-approval passkey signature | Web Console (§3.6) |
+| `wt-core` → Pi-hole / AdGuard Home | HTTP(S) API | API credential | DNS query log, device DNS block (§3.7) |
+| `wt-core` → Home Assistant | HTTP(S)/WebSocket API | Token of a dedicated non-admin user | Device list, failed logins (§3.7.2) |
+| Router and other devices → network sensor | Syslog | Source address allow-list | DHCP and firewall logs |
 
-The agent always initiates the connection to Core. Agents need no inbound ports.
+The agent always initiates the connection to Core. Agents need no inbound ports, except the syslog port on a host where the network sensor role receives router logs.
 
 ### 2.3 Module Codenames
 
@@ -220,8 +247,9 @@ Biological names are documentation and package codenames. Binaries keep function
 | Sensory Nerves | `wt-sentry` | Telemetry collection, local detection |
 | Motor Nerves | `wt-turret` | Privileged enforcement |
 | Flood Guard | nftables meters in `inet watchtower` | Kernel-level, per-source flood throttling; the only automatic local response |
+| Peripheral Vision | `internal/sentry/netsensor`, `internal/core/devices` | Agentless device discovery, inventory and response |
 | Synapse | `pkg/synapse` | Protobuf contracts (remote + local IPC) |
-| Amygdala | `internal/sentry/decoy` (v1.x) | Canary files / decoy credentials |
+| Amygdala | `internal/sentry/decoy` (after v1.0) | Canary files / decoy credentials |
 
 > **Note:** Synapse `.proto` sources live in `proto/watchtower/synapse/v1/`; the generated Go code is committed in `pkg/synapse/v1/` and kept current by `make proto-check`.
 
@@ -231,7 +259,7 @@ Biological names are documentation and package codenames. Binaries keep function
 
 ### 3.1 `wt-core` (Brainstem)
 
-**Resource target:** 512 MB–2 GB RAM, 1–2 cores for ~200 agents.
+**Resource target:** `wt-core` itself uses 512 MB–2 GB RAM and 1–2 cores for ~200 agents. The complete stack, including PostgreSQL + TimescaleDB, must run a homelab on a 64-bit machine with **4 GB RAM** (Raspberry Pi 4 or mini PC). This minimum has not been measured yet; it is a Phase 3 gate.
 
 #### 3.1.1 Ingest & Correlator (`internal/core/ingest`, `internal/core/correlator`)
 
@@ -240,7 +268,7 @@ Biological names are documentation and package codenames. Binaries keep function
 - Correlation state is held per **entity key**: `src_ip`, `(agent_id, user)`, `(agent_id, process.exe)`, `file.sha256`. A detection may update several entity states.
 - Window state is in memory with periodic snapshots to PostgreSQL (`correlation_state`) so a Core restart loses at most the snapshot interval (default 60 s).
 
-#### 3.1.2 Hippocampus — Baselines (`internal/core/hippocampus`)
+#### 3.1.2 Hippocampus — Baselines (`internal/core/hippocampus`, after v1.0)
 
 - Metrics: CPU, memory, network bytes in/out, outbound connection count, auth failures per hour, process spawn rate, per agent.
 - **Buckets:** `agent:metric:dow:hour` (168 buckets) and a fallback `agent:metric:hour` (24 buckets).
@@ -277,10 +305,12 @@ Weights, multipliers and thresholds live in `core.yaml` and are covered by table
 | `audit` | The policy engine runs and records every action it *would* take in `response_actions` (result `AUDIT`), but sends no command to any agent. Notifications say "would have …". |
 | `enforce` | Permitted actions are signed and sent as described below. |
 
-The mode is global, and changing it is an audited operator action. New installations start in `audit` so operators can review what WatchTower would do on their traffic before it acts.
+The mode has a global default and can be overridden per agent group and per agent; the most specific setting wins. A fleet-wide action is sent only to agents in `enforce` and is recorded as `AUDIT` for the others. Changing a mode is an audited operator action.
+
+New installations start in `audit`. After 7 days, WatchTower summarises what enforcement would have done ("14 addresses would have been banned") and offers to switch it on. **It never switches itself on.**
 
 Policy rules, applied in order:
-1. **Immunity:** targets in the fleet whitelist or any self-preservation range are rejected regardless of tier.
+1. **Immunity:** targets in the fleet whitelist, any self-preservation range, a trusted proxy (§3.3.7) or the dynamic protected set (§3.1.7) are rejected regardless of tier.
 2. **Tier gate:** an action is permitted only if its tier ≤ the incident's tier.
 3. **AI is advisory:** a Frontal recommendation is accepted only if it is in the permitted set for the current tier. It can never raise the tier.
 4. **Destructive actions** create a `pending_approvals` row and a notification. Core cannot sign them (§5.2).
@@ -292,18 +322,28 @@ The core XDR value proposition for small fleets:
 1. A T1+ incident with a `src_ip` entity on any agent produces a **fleet reputation record** for that IP (`ip_reputation` table).
 2. At T2 (or when the same IP is seen by ≥ 3 agents within the window), Core issues a **fleet-wide `BAN_TEMP`** to every agent, signed with the Core Automation Key.
 3. **Escalating TTL** per IP across offenses: 15 min → 1 h → 24 h → 7 d. Offense history decays after 30 days without activity.
-4. Prefix aggregation: ≥ 10 distinct banned IPs in one `/24` (IPv4) or `/64` (IPv6) within 10 minutes → ban the prefix with the same TTL ladder. This replaces the per-host-only subnet limiter from v3.1 for fleet scope; Turret keeps its local limiter (§3.4.1).
+4. Prefix aggregation: ≥ 10 distinct banned IPs in one `/24` (IPv4) or `/64` (IPv6) within 10 minutes → ban the prefix with the same TTL ladder. This is the only prefix aggregation; Turret no longer has a local limiter (removed in v3.3).
 5. Fleet whitelist (CIDRs, ASNs) is checked before any fleet action; agents' self-preservation is checked again on each host.
 
-#### 3.1.5 Midbrain — CTI (`internal/core/midbrain`, v1.x)
+#### 3.1.5 Midbrain — CTI (`internal/core/midbrain`, after v1.0)
 
 - Polls abuse.ch Feodo Tracker, ThreatFox and MalwareBazaar (recent hashes) on a schedule; normalizes into `ioc_indicators`.
 - Builds a compact **IOC bundle** (SHA-256 set + IP/CIDR set + version) and **signs it with the Core Automation Key**. Sentry uses it for matching; Turret uses it to independently verify `KILL_TEMP_MALWARE` (§3.4.1).
+- **Until the feeds exist (after v1.0)**, the bundle contains only indicators the operator adds, so IOC matching and `KILL_TEMP_MALWARE` have little to work with in v1.
 - Expired indicators are pruned; each bundle has a monotonic version reported in heartbeats.
 
 #### 3.1.6 Agent Liveness
 
 Heartbeat every 30 s with agent version, rule/IOC bundle versions, collector tier and self-health. Missing heartbeats: `STALE` after 2 min, `DEAD` after 10 min → high-severity detection on that host. Stopping or killing Sentry is itself a signal.
+
+#### 3.1.7 Not Banning Your Own Home
+
+A few mistyped SSH passwords on a VPS must not ban the home's public address on every host. Core keeps a **dynamic protected set** that no automated action may target:
+
+- **The home's public address.** Taken from a DDNS name if one is configured, otherwise from the address a remote agent sees Core or home agents connect from. Asking an external "what is my IP" service is opt-in. The set is refreshed when the address changes.
+- **Administrator devices** that have an active console or `wt-cli` session.
+
+The set is applied by the policy engine, so a command signed with the Administrator Approval Key can still ban these addresses. Behind CGNAT the public address is shared with other customers, and they are protected from automated bans too; the console says so.
 
 ---
 
@@ -366,7 +406,7 @@ Heartbeat every 30 s with agent version, rule/IOC bundle versions, collector tie
 | **B** | Tail `/var/log/audit/audit.log` (auditd with `log_group = watchtower` and WatchTower's `execve`/`connect` rule set) | auditd installed, config change | Every exec, connect syscalls | Depends on auditd rules being present; noisier |
 | **C** | Poll `/proc` every 2 s | Nothing | Long-running processes, own-UID fd mapping | Misses short-lived processes; **no connection→process attribution for other users** |
 
-The active tier is reported in every heartbeat and shown in the Web Console, so operators know their real visibility. Rules that need Tier A/B data declare it (`requires: process_exec`) and are reported as inactive on Tier C agents rather than silently never firing.
+Tier C arrives in Phase 2, Tier B in Phase 7 and Tier A after v1.0. The active tier is reported in every heartbeat and shown in the Web Console, so operators know their real visibility. Rules that need Tier A/B data declare it (`requires: process_exec`) and are reported as inactive on Tier C agents rather than silently never firing.
 
 #### 3.3.4 Metrics & IOC Matching (`internal/sentry/metrics`, `internal/sentry/ioc`)
 
@@ -375,9 +415,24 @@ The active tier is reported in every heartbeat and shown in the Web Console, so 
 - SHA-256 of new executables in watched temp directories (size-capped, default 64 MB) is checked against the IOC set. Any match → `critical` detection to Core with the process entity. Core decides; a `KILL_TEMP_MALWARE` comes back as a signed command, and Turret re-verifies it. Sentry takes no local action.
 - Outbound connections to IOC IPs → `high` detection; with Tier A attribution the process entity is included.
 
-#### 3.3.5 Amygdala — Decoys (v1.x)
+#### 3.3.5 Amygdala — Decoys (after v1.0)
 
 Canary files (fake `.env`, fake SSH private key, fake cloud credentials) watched with `IN_OPEN` / `IN_ACCESS`. Any access by a non-WatchTower process is a `critical`, near-zero-false-positive detection. Decoys are created by the installer, never by Sentry at runtime.
+
+#### 3.3.6 Event Spool (`internal/sentry/spool`)
+
+While Core is unreachable, Sentry writes events to a bounded spool on disk (default 256 MB) and sends them in order after reconnecting. When the spool is full, the oldest events of the lowest severity are dropped first. Sentry counts what it dropped and reports the gap (time range, class, count), so missing data is never mistaken for a quiet period. Events keep their original time, and Core does not start an automated response from events older than the incident window.
+
+#### 3.3.7 Services Behind a Proxy
+
+Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connection comes from the proxy, not from the attacker.
+
+- The operator lists **trusted proxies** (CIDRs, with a preset for Cloudflare's published ranges) per agent or group. For a local tunnel client or reverse proxy, the peer is a loopback or container address, and it must be listed too.
+- The client address is taken from the forwarding header (`X-Forwarded-For`, `CF-Connecting-IP`) **only if the peer is a trusted proxy**. `X-Forwarded-For` is read from right to left, skipping trusted proxies. Headers from any other peer are ignored, because the client can forge them.
+- The event records the client as `src` and the proxy as `via`.
+- **A trusted proxy is never banned.** Blocking it would cut off every visitor.
+- A host-level ban of the client has no effect on proxied traffic. The incident therefore says "**cannot be blocked at this host**", names the proxy, and records the action as `NOT_ENFORCEABLE`. The ban can still be applied on hosts that the address reaches directly.
+- Blocking through the proxy (for example Cloudflare rules) is planned after v1.
 
 ---
 
@@ -391,7 +446,7 @@ Canary files (fake `.env`, fake SSH private key, fake cloud credentials) watched
 
 #### 3.4.1 Safety Layer (`internal/turret/safety`) — runs before every action
 
-1. **Self-preservation (hardcoded, unoverridable):** `127.0.0.0/8`, `::1`, link-local, all local interface addresses, default gateway(s), configured DNS resolvers, the Core endpoint, the WireGuard subnet, and the local whitelist file.
+1. **Self-preservation (hardcoded, unoverridable):** `127.0.0.0/8`, `::1`, link-local, all local interface addresses, default gateway(s), configured DNS resolvers, the Core endpoint, the management tunnel subnet (WireGuard or Tailscale, if used), and the local whitelist file.
 2. **Origin rules:**
 
 | Action | `SignedCommand` with Automation Key | `SignedCommand` with Admin Key |
@@ -500,7 +555,7 @@ The one automatic local response. It exists because waiting for Core during a fl
 
 #### 3.4.5 Host Isolation (`ISOLATE_HOST`)
 
-Adds an `isolate` chain to the same table: drop all input/output except the self-preservation set, the WireGuard interface and the Core endpoint. Isolation persists across Turret restarts (state file) until `RELEASE_HOST`, which also requires the admin key. Because isolation is the most outage-prone action, it is admin-signed only and has its own network-namespace CI test.
+Adds an `isolate` chain to the same table: drop all input/output except the self-preservation set, the tunnel interface (if used) and the Core endpoint. Isolation persists across Turret restarts (state file) until `RELEASE_HOST`, which also requires the admin key. Because isolation is the most outage-prone action, it is admin-signed only and has its own network-namespace CI test.
 
 ---
 
@@ -540,8 +595,9 @@ Single binary for operators: PKI initialization, setup wizard, enrollment tokens
 |---|---|
 | **Overview** | Fleet health (alive/stale/dead), open incidents by tier, bans in the last 24 h (local vs fleet-wide), live attack feed, world map of attack sources, top attacked services |
 | **Incidents** | Filterable list; detail view with event timeline, entity graph (IP → host → user → process → file), score breakdown, matched rules with ATT&CK tags, AI narrative (if enabled), response actions taken |
-| **Fleet** | Agents with status, version, collector tier (A/B/C), rule and IOC bundle versions, last heartbeat; per-agent event volume sparkline |
-| **Response** | Active bans fleet-wide with TTL countdown and offense ladder, isolated hosts, unban/release (release needs approval) |
+| **Fleet** | "Add host" button that prints the one-line install command; agents with status, version, collector tier (A/B/C), rule and IOC bundle versions, last heartbeat; per-agent event volume sparkline |
+| **Devices** | Agentless devices with vendor, addresses, first/last seen, approval state, recent DNS activity and current restrictions; per-device monitoring switch (§3.7) |
+| **Response** | Active bans fleet-wide with TTL countdown and offense ladder, isolated hosts, unban/release (release needs approval), the audit-mode summary with the switch to `enforce` (§3.1.3) |
 | **Approvals** | Pending T3 actions showing the **decoded command payload** next to the narrative; approve/reject with a passkey |
 | **Detections** | Loaded rules, hit counts, false-positive markings, rules inactive because of collector tier |
 | **Audit** | Audit log with chain-verification status and the latest anchored head hash |
@@ -557,9 +613,18 @@ Single binary for operators: PKI initialization, setup wizard, enrollment tokens
 
 The console renders attacker-controlled strings (log excerpts, user agents, URLs, command lines), so it is an XSS target by design.
 
-- **Exposure:** listens only on the WireGuard interface (default `10.8.0.1:8443`), TLS with a certificate from the Core CA.
-- **Authentication:** passkey (WebAuthn) login for registered admins. Sessions are 8 h, `HttpOnly; Secure; SameSite=Strict` cookies. State-changing requests also require a custom header (CSRF).
-- **Roles:** `viewer` (read-only) and `approver`. Approving a T3 action needs a **fresh passkey signature over that action's payload** (§5.3); a logged-in session alone can never approve.
+- **Exposure:** listens on the addresses chosen at setup: LAN, Tailscale or WireGuard. Wildcard and publicly routable addresses are refused unless the operator sets `allow_public_listen: true`.
+- **Name and certificate:** the console is opened by name, not by IP address, because WebAuthn does not accept an IP address and browsers require a trusted certificate:
+
+  | Setup | Certificate | Login | Approving T3 actions |
+  |---|---|---|---|
+  | Tailscale with HTTPS enabled | `*.ts.net` certificate | Passkey | Passkey or `wt-cli` |
+  | Own domain | Let's Encrypt, DNS-01 challenge (nothing is exposed) | Passkey | Passkey or `wt-cli` |
+  | Neither | Core CA (browser warning unless the CA is installed) | Password (Argon2id) + TOTP, rate-limited | **`wt-cli` only** |
+
+  Certificates from public CAs appear in public certificate transparency logs, so the chosen host name becomes public; setup says this.
+- **Sessions** are 8 h, `HttpOnly; Secure; SameSite=Strict` cookies. State-changing requests also require a custom header (CSRF).
+- **Roles:** `viewer` (read-only) and `approver`. Approving a T3 action needs a **fresh passkey signature over that action's payload** (§5.3); a logged-in session alone can never approve, whichever login method was used.
 - **Output encoding:** all telemetry is rendered as text. Svelte's `{@html}` is banned by a lint rule in CI. URLs from telemetry are never rendered as clickable links.
 - **CSP:** `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`. No inline scripts, no third-party origins.
 
@@ -570,9 +635,70 @@ The console renders attacker-controlled strings (log excerpts, user agents, URLs
 2. realistic data for UI development and the Phase 5 UI tests,
 3. README screenshots and the demo GIF (`make demo`).
 
+The IoT part of the simulator (a fake device, a DNS resolver with an AdGuard Home API) is added in Phase 6.
+
 #### 3.6.5 Grafana
 
 Grafana is **optional**. It is for ad-hoc metric exploration through the read-only `wt_grafana` role. Provisioned dashboards may be shipped later, but nothing in WatchTower depends on Grafana.
+
+---
+
+### 3.7 Agentless Devices (Peripheral Vision)
+
+**Packages:** `internal/sentry/netsensor` (discovery), `internal/core/devices` (inventory, integrations, response).
+
+#### 3.7.1 Network Sensor
+
+An optional role of `wt-sentry`, off by default, that runs on one host per network segment.
+
+- **Approved subnets only.** It works on subnets the operator confirmed at setup, up to 1024 addresses per sensor. It never scans anything else.
+- **Discovery:** it sends light, rate-limited UDP probes so that the kernel resolves neighbours, then reads the neighbour table. It also listens to mDNS and SSDP announcements. No port scan, no packet capture, and no extra capabilities.
+- **Limits:** it sees one layer-2 segment, so every VLAN needs its own sensor. It does not see traffic between two other devices.
+- **Router logs:** the role can receive syslog (DHCP leases, firewall logs) from an allow-list of source addresses.
+
+#### 3.7.2 Data Sources
+
+| Source | Provides | Notes |
+|---|---|---|
+| Network sensor | Devices, addresses, vendor, mDNS name | §3.7.1 |
+| Pi-hole / AdGuard Home | DNS queries per device | Read by Core through the API |
+| Router syslog | DHCP leases, firewall events | Generic parser first; formats added as needed |
+| Home Assistant | Device list, failed logins | **Dedicated non-admin user.** An HA token carries all rights of its user, so an administrator token would hand the house to anyone who compromises Core. Setup refuses an administrator token. Phase 6 must confirm that a non-admin user can read both; failed logins otherwise come from the HA log. |
+| openHAB, Homebridge and others | Generic log events | Through syslog in v1 |
+| Agents | Connections from a device to a protected host | Already collected |
+
+#### 3.7.3 Device Identity and Detection
+
+- A device is identified by MAC address when a sensor sees it, and by DHCP host name and address otherwise. A device can have several IPv4 and IPv6 addresses. Randomised MAC addresses can make one phone look like several devices; the operator can merge them.
+- For the first 24 hours the sensor only builds the inventory. After that, an unknown device raises a `new_device` detection until the operator approves it.
+- Initial rules: new device, a device that connects to SSH or many ports on protected hosts, bursts of blocked or failing DNS queries, and failed logins to Home Assistant or a protected host from a device.
+
+#### 3.7.4 Device Response
+
+Device response is permitted from tier T2, has a TTL like every automated action, and follows `enforcement_mode`: in `audit` it is only recorded. `device_response` selects the behaviour:
+
+| Setting | Behaviour |
+|---|---|
+| `dns_then_hosts` (**default**) | Step 1, then step 2 if needed |
+| `dns_only` | Step 1 only |
+| `off` | Detect and notify only |
+
+1. **DNS block.** Core adds a rule for that client in Pi-hole or AdGuard Home that blocks its queries, except for names the operator allowed.
+2. **No access to protected hosts.** Core sends a signed `BAN_TEMP` for the device's known addresses to every agent in `enforce` mode, and repeats it if the device gets a new address.
+
+Step 2 follows when no DNS integration is configured, when the integration fails, or when the device causes another detection 5 minutes or more after step 1. DNS comes first because step 2 is more disruptive: a camera, for example, loses its recorder and Home Assistant.
+
+**Never a target:** the gateway, DNS resolvers, the Home Assistant host, hosts with an agent, and administrator devices.
+
+**What this does not stop:** a device that uses hard-coded addresses or its own DNS (including DNS over HTTPS) can still reach the internet, and it can still reach other devices without an agent. The console shows this next to the action. Router integrations (OPNsense, OpenWrt) close this gap after v1.
+
+#### 3.7.5 Privacy
+
+DNS queries show what the people in a home do.
+
+- Raw DNS events are kept for **7 days** by default; detections follow the normal retention.
+- Monitoring can be switched off per device. Core then discards that device's DNS events on receipt.
+- Nothing is sent outside. If the optional AI analyst uses a remote model, DNS names are excluded unless the operator allows them.
 
 ---
 
@@ -590,6 +716,8 @@ OCSF-inspired: class names and core field names follow OCSF where practical, wit
 | `network_activity` | Network Activity (4001) | Tier A connect events, `/proc/net/tcp` |
 | `file_activity` | File System Activity (1001) | FIM |
 | `metric_sample` | (WatchTower-specific) | Metrics collector |
+| `dns_activity` | DNS Activity (4003) | Pi-hole / AdGuard Home integration |
+| `device_inventory` | Device Inventory Info (5001) | Network sensor, DHCP logs, Home Assistant |
 | `detection_finding` | Detection Finding (2004) | Rule engines (agent and core) |
 
 Common envelope and entities:
@@ -610,8 +738,12 @@ message Event {
   Auth     auth       = 12;  // outcome, method, service
   map<string, string> attrs = 13;  // bounded: ≤ 16 keys, ≤ 64 bytes per key, ≤ 256 bytes per value
   string   raw_excerpt = 14; // sanitized, ≤ 512 bytes, optional
+  Endpoint via        = 15;  // trusted proxy the client came through (§3.3.7)
+  Device   device     = 16;  // agentless device (§3.7): id, mac, vendor, name, addresses
 }
 ```
+
+`via`, `device` and the two device-related classes are added in Phase 2, before events are stored in volume, even though their producers arrive later. All additions are backward compatible.
 
 ### 4.2 Detection-as-Code
 
@@ -620,7 +752,7 @@ message Event {
 - Field names in rules map to WES fields through a single mapping file (`rules/wes-mapping.yaml`).
 - Each rule carries WatchTower extensions under `custom`: `scope: agent | core`, `requires: [process_exec]`, optional `response: {action: BAN_TEMP, ttl: 900s}`. This is only a *recommendation* carried in the detection; Core's policy engine decides whether, and how, to act.
 - **Every rule ships with test events**: positive samples that must match and negative samples (the false-positive regression corpus) that must not. `make test-rules` runs them in CI.
-- Core distributes agent rule bundles signed with the Core Automation Key (v1.x); in v1, agent rules are embedded in the Sentry binary.
+- Core distributes agent rule bundles signed with the Core Automation Key (after v1.0); in v1, agent rules are embedded in the Sentry binary.
 
 Example (agent-side, with correlation):
 
@@ -776,11 +908,11 @@ CREATE TABLE response_actions (
     action         TEXT NOT NULL,
     target         TEXT NOT NULL,
     ttl_seconds    INTEGER,
-    origin         TEXT NOT NULL,                    -- REFLEX, AUTOMATION, ADMIN
+    origin         TEXT NOT NULL,                    -- AUTOMATION, ADMIN
     signer_key_id  TEXT,
     issued_at      TIMESTAMPTZ NOT NULL,
     acked_at       TIMESTAMPTZ,
-    result         TEXT                              -- APPLIED, REFUSED_SAFETY, REFUSED_SIGNATURE, FAILED
+    result         TEXT                              -- APPLIED, AUDIT, NOT_ENFORCEABLE, REFUSED_SAFETY, REFUSED_SIGNATURE, FAILED
 );
 
 -- 8. PENDING APPROVALS (destructive actions)
@@ -874,9 +1006,20 @@ GRANT USAGE ON SEQUENCE audit_logs_id_seq, ioc_indicators_id_seq TO wt_core;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO wt_grafana;
 ```
 
+**Schema additions in v3.4** (each arrives as a migration in the phase that needs it):
+
+| Object | Purpose | Phase |
+|---|---|---|
+| `agent_groups`, `agents.group_id`, enforcement overrides | Per-group and per-agent mode (§3.1.3) | 3 |
+| `trusted_proxies` | Proxies per agent or group (§3.3.7) | 3 |
+| `devices`, `device_addresses` | Device inventory and address history (§3.7.3) | 6 |
+| `dns_events` hypertable | Raw DNS queries with their own 7-day retention (§3.7.5) | 6 |
+| `integrations` | Pi-hole, AdGuard Home and Home Assistant endpoints; credentials are stored in files, not in the database | 6 |
+| `response_actions.device_id`, nullable `agent_id` | Actions that Core performs through an integration, without an agent | 6 |
+
 **Audit anchoring.** A hash chain inside the same database only detects tampering if its head is stored elsewhere. Core publishes the current head hash daily (and on every destructive action) to the admin's ntfy topic, and `wt-cli audit verify --anchor <hash>` re-walks the chain. This detects tampering by anyone who can write to PostgreSQL, including a compromised `wt_owner`, as long as the admin keeps the notifications.
 
-**Retention defaults:** raw events 90 days (compressed after 7), detections 365 days, incidents/actions/audit indefinitely. Optional IP masking for exports and AI calls (`/24` for IPv4, `/48` for IPv6).
+**Retention defaults:** raw events 90 days (compressed after 7; setup proposes a shorter period on small disks), raw DNS events 7 days, detections 365 days, incidents/actions/audit indefinitely. Optional IP masking for exports and AI calls (`/24` for IPv4, `/48` for IPv6).
 
 ---
 
@@ -953,9 +1096,9 @@ Turret reads the bundle from disk (`ioc_bundle`, default `/var/lib/watchtower/io
 
 ### 5.3 Human-in-the-Loop Flow
 
-1. Policy Engine creates a `pending_approvals` row containing the exact `CommandPayload` bytes, and sends an ntfy notification: summary, score breakdown, AI narrative (if any), and a deep link.
+1. Policy Engine creates a `pending_approvals` row containing the exact `CommandPayload` bytes, and sends a notification (ntfy or webhook): summary, score breakdown, AI narrative (if any), and a deep link.
 2. **v1 (wt-cli):** `wt-cli approvals show <id>` displays the decoded payload; `wt-cli approvals approve <id>` signs the bytes locally with the admin key and uploads the signature. Core cannot produce this signature.
-3. **Web Console (passkey, Phase 5):** the deep link opens the console's Approvals screen (§3.6) over WireGuard. The admin's phone signs the payload hash as a WebAuthn challenge (ES256). Turret verifies the WebAuthn assertion (`authenticatorData`, `clientDataJSON`, challenge = SHA-256(payload)) against the registered public key. Pure Go (`crypto/ecdsa`, `encoding/json`).
+3. **Web Console (passkey, Phase 5):** the deep link opens the console's Approvals screen (§3.6) over the LAN or tunnel. This needs a trusted certificate (§3.6.3); without one, approvals go through `wt-cli`. The admin's phone signs the payload hash as a WebAuthn challenge (ES256). Turret verifies the WebAuthn assertion (`authenticatorData`, `clientDataJSON`, challenge = SHA-256(payload)) against the registered public key. Pure Go (`crypto/ecdsa`, `encoding/json`).
 4. Rejection or expiry is audited; nothing is sent to the agent.
 
 A compromised Core can show the admin a misleading summary, but the admin signs the actual payload bytes — the CLI and the console always render the decoded payload (action, agent, target, exec) next to the narrative.
@@ -969,18 +1112,77 @@ A compromised Core can show the admin a misleading summary, but the admin signs 
 
 ### 5.5 Network Exposure
 
-- Core: gRPC `:50051` reachable from agents (public or VPN); Web Console, wt-cli API, PostgreSQL and (optional) Grafana only on the WireGuard interface.
-- Agents: no inbound ports for WatchTower.
+- Core: gRPC `:50051`, the Web Console and the wt-cli API listen only on the LAN or tunnel addresses chosen at setup. Wildcard and publicly routable addresses, including global IPv6 addresses, are refused unless `allow_public_listen: true` is set. PostgreSQL is reachable only inside the Compose network.
+- Agents: no inbound ports for WatchTower, except syslog on a host with the network sensor role (allow-listed sources).
 - Frontal: loopback only; outbound HTTPS to the configured LLM endpoint (or none, with a local model).
+
+### 5.6 Backup, Restore and Key Loss
+
+- `wt-cli backup` writes **one encrypted file** (passphrase-based): Enrollment CA, Core Automation Key, configuration, integration credentials, agents, incidents, response actions and the audit log. Raw events are optional.
+- `wt-cli restore` rebuilds Core on a new machine. Agents reconnect without being enrolled again, because the CA and the Core name stay the same. The restore is tested in CI, including audit-chain verification.
+- The file contains the Core Automation Key, so whoever can decrypt it can sign temporary bans. Store it off the Core machine.
+- The **Administrator Approval Key is not in the backup**, because it never lives on Core. Register at least two admin keys; setup recommends this.
+- **Replacing the Core Automation Key** is a root operation on each agent, like adding an admin key: the new public key is installed, then the old one is removed. The exact procedure is designed in Phase 4.
 
 ---
 
-## 6. Operational Procedures & CLI
+## 6. Installation, Operations & CLI
+
+### 6.1 Installation
+
+**Core.** Setup recommends, in this order:
+1. A **dedicated machine**: 64-bit, 4 GB RAM (Raspberry Pi 4 or mini PC).
+2. If that is not possible, a **separate VM**, not a container next to other services. Whoever takes over a shared Docker host would also take over Core and its keys. With a VM, the hypervisor remains part of the trust base, so it should be protected by an agent as well.
+
+Core and PostgreSQL + TimescaleDB run as a Docker Compose stack on that machine. Core can run at home (default) or on a VPS.
+
+**Agents** (`wt-sentry` + `wt-turret`) are native packages, not containers, because they protect the host itself. `wt-cli agent token-create`, and later the console's "Add host" button, prints a one-line command that installs the signed `.deb` from the project's repository, checks its signature and enrolls the agent.
+
+**Updates.** WatchTower reports new versions, and the operator starts the update. There are no automatic updates, because Turret runs as root.
+
+**Platforms:**
+
+| Level | Platforms |
+|---|---|
+| Supported, tested in CI | Debian, Ubuntu, Raspberry Pi OS (64-bit), Proxmox VE host |
+| Expected to work | Fedora, Rocky, Arch |
+| Later | Unraid, TrueNAS, Synology |
+| No agent in v1 | Windows, macOS (visible as devices through the network sensor) |
+
+### 6.2 Connecting Agents and Administrators
+
+A LAN is enough for a home. For hosts and administrators outside it, `wt-cli tunnel setup` does one of these:
+
+1. **Tailscale is installed:** use it.
+2. **Otherwise:** generate a WireGuard configuration, with a one-line command for a server and a QR code for a phone.
+
+If the home is behind CGNAT and there is no Tailscale, WireGuard needs a machine with a public address, such as a VPS, as the meeting point. If there is none, setup says so before changing anything.
+
+### 6.3 `doctor`: Explaining What Is Blocked
+
+Setup and `doctor` (`wt-cli`, `wt-sentry`, `wt-turret`) test every connection and permission WatchTower needs, and explain failures from their symptoms. WatchTower does not ask for access to the cloud account, so it names the **likely** cause and what to check, not a certain one.
+
+| Area | Problems it recognises |
+|---|---|
+| Cloud and firewall | Timeout (likely a security group or firewall rule), connection refused (nothing is listening), blocked outbound traffic |
+| Tailscale | Not logged in, expired key, device waiting for approval, peer online but blocked by an ACL, HTTPS certificates not enabled |
+| WireGuard | No handshake (blocked UDP port, wrong endpoint or key), handshake but no traffic (`AllowedIPs`, routing), large packets lost (MTU), CGNAT |
+| Host | Unreadable log sources, missing capabilities (§3.4.6), wrong clock |
+| Integrations | Invalid or over-privileged token, unreachable API |
+
+Every result is ✔ or ✖ with a reason and a next step. Exit codes: `0` ok, `1` degraded, `2` cannot run.
+
+### 6.4 Commands
 
 ```bash
 # Core host
 wt-cli pki init --output /etc/watchtower/pki/          # CA + Core Automation Key
-wt-cli setup-wizard                                    # DB roles/migrations, ntfy, optional LLM endpoint
+wt-cli setup-wizard                                    # addresses, certificate, DB roles/migrations, notifications
+
+wt-cli doctor                                          # connections, permissions, certificates
+wt-cli tunnel setup                                    # Tailscale or WireGuard (§6.2)
+wt-cli backup --output watchtower.backup               # encrypted; see §5.6
+wt-cli restore watchtower.backup
 
 # Administrator workstation
 wt-cli admin keygen                                    # Admin Approval Key (passphrase-protected)
@@ -999,6 +1201,9 @@ wt-cli approvals list
 wt-cli approvals approve <id> --reason "Confirmed miner in /tmp"
 wt-cli bans list --fleet
 wt-cli unban 203.0.113.7 --fleet
+wt-cli enforcement set enforce --group home            # or --agent <id>
+wt-cli devices list
+wt-cli devices approve <id>
 
 # Detection engineering
 wt-cli rules test rules/                               # runs positive/negative samples
@@ -1017,21 +1222,21 @@ wt-turret panic-flush --clear-state                    # on an agent (stop wt-tu
 
 ## 7. Development Roadmap
 
-Ordering principle: **ship the smallest thing that is already better than Fail2Ban** (fleet immunity with safe enforcement), make it **visible** (the Web Console comes before process-telemetry depth, because it is how people evaluate the project), then add depth. Anomaly detection comes late because it needs weeks of collected data anyway.
+Ordering principle: **ship something usable on a single server first** (v0.7.0, including installation), then make it **visible** (Web Console), then widen it to the whole home (IoT), then add depth. There are no dates; a release is made when its gate passes.
 
 | Phase | Version | Focus | Deliverables | Verification gate |
 |---|---|---|---|---|
 | **0** | v0.3.0 | Contracts | `pkg/synapse` (`event.proto`, `command.proto`, `agent.proto`, `ipc.proto`), `deployments/sql/` migrations with roles, `rules/` layout + `wes-mapping.yaml`, Makefile targets | `buf lint` / `buf generate` run cleanly; `CGO_ENABLED=0 go build ./...`; migrations apply on a fresh TimescaleDB in CI |
 | **1** | v0.4.0 ✅ | `wt-turret` safety first | Safety layer, origin table, reflex budget (removed in 1.5), signature + replay verification, nftables table, `panic-flush`, verified kill | `go test -race ./internal/turret/...` 100% pass, including netns tests: self-ban refusal, path traversal refusal, forged/replayed/expired command refusal, `panic-flush` restores connectivity |
 | **1.5** | v0.5.0 | Core decides, Flood Guard | Reflex path removed (proto, engine, safety, config); Flood Guard meters + offenders sets with `off`/`audit`/`enforce` (default `audit`); per-source `RATE_LIMIT`; `forward` chain for container traffic; capability checks, degraded modes and `wt-turret doctor`; offender events (log + bounded JSONL) | netns: a SYN/packet/connection flood from one peer is recorded but not dropped in `audit`, dropped in `enforce` while a second peer and protected addresses are unaffected; entries expire after `block_for`; per-source `RATE_LIMIT` throttles one peer without the other; a ban blocks a peer reaching a forwarded (DNAT) service; `doctor` reports observe-only when nf_tables is unavailable |
-| **2** | v0.6.0 | `wt-sentry` | LogWatcher → WES, Sigma subset engine + correlation, FIM + package verification, `/proc` metrics, Tier C process collector, enrollment client (sensor only: no local actions) | Rule regression corpus (WordPress `.php`, `;` query strings, single SSH typo) passes; FIM ignores package-consistent upgrades in a Debian container test |
-| **3** | v0.7.0 | `wt-core` + demo stack | CSR enrollment, ingest, core rules, entity correlator, scoring/tiers, **Fleet Immunity**, Policy Engine, Automation Key signing, audit chain, `deployments/demo/` with attack simulator (§3.6.4) | E2E on the demo stack (3 agents): brute force on agent 1 → fleet ban on agents 2–3 within 10 s; whitelisted IP never banned; Core cannot produce a valid T3 command |
-| **4** | v0.8.0 | `wt-cli` + HITL | Connect API, CLI, admin keys, approvals, ntfy notifications, audit anchoring | Approval E2E: `KILL_PROCESS` executes only with admin signature; tampered payload refused |
-| **5** | v0.9.0 | **Web Console** (Visual Cortex) | Svelte SPA embedded in `wt-core`: Overview, Incidents, Fleet, Response, Approvals, Detections, Audit; passkey login and passkey approvals; live feed; `make ui`, `make demo` | Playwright E2E on the demo stack with a virtual authenticator: login, approve a `KILL_PROCESS`, reject a tampered payload; XSS corpus (`<script>`, `javascript:` URLs, ANSI codes in log lines) renders as inert text; zero CSP violations; README screenshots and demo GIF regenerated from the demo stack |
-| **6** | v0.10.0 | Process telemetry depth | Tier B (auditd), Tier A (eBPF exec/connect) | Short-lived process (`sh -c 'curl …'`) detected on Tier A/B; tier reported in heartbeat |
-| **7** | v0.11.0 | Hippocampus | Continuous aggregates, median/MAD baselines, cold-start logic | Synthetic 6-week dataset: no anomaly signals before thresholds, injected spikes detected, `MAD = 0` handled |
-| **8** | v1.0.0 | Hardening & release | Installer, systemd units (with sandboxing), upgrade path, docs, threat model review | Fresh-install-to-first-detection < 15 min on Debian 12 and Rocky 9 |
-| **9** | v1.1+ | Frontal, Midbrain, Amygdala | Optional AI analyst (narratives shown in the console), CTI feeds + signed IOC bundles, decoys, optional Grafana dashboards | Prompt-injection corpus → never an action outside the allow-list; 100k-IOC lookup benchmark < 1 µs |
+| **2** | v0.6.0 | `wt-sentry` | LogWatcher → WES with `journald` as a first-class source, trusted proxies (§3.3.7), Sigma subset engine + correlation, FIM + package verification, host inventory, `/proc` metrics, Tier C process collector, event spool, enrollment client, `wt-sentry doctor` (sensor only: no local actions). Contract additions for devices, DNS and `via` (§4.1) | Rule regression corpus (WordPress `.php`, `;` query strings, single SSH typo) passes; FIM ignores package-consistent upgrades in a Debian container test; a forged `X-Forwarded-For` from an untrusted peer is ignored; the spool survives a restart, respects its limit and reports dropped events |
+| **3** | v0.7.0 | `wt-core` + installation: **first usable release** | CSR enrollment, ingest, core rules, entity correlator, scoring/tiers, **Fleet Immunity**, Policy Engine with per-group enforcement, dynamic protected set (§3.1.7), Automation Key signing, audit chain, notifications (ntfy, webhook), Docker Compose stack, signed `.deb` packages, systemd units, a minimal `wt-cli` (setup, `token-create`, `doctor`, enforcement, lists), `deployments/demo/` with attack simulator (§3.6.4) | E2E on the demo stack (3 agents): brute force on agent 1 → fleet ban on agents 2–3 within 10 s, and nothing on an agent in `audit`; whitelisted IP, trusted proxy and home address never banned; Core cannot produce a valid T3 command; fresh install to first detection < 15 min on a supported platform; the stack runs within 4 GB RAM on arm64 |
+| **4** | v0.8.0 | `wt-cli`, approvals, remote access, backup | Full Connect API and CLI, admin keys, approvals, audit anchoring, `tunnel setup` (Tailscale, WireGuard), connection diagnosis (§6.3), backup and restore, automation key replacement | Approval E2E: `KILL_PROCESS` executes only with admin signature; tampered payload refused; restore on a clean machine reconnects the agents and verifies the audit chain; `doctor` names each injected fault (blocked UDP, wrong `AllowedIPs`, closed port) |
+| **5** | v0.9.0 | **Web Console** (Visual Cortex) | Svelte SPA embedded in `wt-core`: Overview, Incidents, Fleet with "Add host", Response with the audit-mode summary, Approvals, Detections, Audit; certificate modes of §3.6.3; passkey and password + TOTP login; passkey approvals (WebAuthn verification in Turret); live feed; `make ui`, `make demo` | Playwright E2E on the demo stack with a virtual authenticator: login, approve a `KILL_PROCESS`, reject a tampered payload; without a trusted certificate the console cannot approve; XSS corpus (`<script>`, `javascript:` URLs, ANSI codes in log lines) renders as inert text; zero CSP violations; README screenshots and demo GIF regenerated from the demo stack |
+| **6** | v0.10.0 | **Agentless devices** (§3.7) | Network sensor role, device inventory and Devices screen, Pi-hole and AdGuard Home integration, router syslog, Home Assistant integration, device response, DNS privacy controls | Demo stack with a simulated device: a new device is reported; the DNS block is applied, expires and is removed; the fallback to host bans works when the DNS API fails; protected targets are refused; the sensor sends nothing outside the approved subnet; an administrator HA token is refused |
+| **7** | v0.11.0 | Process telemetry depth | Tier B collector (auditd) | Short-lived process (`sh -c 'curl …'`) detected on Tier B; tier reported in heartbeat |
+| **8** | v1.0.0 | Hardening & release | systemd sandboxing review, upgrade path, complete documentation, threat model review | Upgrade from v0.7.0 keeps data and enrollment; fresh-install test on every supported platform |
+| **9** | v1.1+ | After v1.0 (not ordered) | Router integrations (OPNsense, OpenWrt), Kubernetes (one agent per node), blocking through the proxy, operator-initiated ASN blocks (admin-signed; refused if they contain a trusted proxy or a protected address), Tier A (eBPF), Hippocampus baselines, Midbrain CTI feeds, Amygdala decoys, optional AI analyst, optional cloud read access for `doctor`, evaluation of the operator's own security policy, more platforms | Defined per feature. Carried over: prompt-injection corpus → never an action outside the allow-list; synthetic 6-week baseline dataset; 100k-IOC lookup benchmark < 1 µs |
 
 ---
 
@@ -1063,6 +1268,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 
 **In scope:**
 - Internet attackers against exposed services (SSH, web): brute force, scanning, exploitation followed by payload download/execution, C2 beacons to known infrastructure.
+- A compromised or unknown device on the home network that attacks protected hosts or behaves suspiciously in DNS.
 - Compromise of an unprivileged service account (e.g. `www-data`) on a protected host.
 - Compromise of `wt-sentry` (it parses attacker-controlled input): it can send fake telemetry from that host and drop or delay signed commands it forwards, but it cannot cause any action. Turret no longer accepts unsigned requests.
 - Compromise of Core: bounded to reversible network actions and misleading dashboards; no destructive actions without admin signature.
@@ -1079,5 +1285,10 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Stale allow list after a failed nftables update:** if the kernel rejects an allow-list update, an address newly added to the protected set can still match an existing ban until a retry succeeds. Turret retries after 1 s with backoff up to 60 s, and it applies the new set to every new ban in the meantime. `panic-flush` is the manual override.
 - **Volumetric DDoS** that saturates the uplink cannot be stopped on the host; it must be handled upstream (provider scrubbing, a CDN/DDoS service). The Flood Guard targets SYN, packet and connection floods that reach the host, and brute-force style repetition.
 - **Flood Guard collateral:** one source address can be shared by many real users (NAT, CGNAT, corporate proxies). The defaults are high to avoid throttling them, and `audit` mode shows what `enforce` would do before it is switched on.
-- **No Core, no response:** apart from the Flood Guard, nothing is enforced while Core is unreachable. Core high availability is a later-phase concern.
+- **No Core, no new response:** while Core is unreachable, existing bans stay until they expire and the Flood Guard keeps working, but no new action is taken. Core high availability is a later-phase concern.
+- **Agentless devices:** WatchTower sees their DNS queries and their contact with protected hosts, not their other traffic. Device response is limited as described in §3.7.4.
+- **DNS blocks outlive Core:** the rule lives in Pi-hole or AdGuard Home. If Core stops, the rule stays until Core returns and removes expired rules; it can also be deleted there by hand.
+- **Integration credentials on Core:** a compromised Core can change DNS filtering and read what the Home Assistant user can read. They are stored as `0600` files, with the least privilege each product allows.
+- **Proxied attackers** can be detected but not blocked at the host (§3.3.7).
+- **Diagnosis is inference:** `doctor` works from symptoms and can name the wrong cause (§6.3).
 - **Scale:** designed for ~200 agents on one Core. Horizontal Core scaling is not planned for v1.
