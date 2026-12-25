@@ -53,6 +53,13 @@ var recordSets = []setSpec{
 	{name: "ratelim6", v6: true, timeout: true},
 }
 
+// allowSets mirror the protected addresses. SetAllow owns them; they are read
+// only to carry them over when the table is replaced.
+var allowSets = []setSpec{
+	{name: "allow4", interval: true},
+	{name: "allow6", v6: true, interval: true},
+}
+
 // Features the kernel may lack, as named in ErrUnsupported errors.
 const (
 	featureRateLimit = "per-source rate limit (dynamic set with limit)"
@@ -75,12 +82,7 @@ type layout struct {
 // newLayout returns the layout of docs/architecture.md §3.4.2 for p.
 func newLayout(p FloodPolicy) layout {
 	var l layout
-	l.sets = append(l.sets, recordSets...)
-	for _, v6 := range []bool{false, true} {
-		l.sets = append(l.sets,
-			setSpec{name: setName("allow", v6), v6: v6, interval: true},
-			dynamicSet("rlmeter", v6, meterTimeout))
-	}
+	l.sets = slices.Concat(recordSets, allowSets)
 	// Allow wins over everything: nothing may be metered or dropped before it.
 	for _, r := range []struct {
 		set     string
@@ -90,7 +92,11 @@ func newLayout(p FloodPolicy) layout {
 			l.add("", saddr(v6), lookup(r.set, v6), verdict(r.verdict))
 		}
 	}
+	if p.NoRateLimit {
+		return l // ratelim4/6 stay, unused: their records must not get lost
+	}
 	for _, v6 := range []bool{false, true} {
+		l.sets = append(l.sets, dynamicSet("rlmeter", v6, meterTimeout))
 		l.add(featureRateLimit, saddr(v6), lookup("ratelim", v6),
 			update("rlmeter", v6, limitOver(2, 4)), verdict(expr.VerdictDrop))
 	}
@@ -232,13 +238,14 @@ func ctState(bits uint32, op expr.CmpOp) []expr.Any {
 
 // ---- install and compare ------------------------------------------------------
 
-// build queues the creation of the whole table on c.
-func (l *layout) build(c *nftables.Conn) {
+// build queues the creation of the whole table on c and returns its sets by
+// name, for adding elements in the same transaction.
+func (l *layout) build(c *nftables.Conn) map[string]*nftables.Set {
 	tab := c.AddTable(ourTable())
+	sets := make(map[string]*nftables.Set, len(l.sets))
 	for i := range l.sets {
 		s := &l.sets[i]
-		// Elements are added later; AddSet only fails on anonymous sets.
-		_ = c.AddSet(&nftables.Set{
+		set := &nftables.Set{
 			Table:      tab,
 			Name:       s.name,
 			KeyType:    keyType(s.v6),
@@ -247,7 +254,9 @@ func (l *layout) build(c *nftables.Conn) {
 			Dynamic:    s.dynamic,
 			Timeout:    s.defaultTimeout,
 			Size:       s.size,
-		}, nil)
+		}
+		_ = c.AddSet(set, nil) // only fails on anonymous sets
+		sets[s.name] = set
 	}
 	policy := nftables.ChainPolicyAccept
 	for _, cs := range chainSpecs {
@@ -263,16 +272,26 @@ func (l *layout) build(c *nftables.Conn) {
 			c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: r.exprs})
 		}
 	}
+	return sets
 }
 
 func (l *layout) hasSet(name string) bool {
 	return slices.ContainsFunc(l.sets, func(s setSpec) bool { return s.name == name })
 }
 
-// matches reports whether the existing table is exactly this layout: the sets
-// with their types, flags, timeouts and sizes, both chains, and every rule in
-// order with every expression, limits included.
+// matches reports whether the existing table is exactly this layout: no table
+// flags, the sets with their types, flags, timeouts and sizes, both chains, and
+// every rule in order with every expression, limits included.
 func (l *layout) matches(c *nftables.Conn, t *nftables.Table) (bool, error) {
+	// Turret sets no table flag, so none is accepted. Dormant means no chain is
+	// hooked: nothing is enforced. Owner means the table belongs to another
+	// process and vanishes with it; the kernel then refuses to replace it and
+	// Ensure fails. Persist only occurs together with owner; once the owner is
+	// gone the table can be replaced like any other. (The library returns the
+	// flags in the wrong byte order: compare with zero only.)
+	if t.Flags != 0 {
+		return false, nil
+	}
 	if ok, err := l.setsMatch(c, t); !ok || err != nil {
 		return false, err
 	}
@@ -305,13 +324,17 @@ func (l *layout) setsMatch(c *nftables.Conn, t *nftables.Table) (bool, error) {
 	for i := range l.sets {
 		w := &l.sets[i]
 		s := byName[w.name]
-		if s == nil || s.KeyType.Name != keyType(w.v6).Name || s.IsMap || s.Anonymous ||
-			s.Interval != w.interval || s.HasTimeout != w.timeout || s.Dynamic != w.dynamic ||
-			s.Size != w.size || !sameTimeout(s.Timeout, w.defaultTimeout) {
+		if s == nil || !w.matches(s) {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func (w *setSpec) matches(s *nftables.Set) bool {
+	return s.KeyType.Name == keyType(w.v6).Name && !s.IsMap && !s.Anonymous &&
+		s.Interval == w.interval && s.HasTimeout == w.timeout && s.Dynamic == w.dynamic &&
+		s.Size == w.size && sameTimeout(s.Timeout, w.defaultTimeout)
 }
 
 // sameTimeout allows for the kernel rounding a timeout down to its timer
@@ -380,8 +403,8 @@ func (l *layout) explain(cause error) error {
 	return cause
 }
 
-// rejected returns the first thing the kernel objects to when l replaces whatever table
-// there is, without changing anything.
+// rejected returns the first thing the kernel objects to when l replaces
+// whatever table there is, without changing anything.
 func rejected(l *layout) error {
 	c, err := nftables.New()
 	if err != nil {

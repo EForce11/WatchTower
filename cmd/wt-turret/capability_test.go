@@ -103,9 +103,10 @@ func TestServeWithoutFloodExprs(t *testing.T) {
 	var policy nft.FloodPolicy
 	stubFirewall(t, func(p nft.FloodPolicy) (nft.Firewall, error) { policy = p; return fw, nil })
 	resp, logs := serveOnce(t)
-	if policy.Mode != config.FloodOff {
-		t.Fatalf("firewall opened with mode %q, want off", policy.Mode)
+	if policy.Mode != config.FloodOff || !policy.NoRateLimit {
+		t.Fatalf("firewall opened with %+v, want off without rate limiting", policy)
 	}
+	assertWarns(t, logs, "rate limiting unavailable", "no connlimit")
 	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
 		t.Fatalf("bans must still work: %v\n%s", resp, logs)
 	}

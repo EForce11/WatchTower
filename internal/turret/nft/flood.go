@@ -31,9 +31,20 @@ type Offender struct {
 // rejects a dynamic set, limit or ct count rule. The error names the feature.
 var ErrUnsupported = errors.New("nft: not supported by this kernel")
 
-// FloodPolicy is the Flood Guard part of the table layout. Thresholds are per
+// ErrStateLost is wrapped by the error Ensure returns when it had to replace
+// the table and could not read all of the bans or allow entries in it. The new
+// table is installed and in use nevertheless. The error names the lost sets.
+var ErrStateLost = errors.New("nft: table replaced, but not all of its entries could be kept")
+
+// FloodPolicy is the metering part of the table layout. Thresholds are per
 // source address and are ignored when Mode is off.
 type FloodPolicy struct {
+	// NoRateLimit leaves out the RATE_LIMIT meters, for a kernel without
+	// dynamic set and limit expressions. It requires Mode off, which alone
+	// keeps rate limiting. Rate limit entries are still stored, but have no
+	// effect.
+	NoRateLimit bool
+
 	Mode              config.FloodMode
 	SynRate, SynBurst uint32
 	PktRate, PktBurst uint32
@@ -43,7 +54,10 @@ type FloodPolicy struct {
 
 // PolicyFrom converts the daemon configuration.
 func PolicyFrom(g config.FloodGuard) FloodPolicy {
-	return FloodPolicy(g)
+	return FloodPolicy{
+		Mode: g.Mode, SynRate: g.SynRate, SynBurst: g.SynBurst, PktRate: g.PktRate, PktBurst: g.PktBurst,
+		ConnLimit: g.ConnLimit, BlockFor: g.BlockFor,
+	}
 }
 
 // minBlockFor keeps block_for well above the kernel's timer resolution: a
@@ -57,6 +71,9 @@ func (p FloodPolicy) validate() error {
 	case config.FloodAudit, config.FloodEnforce:
 	default:
 		return fmt.Errorf("nft: flood policy: invalid mode %q", p.Mode)
+	}
+	if p.NoRateLimit {
+		return errors.New("nft: flood policy: the meters need what rate limiting needs: mode must be off")
 	}
 	if p.SynRate == 0 || p.SynBurst == 0 || p.PktRate == 0 || p.PktBurst == 0 || p.ConnLimit == 0 {
 		return fmt.Errorf("nft: flood policy: every rate, burst and limit must be greater than 0: %+v", p)

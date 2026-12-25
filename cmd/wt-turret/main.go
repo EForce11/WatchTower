@@ -295,6 +295,9 @@ func applyCapabilities(cfg *config.Config, caps *capability.Report, log *slog.Lo
 	if !caps.NFTables.OK() {
 		log.Warn("observe-only: no firewall table is installed and every network action fails", "reason", caps.NFTables.Reason)
 	}
+	if caps.NFTables.OK() && !caps.FloodExprs.OK() {
+		log.Warn("rate limiting unavailable: RATE_LIMIT fails and existing rate limits have no effect", "reason", caps.FloodExprs.Reason)
+	}
 	if !caps.FloodExprs.OK() && cfg.FloodGuard.Mode != config.FloodOff {
 		log.Warn("flood guard forced off", "configured", cfg.FloodGuard.Mode, "reason", caps.FloodExprs.Reason)
 		cfg.FloodGuard.Mode = config.FloodOff
@@ -320,7 +323,9 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	var fw nft.Firewall // stays nil when observe-only
 	if caps.NFTables.OK() {
 		// After applyCapabilities, which may have turned the Flood Guard off.
-		if fw, err = newFirewall(nft.PolicyFrom(cfg.FloodGuard)); err != nil {
+		policy := nft.PolicyFrom(cfg.FloodGuard)
+		policy.NoRateLimit = !caps.FloodExprs.OK()
+		if fw, err = newFirewall(policy); err != nil {
 			return fmt.Errorf("firewall: %w", err)
 		}
 	}

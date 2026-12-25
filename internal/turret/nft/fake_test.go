@@ -341,6 +341,14 @@ func TestNewNFTValidatesPolicy(t *testing.T) {
 	if err := (FloodPolicy{Mode: config.FloodOff}).validate(); err != nil {
 		t.Errorf("off needs no thresholds: %v", err)
 	}
+	if err := (FloodPolicy{Mode: config.FloodOff, NoRateLimit: true}).validate(); err != nil {
+		t.Errorf("off without rate limiting: %v", err)
+	}
+	noLimit := valid
+	noLimit.Mode, noLimit.NoRateLimit = config.FloodAudit, true
+	if _, err := NewNFT(noLimit); err == nil {
+		t.Error("meters without the expressions rate limiting lacks must be rejected")
+	}
 	if _, err := NewNFT(valid); err == nil {
 		t.Error("a policy without a mode must be rejected")
 	}

@@ -520,6 +520,7 @@ table inet watchtower {
 - **Bans never shorten.** Every mutation is recorded as (span, absolute deadline) and the affected set is rewritten from a sweep over all records, so overlapping records keep the later deadline and a narrower or shorter ban cannot cut a longer one.
 - `RATE_LIMIT` is **per source**: each address in `ratelim4/6` has its own 2 pps bucket in `rlmeter4/6`.
 - Changes are applied as nftables transactions through `google/nftables` (atomic; no shelling out).
+- **Bans survive a table rebuild.** At startup a table that differs from the wanted layout in any way (older version, changed policy, tampering, `dormant` flag) is replaced in one transaction that carries its bans, rate limits and allow entries over. A set that cannot be read is named in an error log. `bans.json` still wins afterwards.
 - Priority `-10` runs before the default filter chains (priority 0), including the iptables-nft compatibility tables, so bans apply regardless of existing `ESTABLISHED,RELATED` accepts.
 - `allow4/allow6` are evaluated first, so even a bug that inserts a self-preservation address into a ban set cannot cut management access.
 - **Rollback:** `wt-turret panic-flush` deletes `table inet watchtower`. This is the documented emergency procedure and is tested in CI. Bans are persisted in `<state_dir>/bans.json` and re-applied on start (it is authoritative after a restart), so the full procedure is: stop `wt-turret`, run `wt-turret panic-flush --clear-state` (which also renames `bans.json` to `bans.json.flushed-<unix>` for forensics), fix the cause, start again. Without `--clear-state` the bans, including the one that caused the lockout, return on the next start.
@@ -569,7 +570,7 @@ Turret checks what it can actually do itself, at startup and on demand. It does 
 | Check | How | If it fails |
 |---|---|---|
 | nf_tables usable, with permission | create a probe table without hooks, read it back, then delete it | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
-| Flood Guard expressions (dynamic set, `limit`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; bans still work |
+| Flood Guard expressions (dynamic set, `limit`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; the per-source rate limit rules are not installed and `RATE_LIMIT` returns `FAILED "rate limiting unavailable: <reason>"`; bans still work, and stored rate limits are kept for a later start |
 | `pidfd_open` / `pidfd_send_signal` (Linux ≥ 5.3) | `pidfd_open(getpid())` | `KILL_PROCESS` / `KILL_TEMP_MALWARE` return `REFUSED_SAFETY "unsupported on this kernel"`. There is no fallback to `kill(2)`, because that would reintroduce PID reuse. |
 
 The result is logged at startup and printed by `wt-turret doctor`, which runs every check and exits `0` (full), `1` (degraded) or `2` (cannot run). From Phase 3 it is also reported to Core with the heartbeat. Turret never fails silently into a weaker mode: every degraded capability is named.

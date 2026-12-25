@@ -74,9 +74,11 @@ type Firewall interface {
 	// Ensure creates the table if missing and keeps the contents of an
 	// existing one that has exactly the layout for the current policy. Any
 	// other table (tampered with, from another version, or built for another
-	// policy) is replaced by an empty one in the same transaction; the caller
-	// restores the bans with Replace. If the kernel rejects a metering rule the
-	// error wraps ErrUnsupported and the existing table is left as it was.
+	// policy) is replaced in one transaction, which carries its bans, rate
+	// limits and allow entries over; what cannot be read is reported with an
+	// error wrapping ErrStateLost, although the new table is in place. If the
+	// kernel rejects a metering rule the error wraps ErrUnsupported and the
+	// existing table is left as it was.
 	Ensure() error
 	// SetAllow atomically replaces the allow4/allow6 contents.
 	SetAllow(p []netip.Prefix) error
