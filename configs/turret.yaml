@@ -1,15 +1,42 @@
-# wt-turret configuration. Uncommented keys are required; commented keys show defaults.
+# wt-turret configuration. Every key is listed; all but agent_id and core_endpoint show their default.
+
+# Name of this agent; signed commands are addressed to it (required).
 agent_id: "agent-001"
-# host must be an IP literal (no DNS in the enforcement path)
+# Core address (required). host must be an IP literal (no DNS in the enforcement path).
 core_endpoint: "10.8.0.1:50051"
 
-# socket_path: /run/watchtower/turret.sock
-# socket_group: watchtower
-# Peers allowed on the socket. Default: uid of user "watchtower" (serve refuses to start if empty).
-# allowed_uids: [998]
-# automation_key: /etc/watchtower/automation.pub
-# admin_keys_dir: /etc/watchtower/admin_keys.d
-# ioc_bundle: /var/lib/watchtower/ioc.bundle
-# state_dir: /var/lib/watchtower/turret
-# whitelist_file: /etc/watchtower/whitelist.txt
-# wireguard_cidr: 10.8.0.0/24
+# Unix socket Turret serves on.
+socket_path: /run/watchtower/turret.sock
+# Group that owns the socket.
+socket_group: watchtower
+# Peers allowed on the socket. Empty means the uid of user "watchtower" (serve refuses to start if none).
+allowed_uids: []
+# Public key that verifies Core's automated commands.
+automation_key: /etc/watchtower/automation.pub
+# Directory of administrator public keys.
+admin_keys_dir: /etc/watchtower/admin_keys.d
+# Signed bundle of indicators of compromise.
+ioc_bundle: /var/lib/watchtower/ioc.bundle
+# Directory for Turret's own state.
+state_dir: /var/lib/watchtower/turret
+# Addresses that are never blocked.
+whitelist_file: /etc/watchtower/whitelist.txt
+# Management network; never blocked.
+wireguard_cidr: 10.8.0.0/24
+
+# Per-source kernel rate meters.
+flood_guard:
+  # off (no meters), audit (record offenders, drop nothing) or enforce (drop them).
+  mode: audit
+  # New TCP connections per second from one source.
+  syn_rate: 100
+  # Burst allowed for new connections; at least syn_rate.
+  syn_burst: 200
+  # Packets per second from one source.
+  pkt_rate: 5000
+  # Burst allowed for packets; at least pkt_rate.
+  pkt_burst: 10000
+  # Concurrent connections from one source.
+  conn_limit: 512
+  # How long an offender stays listed after it calms down (1s to 1h).
+  block_for: 60s
