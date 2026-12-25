@@ -161,7 +161,7 @@ func TestRefreshProtectedKeepsOldSetOnError(t *testing.T) {
 			return safety.Discover(testCfg(), safety.Sources{
 				InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
 				RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
-				ResolvConf:     "/nonexistent",
+				ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 			})
 		}
 	}
@@ -229,7 +229,7 @@ func TestRefreshProtectedRetriesFailedApply(t *testing.T) {
 		p, err := safety.Discover(testCfg(), safety.Sources{
 			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
 			RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
-			ResolvConf:     "/nonexistent",
+			ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -265,7 +265,7 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 		p, err := safety.Discover(testCfg(), safety.Sources{
 			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
 			RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
-			ResolvConf:     "/nonexistent",
+			ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 		})
 		if err != nil {
 			t.Fatal(err)

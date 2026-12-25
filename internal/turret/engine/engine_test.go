@@ -85,7 +85,7 @@ func testProtected(t *testing.T, cfg *config.Config) *safety.Protected {
 			return []netip.Prefix{netip.MustParsePrefix("192.168.1.23/24")}, nil
 		},
 		RouteFiles: [2]string{"/nonexistent/route", "/nonexistent/ipv6_route"},
-		ResolvConf: "/nonexistent/resolv.conf",
+		ResolvConf: "/nonexistent/resolv.conf", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {
 		t.Fatal(err)

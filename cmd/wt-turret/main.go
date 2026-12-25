@@ -357,7 +357,14 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("replay cache: %w", err)
 	}
-	discover := func() (*safety.Protected, error) { return safety.Discover(*cfg, safety.Sources{}) }
+	var last *safety.Protected
+	discover := func() (*safety.Protected, error) { // never called concurrently
+		p, err := safety.Discover(*cfg, safety.Sources{Previous: last, Log: log})
+		if err == nil {
+			last = p
+		}
+		return p, err
+	}
 	prot, err := discover()
 	if err != nil {
 		return fmt.Errorf("discover protected set: %w", err)

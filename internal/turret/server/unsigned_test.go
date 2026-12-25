@@ -62,7 +62,7 @@ func realEngine(t *testing.T) (*engine.Engine, *nft.Fake, ed25519.PrivateKey) {
 	prot, err := safety.Discover(cfg, safety.Sources{
 		InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("192.168.1.23/24")}, nil },
 		RouteFiles:     [2]string{filepath.Join(dir, "route"), filepath.Join(dir, "route6")},
-		ResolvConf:     filepath.Join(dir, "resolv.conf"),
+		ResolvConf:     filepath.Join(dir, "resolv.conf"), ResolvedConf: "/nonexistent",
 	})
 	if err != nil {
 		t.Fatal(err)

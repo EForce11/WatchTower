@@ -447,7 +447,7 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 
 #### 3.4.1 Safety Layer (`internal/turret/safety`) — runs before every action
 
-1. **Self-preservation (hardcoded, unoverridable):** `127.0.0.0/8`, `::1`, link-local, all local interface addresses, default gateway(s), configured DNS resolvers, the Core endpoint, the management tunnel subnet (WireGuard or Tailscale, if used), and the local whitelist file.
+1. **Self-preservation (hardcoded, unoverridable):** `127.0.0.0/8`, `::1`, link-local, all local interface addresses, default gateway(s), configured DNS resolvers (from `/etc/resolv.conf` and, behind systemd-resolved, `/run/systemd/resolve/resolv.conf`), the Core endpoint, the management tunnel subnet (WireGuard or Tailscale, if used), and the local whitelist file.
 2. **Origin rules:**
 
 | Action | `SignedCommand` with Automation Key | `SignedCommand` with Admin Key |
