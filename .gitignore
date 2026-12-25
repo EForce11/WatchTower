@@ -38,6 +38,10 @@ Thumbs.db
 /wt-turret
 /wt-cli
 
+# Claude Code: personal settings and worktrees
+.claude/settings.local.json
+.claude/worktrees/
+
 # Misplaced generated folders
 github.com/
 
