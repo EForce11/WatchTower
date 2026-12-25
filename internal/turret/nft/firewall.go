@@ -104,13 +104,16 @@ type Firewall interface {
 	// one. Neighbors with the same deadline were merged in the kernel, so the
 	// prefixes can differ from the ones added. Replace discards the list.
 	Imported() []Entry
-	// SetAllow atomically replaces the allow4/allow6 contents.
+	// SetAllow atomically replaces the allow4/allow6 contents. After an error
+	// nothing but Add brings an entry into the kernel that is not there already,
+	// until a SetAllow succeeds.
 	SetAllow(p []netip.Prefix) error
 	// Add inserts p into the set for k. ttl is ignored for KindPerm and must
 	// be positive otherwise. KindRateLimit requires a single address. Adding
 	// a prefix that is already present refreshes it. An error wrapping
-	// ErrTooLarge means there is no room for another entry. Entries hidden under
-	// a wider one count too, so that removing any entry always fits.
+	// ErrTooLarge means there is no room for another entry, or that a prefix
+	// that is already present is not enforced for lack of room. Entries hidden
+	// under a wider one count too, so that removing any entry always fits.
 	Add(k Kind, p netip.Prefix, ttl time.Duration) error
 	// Replace makes entries the complete content of the ban, perm and
 	// ratelimit sets (expired entries are skipped); the allow sets are
@@ -118,6 +121,8 @@ type Firewall interface {
 	// per set if that is too large. If a set does not fit by itself, the entries
 	// that last longest are enforced and the error wraps ErrTooLarge and says how
 	// many entries are not. All entries are kept, and enforced as others end.
+	// While the allow list is out of date it leaves out what the kernel does not
+	// block yet, and the error wraps ErrAllowStale.
 	// After any other error a set has either its old or its new content.
 	Replace(entries []Entry) error
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
@@ -125,8 +130,9 @@ type Firewall interface {
 	// It never fails for lack of room: what it uncovers and does not fit is left
 	// out, see Unenforced.
 	Remove(p netip.Prefix) error
-	// Unenforced returns how many entries do not fit and are therefore not in
-	// the kernel, or not for as long as they should be.
+	// Unenforced returns how many entries are left out, because they do not fit
+	// or wait for the allow list, and are not in the kernel or not for as long
+	// as they should be.
 	Unenforced() int
 	// OnExpiry sets the function that is called, without any lock, when an
 	// expiry left entries unenforced or could not be carried out.
@@ -209,6 +215,8 @@ type Fake struct {
 	now       func() time.Time
 	state     map[Kind]recordSet
 	merged    bool // state came from a kernel table
+	stale     bool // the last SetAllow failed
+	left      int  // entries the last Replace left out because of that
 	allow     []netip.Prefix
 	offenders []Offender
 	calls     []Call
@@ -352,6 +360,7 @@ func (f *Fake) SetAllow(p []netip.Prefix) error {
 	f.runHook(Call{Op: "SetAllow"})
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.stale = true
 	if err := f.begin(Call{Op: "SetAllow"}); err != nil {
 		return err
 	}
@@ -359,7 +368,7 @@ func (f *Fake) SetAllow(p []netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	f.allow = np
+	f.allow, f.stale = np, false
 	return nil
 }
 
@@ -396,16 +405,40 @@ func (f *Fake) Replace(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	f.state = map[Kind]recordSet{}
-	for _, e := range es {
-		f.records(e.Kind).add(prefixSpan(e.Prefix), e.Deadline)
+	held := map[Kind][]segment{}
+	for k, rs := range f.state {
+		held[k] = rs.segments(f.now())
 	}
-	f.merged = false
+	f.state, f.merged, f.left = map[Kind]recordSet{}, false, 0
+	for _, e := range es {
+		sp := prefixSpan(e.Prefix)
+		if f.stale && !covered(held[e.Kind], sp, f.now()) {
+			f.left++
+			continue
+		}
+		f.records(e.Kind).add(sp, e.Deadline)
+	}
+	if f.left > 0 {
+		return fmt.Errorf("%w: %d entries are not enforced", ErrAllowStale, f.left)
+	}
 	return nil
 }
 
-// Unenforced is always 0: the Fake has no limit.
-func (f *Fake) Unenforced() int { return 0 }
+// LoseRecords makes the Fake behave as after a change with an unknown outcome:
+// its state is what the kernel holds, see Overlap.Merged.
+func (f *Fake) LoseRecords() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.merged = true
+}
+
+// Unenforced returns the number of entries that wait for the allow list. The
+// Fake has no other limit.
+func (f *Fake) Unenforced() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.left
+}
 
 // OnExpiry does nothing: the Fake needs no expiry timer.
 func (f *Fake) OnExpiry(func(error)) {}

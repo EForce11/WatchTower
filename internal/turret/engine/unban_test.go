@@ -150,7 +150,7 @@ func TestUnbanWhileBansDoNotFit(t *testing.T) {
 	e := newEnv(t)
 	e.keptTable()
 	r := e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), okRes)
-	if !strings.Contains(r.GetDetail(), "1 recorded ban(s) do not fit") {
+	if !strings.Contains(r.GetDetail(), "1 recorded ban(s) are not enforced now") {
 		t.Errorf("detail = %q", r.GetDetail())
 	}
 	if e.blocked("203.0.113.4") {
@@ -222,14 +222,14 @@ func TestSyncInstallsStaleAllowListFirst(t *testing.T) {
 	}
 	fw.full.Store(false)
 	n := fw.replaces.Load()
-	time.Sleep(10 * syncRetry)
-	if fw.replaces.Load() != n || e.blocked("203.0.113.5") {
+	waitFor(t, "a few syncs", func() bool { return fw.replaces.Load() >= n+3 })
+	if e.blocked("203.0.113.5") {
 		t.Fatal("bans were enforced before the allow list")
 	}
 	mu.Lock()
 	refuse = false
 	mu.Unlock()
-	waitFor(t, "the bans", func() bool { return fw.replaces.Load() > n })
+	waitFor(t, "the bans", func() bool { return e.blocked("203.0.113.5") })
 	if !slices.Contains(fw.Allow(), pfx("203.0.113.5/32")) {
 		t.Fatalf("allow = %v", fw.Allow())
 	}
@@ -365,4 +365,43 @@ func (f *stateGone) Imported() []nft.Entry {
 func (f *stateGone) Replace(es []nft.Entry) error {
 	_ = os.Rename(f.dir+".away", f.dir) // fails after the first call
 	return f.tightFirewall.Replace(es)
+}
+
+// eagerTrouble reports trouble as soon as it can, as an expiry during the start
+// would.
+type eagerTrouble struct{ *nft.Fake }
+
+func (f *eagerTrouble) OnExpiry(fn func(error)) { go fn(nft.ErrTooLarge) }
+
+// Meant for the race detector.
+func TestExpiryTroubleDuringImport(t *testing.T) {
+	for range 20 {
+		e := newEnv(t)
+		fake := e.kernelWith(nft.Entry{Kind: nft.KindPerm, Prefix: pfx("203.0.113.4/32")})
+		e.startOn(fake, &eagerTrouble{fake})
+		if err := e.eng.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Without a current allow list the firewall cannot get all recorded bans back,
+// but an UNBAN must work even when the firewall's records were lost.
+func TestUnbanWithStaleAllowListAndMergedRecords(t *testing.T) {
+	e := newEnv(t)
+	fw := e.keptTable() // holds .4, not .5
+	fw.OnCall(func(c nft.Call) {
+		if c.Op == "SetAllow" {
+			fw.FailNext(errors.New("no allow list"))
+		}
+	})
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "203.0.113.5")); err == nil {
+		t.Fatal("SetProtected hid the failure")
+	}
+	fw.full.Store(false)
+	fw.LoseRecords()
+	e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), okRes)
+	if e.blocked("203.0.113.4") || e.blocked("203.0.113.5") {
+		t.Fatal("want .4 lifted and .5 still left out")
+	}
 }

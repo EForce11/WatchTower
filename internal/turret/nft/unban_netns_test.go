@@ -199,9 +199,11 @@ func (a *admin) writeState(bans []nft.Entry) {
 	}
 }
 
-func (a *admin) start() {
+func (a *admin) start() { a.t.Helper(); a.startOn(openFirewall(a.t)) }
+
+func (a *admin) startOn(fw nft.Firewall) {
 	a.t.Helper()
-	a.deps.FW = openFirewall(a.t)
+	a.deps.FW = fw
 	eng, err := engine.New(a.deps)
 	if err != nil {
 		a.t.Fatal(err)
@@ -333,6 +335,66 @@ func TestAllBansCanBeLifted(t *testing.T) {
 	}
 	if left := fw.Imported(); len(left) != 0 {
 		t.Fatalf("still in the kernel: %v", left)
+	}
+}
+
+// failingAllow makes every SetAllow of the real firewall fail while bad is set.
+type failingAllow struct {
+	nft.Firewall
+	bad bool
+}
+
+func (f *failingAllow) SetAllow(p []netip.Prefix) error {
+	if f.bad {
+		p = []netip.Prefix{{}}
+	}
+	return f.Firewall.SetAllow(p)
+}
+
+// A recorded ban that did not fit covers an address that is protected now, and
+// the allow list could not be updated. Making room must not cut it off.
+func TestProtectedAddressStaysReachableWithStaleAllowList(t *testing.T) {
+	reaches := loopbackHosts(t)
+	others := separate("20.0.0.0", 120)
+	for i := range others {
+		others[i].Deadline = others[i].Deadline.Add(time.Hour)
+	}
+	bans := slices.Concat(others, []nft.Entry{ban(unbanFirst+"/32", time.Hour)}) // ends first, so it is left out
+	tableHolding(t, nil)
+	a := newAdmin(t)
+	a.writeState(bans)
+	nft.LimitTransactions(t, 4800) // about 80 bans
+	fw := &failingAllow{Firewall: openFirewall(t)}
+	a.startOn(fw)
+	if !reaches(unbanFirst) {
+		t.Fatal("the ban was enforced: the test needs it left out")
+	}
+	prot, err := safety.Discover(a.deps.Cfg, safety.Sources{
+		InterfaceAddrs: func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix(unbanFirst + "/32")}, nil
+		},
+		RouteFiles: [2]string{"/nonexistent", "/nonexistent"}, ResolvConf: "/nonexistent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.bad = true
+	if err := a.eng.SetProtected(prot); err == nil {
+		t.Fatal("SetProtected hid the failure")
+	}
+	for _, b := range others[:60] {
+		a.lift(b.Prefix.String())
+	}
+	if !reaches(unbanFirst) {
+		t.Fatal("a protected address was cut off")
+	}
+	fw.bad = false
+	if err := a.eng.SetProtected(prot); err != nil {
+		t.Fatal(err)
+	}
+	a.lift(others[60].Prefix.String())
+	if n := fw.Unenforced(); n != 0 || !reaches(unbanFirst) {
+		t.Fatalf("%d bans unenforced with room for all, protected address reachable: %v", n, reaches(unbanFirst))
 	}
 }
 
