@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/flood"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	"github.com/EForce11/WatchTower/internal/turret/server"
@@ -54,6 +56,15 @@ var flush = func() error {
 	}
 	return fw.Flush()
 }
+
+// panicMarker is a variable only for tests, which also set it with -ldflags -X.
+var panicMarker = panicflag.DefaultPath
+
+// daemonSocket is where doctor, which reads no configuration, looks for a daemon.
+var daemonSocket = "/run/watchtower/turret.sock"
+
+// tableExists looks for the Turret firewall table; replaced in tests.
+var tableExists = nft.TableExists
 
 // newProber returns the capability checks; replaced in tests.
 var newProber = capability.DefaultProber
@@ -102,6 +113,11 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "✖ %s: %s\n", c.Name, c.Reason)
 		}
 	}
+	if caps.NFTables.OK() && daemonRunning() {
+		if note := disabledNote(); note != "" {
+			fmt.Fprintf(stdout, "! wt-turret is running, but %s\n", note)
+		}
+	}
 	switch caps.Level() {
 	case capability.StatusOK:
 		return 0
@@ -110,6 +126,41 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 	default:
 		return 2
 	}
+}
+
+// daemonRunning reports whether a process in this network namespace, which is the
+// one whose firewall doctor sees, listens on the default socket.
+func daemonRunning() bool {
+	b, err := os.ReadFile("/proc/net/unix")
+	if err != nil {
+		return false
+	}
+	const listening = "00010000" // the flag __SO_ACCEPTCON
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && f[7] == daemonSocket {
+			return true
+		}
+	}
+	return false
+}
+
+// disabledNote says why a running daemon enforces nothing, or returns "". The
+// exit code of doctor is only about what the host supports.
+func disabledNote() string {
+	exists, err := tableExists()
+	if err != nil {
+		return ""
+	}
+	flushed, _ := panicflag.Present(panicMarker)
+	switch {
+	case !exists && flushed:
+		return "enforcement is off because of panic-flush until it is restarted"
+	case !exists:
+		return "its firewall table is missing, so nothing is enforced; it restores the table within a minute, or its log says why not"
+	case flushed:
+		return "panic-flush did not remove its firewall table, or was started right now; the daemon does not restore the table if it disappears"
+	}
+	return ""
 }
 
 // defaultStateDir matches the config default; panic-flush loads no config.
@@ -130,13 +181,25 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "panic-flush: unexpected argument %q\n%s\n", fs.Arg(0), usage)
 		return 2
 	}
+	// First the marker: a running daemon restores a table that disappears.
+	markErr := panicflag.Set(panicMarker)
+	if markErr != nil {
+		fmt.Fprintf(stderr, "panic-flush: %v\npanic-flush: a running wt-turret may restore the table within a minute: stop it\n", markErr)
+	}
 	if err := flush(); err != nil {
 		fmt.Fprintf(stderr, "panic-flush: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, "watchtower firewall table removed")
+	if markErr == nil {
+		fmt.Fprintln(stdout, "a running wt-turret enforces nothing until it is restarted")
+	}
 	if !*clearState {
 		return 0
+	}
+	if stateInUse(*stateDir) {
+		fmt.Fprintf(stderr, "panic-flush: WARNING: wt-turret is running and will write its bans to %s again. "+
+			"Stop it, then run panic-flush --clear-state once more\n", filepath.Join(*stateDir, "bans.json"))
 	}
 	src := filepath.Join(*stateDir, "bans.json")
 	dst := fmt.Sprintf("%s.flushed-%d", src, time.Now().Unix())
@@ -173,6 +236,17 @@ func acquireLock(stateDir string) (*os.File, error) {
 	return f, nil
 }
 
+// stateInUse reports whether a daemon holds the lock of stateDir. It takes the
+// lock for a moment if none does.
+func stateInUse(stateDir string) bool {
+	f, err := os.Open(filepath.Join(stateDir, "turret.lock")) //nolint:gosec // path under the given state dir
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return errors.Is(unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB), unix.EWOULDBLOCK) //nolint:gosec // fd fits int
+}
+
 // socketGroup resolves the socket group's gid. A missing group is tolerated
 // only when not running as root (tests): the current gid is used then.
 func socketGroup(name string) (int, error) {
@@ -204,10 +278,12 @@ func prepareSocketDir(socketPath string, gid int) error {
 
 type protectedSetter interface {
 	SetProtected(*safety.Protected) error
+	CheckTable() error // logs its errors
 }
 
 // refreshProtected re-runs discover every interval and installs the result
-// when its prefixes changed. A discover error keeps the old set.
+// when its prefixes changed. A discover error keeps the old set. Then it checks
+// that the firewall table is still in place.
 func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.Protected,
 	discover func() (*safety.Protected, error), set protectedSetter, log *slog.Logger) {
 	wait := interval
@@ -243,6 +319,7 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 			retry = protectedRetryMin
 			log.Info("protected set updated", "prefixes", fmt.Sprint(next.Prefixes()))
 		}
+		_ = set.CheckTable()
 		t.Reset(wait)
 	}
 }
@@ -332,8 +409,8 @@ func runInBackground(ctx context.Context, jobs ...func(context.Context)) (stop f
 // newFloodWatcher returns the watcher that reports Flood Guard offenders, or
 // nil if there is nothing to watch. Without the event file they are still
 // logged: a full or broken disk must not keep the daemon from starting.
-func newFloodWatcher(cfg *config.Config, fw nft.Firewall, log *slog.Logger) *flood.Watcher {
-	if fw == nil || cfg.FloodGuard.Mode == config.FloodOff {
+func newFloodWatcher(cfg *config.Config, caps *capability.Report, eng *engine.Engine, log *slog.Logger) *flood.Watcher {
+	if !caps.NFTables.OK() || cfg.FloodGuard.Mode == config.FloodOff {
 		return nil
 	}
 	var sinks []flood.Sink
@@ -343,10 +420,14 @@ func newFloodWatcher(cfg *config.Config, fw nft.Firewall, log *slog.Logger) *flo
 	} else {
 		sinks = append(sinks, sink)
 	}
-	return flood.NewWatcher(fw.Offenders, cfg.FloodGuard.Mode, sinks, log, time.Now)
+	return flood.NewWatcher(eng.Offenders, cfg.FloodGuard.Mode, sinks, log, time.Now)
 }
 
 func runDaemon(cfg *config.Config, log *slog.Logger) error {
+	// Left by a panic-flush before this start, which ends its effect.
+	if err := panicflag.Clear(panicMarker); err != nil {
+		log.Error("the firewall table will not be restored if another program removes it", "err", err)
+	}
 	caps := newProber().Run()
 	applyCapabilities(cfg, &caps, log)
 	keys, err := verify.LoadKeyring(cfg.AutomationKey, cfg.AdminKeysDir)
@@ -387,6 +468,8 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 		Caps:      caps,
 		Now:       time.Now,
 		Log:       log,
+
+		PanicMarker: panicMarker,
 	})
 	if err != nil {
 		return fmt.Errorf("engine: %w", err)
@@ -411,7 +494,7 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	jobs := []func(context.Context){func(ctx context.Context) {
 		refreshProtected(ctx.Done(), protectedRefresh, prot, discover, eng, log)
 	}}
-	if w := newFloodWatcher(cfg, fw, log); w != nil {
+	if w := newFloodWatcher(cfg, &caps, eng, log); w != nil {
 		jobs = append(jobs, func(ctx context.Context) { w.Run(ctx, floodPoll) })
 	}
 	stopJobs := runInBackground(ctx, jobs...)

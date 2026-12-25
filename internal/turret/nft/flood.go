@@ -51,6 +51,14 @@ var ErrAllowStale = errors.New("nft: the allow list is out of date")
 // but its answer was lost: the change may or may not be in effect.
 var ErrOutcomeUnknown = errors.New("nft: the kernel's answer was lost, the change may be in effect")
 
+// ErrNoTable is wrapped by an error that means the table is gone, so nothing is
+// enforced: another program removed it, or panic-flush did.
+var ErrNoTable = errors.New("nft: the firewall table is missing")
+
+// ErrTableChanged is wrapped by an error that means another program changed the
+// table, or replaced it by one of its own. Some of it may still be enforced.
+var ErrTableChanged = errors.New("nft: another program changed the firewall table")
+
 // FloodPolicy is the metering part of the table layout. Thresholds are per
 // source address and are ignored when Mode is off.
 type FloodPolicy struct {

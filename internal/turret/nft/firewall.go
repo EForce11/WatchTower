@@ -100,6 +100,17 @@ type Firewall interface {
 	// kernel rejects a metering rule the error wraps ErrUnsupported and the
 	// existing table is left as it was.
 	Ensure() error
+	// Verify returns nil if the table is the one that Ensure or Reinstall put or
+	// found in place and still has its layout. Otherwise the error wraps
+	// ErrNoTable or ErrTableChanged, or says why the table could not be read. It
+	// does not compare what the sets hold.
+	Verify() error
+	// Reinstall replaces the table, or creates it if it is missing, holding
+	// allow and entries (see Replace), in one transaction. If that does not fit,
+	// the first transaction leaves the entries out and they are added as Replace
+	// does it, with its errors. After any other error, except one wrapping
+	// ErrOutcomeUnknown, nothing has changed. It fails after Close.
+	Reinstall(allow []netip.Prefix, entries []Entry) error
 	// Imported returns the bans, permanent bans and rate limits Ensure found in
 	// the table, including those an ErrStateLost says did not fit into the new
 	// one. Neighbors with the same deadline were merged in the kernel, so the
@@ -130,7 +141,8 @@ type Firewall interface {
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
 	// missing entry is not an error. Other bans can still block p: see Overlap.
 	// It never fails for lack of room: what it uncovers and does not fit is left
-	// out, see Unenforced.
+	// out, see Unenforced. If the table is missing the error wraps ErrNoTable, but
+	// the entry is gone from the records like after a success.
 	Remove(p netip.Prefix) error
 	// Unenforced returns how many entries are left out, because they do not fit
 	// or wait for the allow list, and are not in the kernel or not for as long
@@ -223,6 +235,8 @@ type Fake struct {
 	allow     []netip.Prefix
 	offenders []Offender
 	calls     []Call
+	broken    error // what Verify reports; with ErrNoTable nothing is enforced
+	closed    bool
 	failNext  error
 	hook      func(Call)
 }
@@ -264,7 +278,16 @@ func (f *Fake) FailNext(err error) {
 	f.failNext = err
 }
 
-// OnCall installs fn to run at the start of every Add and SetAllow, before
+// Break makes the Fake behave as if another program had removed (ErrNoTable) or
+// changed (ErrTableChanged) the table, until Ensure or Reinstall.
+func (f *Fake) Break(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.broken = err
+}
+
+// OnCall installs fn to run at the start of every Add, SetAllow, Verify and
+// Reinstall, before
 // the Fake takes its lock, so tests can block a call to force an ordering.
 // nil removes it.
 func (f *Fake) OnCall(fn func(Call)) {
@@ -329,6 +352,9 @@ func (f *Fake) Expiry(k Kind, a netip.Addr) (time.Time, bool) {
 	a = a.WithZone("").Unmap()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if errors.Is(f.broken, ErrNoTable) {
+		return time.Time{}, false
+	}
 	return f.records(k).coverage(a, f.now())
 }
 
@@ -343,7 +369,46 @@ func (f *Fake) Allow() []netip.Prefix {
 func (f *Fake) Ensure() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.begin(Call{Op: "Ensure"})
+	if err := f.begin(Call{Op: "Ensure"}); err != nil {
+		return err
+	}
+	f.broken, f.closed = nil, false
+	return nil
+}
+
+// Verify reports what Break set. Like Imported it is not recorded.
+func (f *Fake) Verify() error {
+	f.runHook(Call{Op: "Verify"})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.broken
+}
+
+// Reinstall makes allow and entries the whole content.
+func (f *Fake) Reinstall(allow []netip.Prefix, entries []Entry) error {
+	f.runHook(Call{Op: "Reinstall"})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.begin(Call{Op: "Reinstall"}); err != nil {
+		return err
+	}
+	if f.closed {
+		return errors.New("nft: closed")
+	}
+	np, err := normalizeAll(allow)
+	if err != nil {
+		return err
+	}
+	es, err := validateEntries(entries, f.now())
+	if err != nil {
+		return err
+	}
+	f.allow, f.state, f.left = np, map[Kind]recordSet{}, nil
+	f.stale, f.merged, f.broken = false, false, nil
+	for _, e := range es {
+		f.records(e.Kind).add(prefixSpan(e.Prefix), e.Deadline)
+	}
+	return nil
 }
 
 // Imported returns the current state. It reads no kernel state, so it is not
@@ -367,6 +432,9 @@ func (f *Fake) SetAllow(p []netip.Prefix) error {
 	if err := f.begin(Call{Op: "SetAllow"}); err != nil {
 		return err
 	}
+	if f.broken != nil {
+		return f.broken
+	}
 	np, err := normalizeAll(p)
 	if err != nil {
 		return err
@@ -382,6 +450,9 @@ func (f *Fake) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 	defer f.mu.Unlock()
 	if err := f.begin(Call{Op: "Add", Kind: k, P: p, TTL: ttl}); err != nil {
 		return err
+	}
+	if f.broken != nil {
+		return f.broken
 	}
 	np, err := validateAdd(k, p, ttl)
 	if err != nil {
@@ -408,6 +479,9 @@ func (f *Fake) Replace(entries []Entry) error {
 	defer f.mu.Unlock()
 	if err := f.begin(Call{Op: "Replace"}); err != nil {
 		return err
+	}
+	if f.broken != nil {
+		return f.broken
 	}
 	es, err := validateEntries(entries, f.now())
 	if err != nil {
@@ -511,6 +585,9 @@ func (f *Fake) Remove(p netip.Prefix) error {
 	if err != nil {
 		return err
 	}
+	if f.broken != nil && !errors.Is(f.broken, ErrNoTable) {
+		return f.broken
+	}
 	sp := prefixSpan(np)
 	for _, rs := range f.state {
 		delete(rs, sp)
@@ -518,7 +595,7 @@ func (f *Fake) Remove(p netip.Prefix) error {
 	for _, rs := range f.left {
 		delete(rs, sp)
 	}
-	return nil
+	return f.broken
 }
 
 // SetOffenders replaces what Offenders reports, until each entry expires.
@@ -538,6 +615,9 @@ func (f *Fake) Offenders(ctx context.Context) ([]Offender, error) {
 	if err := f.begin(Call{Op: "Offenders"}); err != nil {
 		return nil, err
 	}
+	if f.broken != nil {
+		return nil, f.broken
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -555,8 +635,14 @@ func (f *Fake) Flush() error {
 	f.state, f.left = map[Kind]recordSet{}, nil
 	f.allow = nil
 	f.offenders = nil
+	f.broken = ErrNoTable
 	return nil
 }
 
-// Close is a no-op.
-func (f *Fake) Close() error { return nil }
+// Close only makes Reinstall fail.
+func (f *Fake) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}

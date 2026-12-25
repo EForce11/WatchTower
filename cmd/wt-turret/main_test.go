@@ -12,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/EForce11/WatchTower/internal/turret/config"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 )
 
@@ -31,6 +33,74 @@ func stubFlush(t *testing.T, fn func() error) {
 	old := flush
 	flush = fn
 	t.Cleanup(func() { flush = old })
+	stubMarker(t)
+}
+
+// stubMarker moves the panic-flush marker to a directory that does not exist yet.
+func stubMarker(t *testing.T) {
+	t.Helper()
+	old := panicMarker
+	panicMarker = filepath.Join(t.TempDir(), "run", "panic-flush")
+	t.Cleanup(func() { panicMarker = old })
+}
+
+func markerPresent(t *testing.T) bool {
+	t.Helper()
+	ok, err := panicflag.Present(panicMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
+// The marker must be there before the table goes: the daemon would restore it.
+func TestPanicFlushLeavesMarkerFirst(t *testing.T) {
+	first := false
+	stubFlush(t, func() error { first = markerPresent(t); return nil })
+	code, stdout, stderr := runCmd(t, "panic-flush")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "removed") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !first || !markerPresent(t) {
+		t.Fatalf("marker before the flush: %v, after: %v", first, markerPresent(t))
+	}
+}
+
+func TestPanicFlushWithoutMarkerStillFlushes(t *testing.T) {
+	called := false
+	stubFlush(t, func() error { called = true; return nil })
+	if err := os.WriteFile(filepath.Dir(panicMarker), nil, 0o600); err != nil { // no directory can be here
+		t.Fatal(err)
+	}
+	code, _, stderr := runCmd(t, "panic-flush")
+	if code != 0 || !called || !strings.Contains(stderr, "a running wt-turret may restore the table") || !strings.Contains(stderr, "stop it") {
+		t.Fatalf("code=%d called=%v stderr=%q", code, called, stderr)
+	}
+}
+
+func TestPanicFlushWarnsAboutLiveDaemon(t *testing.T) {
+	stubFlush(t, func() error { return nil })
+	dir := t.TempDir()
+	lock, err := acquireLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const warning = "wt-turret is running"
+	if code, _, stderr := runCmd(t, "panic-flush", "--clear-state", "--state-dir", dir); code != 0 || !strings.Contains(stderr, warning) || !strings.Contains(stderr, "bans.json") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCmd(t, "panic-flush", "--clear-state", "--state-dir", dir); code != 0 || stderr != "" {
+		t.Fatalf("without a daemon: code=%d stderr=%q", code, stderr)
+	}
+	// Looking must not take the lock from a daemon that starts afterwards.
+	again, err := acquireLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = again.Close()
 }
 
 func TestPanicFlushNeedsNoConfig(t *testing.T) {
@@ -138,7 +208,40 @@ func testCfg() config.Config {
 	return config.Config{CoreEndpoint: "10.0.0.1:50051", WireGuardCIDR: "10.8.0.0/24"}
 }
 
+// tableChecks counts the checks of the firewall table.
+type tableChecks struct{ n atomic.Int32 }
+
+func (c *tableChecks) CheckTable() error { c.n.Add(1); return errors.New("logged by the engine") }
+
+func TestRefreshChecksTable(t *testing.T) {
+	prot, err := safety.Discover(testCfg(), safety.Sources{
+		InterfaceAddrs: func() ([]netip.Prefix, error) { return nil, nil },
+		RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+		ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, discover := range map[string]func() (*safety.Protected, error){
+		"unchanged":        func() (*safety.Protected, error) { return prot, nil },
+		"discovery failed": func() (*safety.Protected, error) { return nil, errors.New("no") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := &fakeSetter{done: make(chan struct{}, 1)}
+			stop, finished := make(chan struct{}), make(chan struct{})
+			go func() {
+				refreshProtected(stop, time.Millisecond, prot, discover, set, discardLogger())
+				close(finished)
+			}()
+			waitFor(t, 5*time.Second, "a few checks", func() bool { return set.n.Load() >= 3 })
+			close(stop)
+			<-finished
+		})
+	}
+}
+
 type fakeSetter struct {
+	tableChecks
 	mu   sync.Mutex
 	sets [][]netip.Prefix
 	done chan struct{}
@@ -203,6 +306,7 @@ func TestRefreshProtectedKeepsOldSetOnError(t *testing.T) {
 }
 
 type flakySetter struct {
+	tableChecks
 	mu    sync.Mutex
 	calls int
 	last  []netip.Prefix

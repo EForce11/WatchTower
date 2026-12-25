@@ -984,7 +984,7 @@ func TestStartWithUnwritableState(t *testing.T) {
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = os.Chmod(dir, 0o700) }()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	}
 	logs := e.restartFresh(nft.NewFakeAt(e.clk.Now))
 	if !strings.Contains(logs, "level=ERROR") || !strings.Contains(logs, stateFile) {

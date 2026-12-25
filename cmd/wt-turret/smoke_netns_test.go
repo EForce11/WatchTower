@@ -43,12 +43,14 @@ const (
 
 // TestServeSmoke runs the real binary against the real kernel: it records a
 // flood without dropping it in audit, applies a signed ban, and after a restart
-// in enforce drops the flood and still has the ban. panic-flush removes the
-// table, and SIGTERM ends the daemon cleanly both times.
+// in enforce drops the flood and still has the ban. It restores a table that
+// another program deleted, but not after panic-flush, until the next start.
+// SIGTERM ends the daemon cleanly every time.
 func TestServeSmoke(t *testing.T) {
 	dir := t.TempDir()
+	stubMarker(t)
 	bin := filepath.Join(dir, "wt-turret")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	cfgPath, sock, key := writeServeConfig(t, dir)
@@ -100,7 +102,41 @@ func TestServeSmoke(t *testing.T) {
 		t.Fatalf("bystander: %v", err)
 	}
 
-	// 4. panic-flush lifts everything while the daemon runs.
+	// 4. The daemon restores a table that another program removed.
+	deleteTableAndWait(t)
+	p.mustBeDropped(t, banned, addr)
+	if err := p.dial(bystander, addr); err != nil {
+		t.Fatalf("bystander: %v", err)
+	}
+
+	// 5. panic-flush lifts everything while the daemon runs, and for good.
+	p.panicFlushBesideDaemon(t, addr)
+
+	// 6. SIGTERM exits 0, and the next start enforces again.
+	stop()
+	stop = startDaemon(t, bin, cfgPath, sock)
+	p.mustBeDropped(t, banned, addr)
+	stop()
+}
+
+// deleteTableAndWait deletes the table and returns when the daemon has restored it.
+func deleteTableAndWait(t *testing.T) {
+	t.Helper()
+	c, err := nftables.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: nft.TableName})
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 15*time.Second, "the table to come back", func() bool { return hasTable(t) })
+}
+
+// panicFlushBesideDaemon runs panic-flush and checks that everybody gets through
+// and that the daemon does not restore the table.
+func (p *peer) panicFlushBesideDaemon(t *testing.T, addr string) {
+	t.Helper()
 	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
 		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
 	}
@@ -112,9 +148,11 @@ func TestServeSmoke(t *testing.T) {
 			t.Fatalf("%s after panic-flush: %v", src, err)
 		}
 	}
-
-	// 5. SIGTERM exits 0.
-	stop()
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if hasTable(t) {
+			t.Fatal("the daemon restored the table after panic-flush")
+		}
+	}
 }
 
 // startDaemon runs the binary until the returned function stops it with SIGTERM

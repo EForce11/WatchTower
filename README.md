@@ -226,7 +226,7 @@ sudo ./wt-turret panic-flush --clear-state
 sudo systemctl start wt-turret
 ```
 
-`--clear-state` also renames `bans.json` to `bans.json.flushed-<unix seconds>` (kept for forensics; `--state-dir DIR` overrides the default `/var/lib/watchtower/turret`). Without it the table is removed but the bans come back on the next start. Stop the daemon first: while it runs, its firewall calls fail because the table is gone.
+`--clear-state` also renames `bans.json` to `bans.json.flushed-<unix seconds>` (kept for forensics; `--state-dir DIR` overrides the default `/var/lib/watchtower/turret`). Without it the table is removed but the bans come back on the next start. Stop the daemon first: a running daemon writes `bans.json` again. If you do run `panic-flush` beside it, the daemon enforces nothing until it is restarted. Do not use `nft delete table` instead: a running daemon restores a table that disappears without `panic-flush`.
 
 ---
 

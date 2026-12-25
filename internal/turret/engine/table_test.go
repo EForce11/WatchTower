@@ -1,0 +1,489 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
+)
+
+// tableEnv is an env with two bans, a log and a place for the panic-flush marker.
+func tableEnv(t *testing.T) (*env, *testenv.LogBuffer) {
+	t.Helper()
+	e := newEnv(t)
+	logs := &testenv.LogBuffer{}
+	e.deps.Log = slog.New(slog.NewTextHandler(logs, nil))
+	e.deps.PanicMarker = filepath.Join(t.TempDir(), "panic-flush")
+	e.start()
+	e.expect(e.auto("b1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 600), okRes)
+	e.expect(e.admin("b2", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
+	return e, logs
+}
+
+func (e *env) calls(op string) (n int) {
+	for _, c := range e.fw.Calls() {
+		if c.Op == op {
+			n++
+		}
+	}
+	return n
+}
+
+func mustLog(t *testing.T, logs *testenv.LogBuffer, n int, level, what string) {
+	t.Helper()
+	got := 0
+	for l := range strings.Lines(logs.String()) {
+		if strings.Contains(l, "level="+level) && strings.Contains(l, what) {
+			got++
+		}
+	}
+	if got != n {
+		t.Fatalf("%d %s lines with %q, want %d:\n%s", got, level, what, n, logs.String())
+	}
+}
+
+func (e *env) mustBeRestored() {
+	e.t.Helper()
+	if !e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
+		e.t.Fatal("the bans are not back")
+	}
+	if !slices.Contains(e.fw.Allow(), pfx("10.8.0.0/24")) {
+		e.t.Fatalf("allow = %v", e.fw.Allow())
+	}
+	if err := e.fw.Verify(); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestCheckTableReinstalls(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err error
+		log string
+	}{
+		"missing": {nft.ErrNoTable, "another program removed the firewall table: nothing was enforced"},
+		"changed": {nft.ErrTableChanged, "another program changed the firewall table"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, logs := tableEnv(t)
+			if err := e.eng.CheckTable(); err != nil || e.calls("Reinstall") != 0 {
+				t.Fatalf("intact table: err = %v, %d reinstalls", err, e.calls("Reinstall"))
+			}
+			saved := e.stateFile()
+			e.fw.Break(tc.err)
+			if err := e.eng.CheckTable(); err != nil {
+				t.Fatal(err)
+			}
+			e.mustBeRestored()
+			mustLog(t, logs, 1, "ERROR", tc.log)
+			mustLog(t, logs, 1, "INFO", "firewall table reinstalled")
+			if e.stateFile() != saved {
+				t.Fatalf("bans.json changed: %s", e.stateFile())
+			}
+			// The next time is news again.
+			e.fw.Break(tc.err)
+			if err := e.eng.CheckTable(); err != nil {
+				t.Fatal(err)
+			}
+			mustLog(t, logs, 2, "ERROR", tc.log)
+		})
+	}
+}
+
+// failReinstall makes every reinstall fail while the returned flag is set.
+func (e *env) failReinstall() *atomic.Bool {
+	var on atomic.Bool
+	on.Store(true)
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "Reinstall" && on.Load() {
+			e.fw.FailNext(errors.New("kernel says no"))
+		}
+	})
+	return &on
+}
+
+func TestFailedReinstallIsLoggedOncePerInterval(t *testing.T) {
+	old := syncRetry
+	t.Cleanup(func() { syncRetry = old })
+	syncRetry = time.Hour
+	e, logs := tableEnv(t)
+	fail := e.failReinstall()
+	e.fw.Break(nft.ErrNoTable)
+	for i := range 3 {
+		if err := e.eng.CheckTable(); err == nil {
+			t.Fatal("a failed reinstall was reported as success")
+		}
+		e.expect(e.auto(fmt.Sprintf("n%d", i), synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), failedRes)
+	}
+	mustLog(t, logs, 1, "ERROR", "another program removed the firewall table")
+	mustLog(t, logs, 1, "ERROR", "kernel says no")
+	e.eng.mu.Lock()
+	e.eng.tableFailedLog = e.eng.tableFailedLog.Add(-time.Hour) // an interval later
+	e.eng.mu.Unlock()
+	_ = e.eng.CheckTable()
+	mustLog(t, logs, 2, "ERROR", "kernel says no")
+
+	fail.Store(false)
+	if err := e.eng.CheckTable(); err != nil {
+		t.Fatal(err)
+	}
+	e.mustBeRestored()
+	if e.blocked("203.0.113.9") {
+		t.Fatal("a ban that was answered with FAILED is enforced")
+	}
+}
+
+func TestCommandsWithMissingTable(t *testing.T) {
+	t.Run("ban", func(t *testing.T) {
+		e, _ := tableEnv(t)
+		e.fw.Break(nft.ErrNoTable)
+		e.expect(e.auto("n", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), okRes)
+		e.mustBeRestored()
+		if !e.blocked("203.0.113.9") {
+			t.Fatal("APPLIED, but not blocked")
+		}
+	})
+	for name, broken := range map[string]error{"missing": nft.ErrNoTable, "changed": nft.ErrTableChanged} {
+		t.Run("unban, "+name, func(t *testing.T) {
+			e, _ := tableEnv(t)
+			e.fw.Break(broken)
+			e.expectDetail(e.auto("u", unbanAction, "203.0.113.4", 0), okRes, "unban 203.0.113.4/32")
+			if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
+				t.Fatal("want exactly the other ban restored")
+			}
+		})
+	}
+	// Following the answers must lead somewhere without a table too.
+	t.Run("unban, no reinstall", func(t *testing.T) {
+		e, _ := tableEnv(t)
+		e.expect(e.auto("w", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.0/28", 600), okRes)
+		fail := e.failReinstall()
+		e.fw.Break(nft.ErrNoTable)
+		if r := e.expect(e.auto("u1", unbanAction, "203.0.113.4", 0), failedRes); !strings.Contains(r.GetDetail(), "unban 203.0.113.0/28 instead") {
+			t.Fatalf("detail = %q", r.GetDetail())
+		}
+		for i, p := range []string{"203.0.113.0/28", "203.0.113.4"} {
+			r := e.expect(e.auto(fmt.Sprintf("u2%d", i), unbanAction, p, 0), okRes)
+			if !strings.Contains(r.GetDetail(), "nothing is enforced now") {
+				t.Fatalf("detail = %q", r.GetDetail())
+			}
+		}
+		if s := e.stateFile(); strings.Contains(s, "203.0.113.4/32") || strings.Contains(s, "/28") {
+			t.Fatalf("bans.json = %s", s)
+		}
+		fail.Store(false)
+		if err := e.eng.CheckTable(); err != nil {
+			t.Fatal(err)
+		}
+		if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
+			t.Fatal("want exactly the other ban restored")
+		}
+	})
+	// The kernel may still enforce the ban then.
+	t.Run("unban, changed, no reinstall", func(t *testing.T) {
+		e, _ := tableEnv(t)
+		e.failReinstall()
+		e.fw.Break(nft.ErrTableChanged)
+		e.expectNotLifted(e.auto("u", unbanAction, "203.0.113.4", 0), "203.0.113.4", failedRes)
+	})
+}
+
+func TestSetProtectedWithMissingTable(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.fw.Break(nft.ErrNoTable)
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "203.0.113.200")); err != nil {
+		t.Fatal(err)
+	}
+	e.mustBeRestored()
+	if !slices.Contains(e.fw.Allow(), pfx("203.0.113.200/32")) {
+		t.Fatalf("allow = %v, want the new list", e.fw.Allow())
+	}
+}
+
+func TestSyncWithMissingTable(t *testing.T) {
+	retryFast(t)
+	e, _ := tableEnv(t)
+	fail := e.failReinstall()
+	e.fw.Break(nft.ErrNoTable)
+	e.eng.expiryTrouble(nft.ErrTooLarge) // starts the sync
+	waitFor(t, "a few attempts", func() bool { return e.calls("Reinstall") >= 3 })
+	fail.Store(false)
+	waitFor(t, "the table", func() bool { return e.fw.Verify() == nil })
+	e.mustBeRestored()
+}
+
+func TestExpiryWithMissingTable(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.fw.Break(nft.ErrNoTable)
+	e.eng.expiryTrouble(fmt.Errorf("expiry: %w", nft.ErrNoTable))
+	e.mustBeRestored()
+}
+
+func TestOffendersWithMissingTable(t *testing.T) {
+	e, _ := tableEnv(t)
+	fail := e.failReinstall()
+	e.fw.Break(nft.ErrNoTable)
+	for range 5 { // the poll runs every second; a failed attempt is not repeated that often
+		if _, err := e.eng.Offenders(context.Background()); !errors.Is(err, nft.ErrNoTable) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if n := e.calls("Reinstall"); n != 1 {
+		t.Fatalf("%d attempts, want 1", n)
+	}
+	fail.Store(false)
+	if err := e.eng.CheckTable(); err != nil {
+		t.Fatal(err)
+	}
+	e.fw.Break(nft.ErrNoTable)
+	if _, err := e.eng.Offenders(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.mustBeRestored()
+}
+
+func (e *env) panicFlush() {
+	e.t.Helper()
+	if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+		e.t.Fatal(err)
+	}
+	e.fw.Break(nft.ErrNoTable)
+}
+
+func TestPanicFlushStaysEffective(t *testing.T) {
+	retryFast(t)
+	e, logs := tableEnv(t)
+	e.panicFlush()
+	for range 3 {
+		if err := e.eng.CheckTable(); err == nil {
+			t.Fatal("no error although nothing is enforced")
+		}
+	}
+	e.eng.expiryTrouble(nft.ErrTooLarge) // a sync, then whatever it starts
+	time.Sleep(5 * syncRetry)
+	e.eng.expiryTrouble(nft.ErrNoTable)
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "203.0.113.200")); err != nil {
+		t.Fatalf("SetProtected would be retried forever: %v", err)
+	}
+	if _, err := e.eng.Offenders(context.Background()); err == nil {
+		t.Fatal("listing without a table must fail")
+	}
+	r := e.expect(e.auto("n", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), failedRes)
+	if !strings.Contains(r.GetDetail(), "panic-flush") {
+		t.Fatalf("detail = %q", r.GetDetail())
+	}
+	e.expect(e.auto("p", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.200", 600), safetyRef) // the new set counts
+	e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), okRes)
+	if n := e.calls("Reinstall"); n != 0 {
+		t.Fatalf("%d reinstalls after panic-flush", n)
+	}
+	mustLog(t, logs, 1, "WARN", `msg="enforcement is off because of panic-flush until wt-turret is restarted"`)
+	mustLog(t, logs, 0, "ERROR", "another program")
+
+	// A restart, which removes the marker, enforces what is recorded.
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := panicflag.Clear(e.deps.PanicMarker); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
+		t.Fatal("want what bans.json holds")
+	}
+}
+
+// panic-flush can run between the daemon's look at the marker and its reinstall.
+func TestPanicFlushDuringReinstall(t *testing.T) {
+	for name, answer := range map[string]error{"answered": nil, "lost answer": nft.ErrOutcomeUnknown} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := tableEnv(t)
+			e.deps.FW = &lateAnswer{Fake: e.fw, err: answer}
+			e.start()
+			e.fw.Break(nft.ErrNoTable)
+			e.fw.OnCall(func(c nft.Call) {
+				if c.Op == "Reinstall" {
+					e.panicFlush()
+				}
+			})
+			if err := e.eng.CheckTable(); err == nil {
+				t.Fatal("no error although nothing is enforced")
+			}
+			if err := e.fw.Verify(); !errors.Is(err, nft.ErrNoTable) {
+				t.Fatalf("the table came back after panic-flush: %v", err)
+			}
+		})
+	}
+}
+
+// lateAnswer reinstalls, but returns err.
+type lateAnswer struct {
+	*nft.Fake
+	err error
+}
+
+func (f *lateAnswer) Reinstall(allow []netip.Prefix, entries []nft.Entry) error {
+	return errors.Join(f.Fake.Reinstall(allow, entries), f.err)
+}
+
+// If that removal fails it must be tried again.
+func TestPanicFlushDuringReinstallIsRepeated(t *testing.T) {
+	e, _ := tableEnv(t)
+	flushes := 0
+	e.deps.FW = &stubbornFlush{Fake: e.fw, flushes: &flushes}
+	e.start()
+	e.fw.Break(nft.ErrNoTable)
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "Reinstall" {
+			e.panicFlush()
+		}
+	})
+	_ = e.eng.CheckTable()
+	if e.fw.Verify() != nil {
+		t.Fatal("the test needs a flush that fails")
+	}
+	_ = e.eng.CheckTable()
+	if err := e.fw.Verify(); !errors.Is(err, nft.ErrNoTable) {
+		t.Fatalf("after %d flushes: %v", flushes, err)
+	}
+	_ = e.eng.CheckTable()
+	if flushes != 2 {
+		t.Fatalf("%d flushes, want 2", flushes)
+	}
+}
+
+type stubbornFlush struct {
+	*nft.Fake
+	flushes *int
+}
+
+func (f *stubbornFlush) Flush() error {
+	*f.flushes++
+	if *f.flushes == 1 {
+		return errors.New("busy")
+	}
+	return f.Fake.Flush()
+}
+
+func TestNoReinstallAfterClose(t *testing.T) {
+	e, _ := tableEnv(t)
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.fw.Break(nft.ErrNoTable)
+	_ = e.eng.CheckTable()
+	_, _ = e.eng.Offenders(context.Background())
+	e.eng.expiryTrouble(nft.ErrNoTable)
+	if n := e.calls("Reinstall"); n != 0 {
+		t.Fatalf("%d reinstalls after Close", n)
+	}
+}
+
+func TestReinstallThatDoesNotFitIsContinued(t *testing.T) {
+	retryFast(t)
+	e, logs := tableEnv(t)
+	fw := &tightReinstall{Fake: e.fw}
+	e.deps.FW = fw
+	e.start()
+	fw.tight.Store(true)
+	e.fw.Break(nft.ErrNoTable)
+	if err := e.eng.CheckTable(); err != nil {
+		t.Fatalf("the table is back: %v", err)
+	}
+	mustLog(t, logs, 1, "ERROR", "not all bans are enforced")
+	waitFor(t, "the rest", func() bool { return e.blocked("203.0.113.4") && e.blocked("203.0.113.5") })
+}
+
+// tightReinstall has no room for the bans in its first reinstall.
+type tightReinstall struct {
+	*nft.Fake
+	tight atomic.Bool
+}
+
+func (f *tightReinstall) Reinstall(allow []netip.Prefix, entries []nft.Entry) error {
+	if !f.tight.Load() {
+		return f.Fake.Reinstall(allow, entries)
+	}
+	if err := f.Fake.Reinstall(allow, nil); err != nil {
+		return err
+	}
+	return nft.ErrTooLarge
+}
+
+// A reinstall whose answer got lost may or may not have happened.
+func TestReinstallWithLostAnswer(t *testing.T) {
+	retryFast(t)
+	e, _ := tableEnv(t)
+	var once sync.Once
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "Reinstall" {
+			once.Do(func() { e.fw.FailNext(nft.ErrOutcomeUnknown) })
+		}
+	})
+	e.fw.Break(nft.ErrNoTable)
+	if err := e.eng.CheckTable(); err == nil {
+		t.Fatal("reported as success")
+	}
+	waitFor(t, "the table", func() bool { return e.fw.Verify() == nil })
+	e.mustBeRestored()
+}
+
+func TestObserveOnlyHasNoTableToCheck(t *testing.T) {
+	e := newEnv(t)
+	e.observeOnly()
+	if err := e.eng.CheckTable(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Meant for the race detector: everything that can reinstall, at the same time.
+func TestConcurrentReinstall(t *testing.T) {
+	retryFast(t)
+	e, _ := tableEnv(t)
+	reqs := make([]*synapsev1.TurretRequest, 0, 60)
+	for i := range 60 {
+		a := synapsev1.Action_ACTION_BAN_TEMP
+		if i%2 == 1 {
+			a = unbanAction
+		}
+		reqs = append(reqs, e.auto(fmt.Sprintf("r%d", i), a, fmt.Sprintf("198.51.100.%d", i/2), 600))
+	}
+	prot := testProtectedWith(t, &e.deps.Cfg, "203.0.113.200")
+	var wg sync.WaitGroup
+	for _, job := range []func(int){
+		func(i int) { e.fw.Break([]error{nft.ErrNoTable, nft.ErrTableChanged}[i%2]) },
+		func(i int) { e.eng.Handle(reqs[i]) },
+		func(int) { _ = e.eng.CheckTable() },
+		func(int) { _ = e.eng.SetProtected(prot) },
+		func(int) { e.eng.expiryTrouble(nft.ErrNoTable) },
+		func(int) { _, _ = e.eng.Offenders(context.Background()) },
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 60 {
+				job(i)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := e.eng.CheckTable(); err != nil {
+		t.Fatal(err)
+	}
+	e.mustBeRestored()
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
