@@ -37,6 +37,12 @@ const expiryInterval = time.Second
 // starts at expiryInterval and doubles.
 const maxExpiryBackoff = time.Minute
 
+// maxExpiryWait limits how long the expiry timer runs. Timers do not notice when
+// the clock is set, but the deadlines are times of day: on a machine that starts
+// with a wrong time, a ban would last longer by the correction. A variable for
+// tests.
+var maxExpiryWait = time.Minute
+
 // maxUntimed is how long an element without a timeout, which Turret never
 // writes into a timed set, is kept: as long as the longest automatic ban.
 const maxUntimed = 7 * 24 * time.Hour
@@ -1226,7 +1232,8 @@ func (f *nftFW) arm(d time.Duration) {
 }
 
 // schedule points the expiry timer at the earliest live record deadline, but
-// not before f.notBefore, or stops it when there is no deadline; f.mu is held.
+// not before f.notBefore and at most maxExpiryWait away, or stops it when there
+// is no deadline; f.mu is held.
 // If the records were dropped it lets the timer read them again.
 func (f *nftFW) schedule() {
 	var next time.Time
@@ -1247,7 +1254,7 @@ func (f *nftFW) schedule() {
 	if next.Before(f.notBefore) {
 		next = f.notBefore
 	}
-	f.arm(next.Sub(f.now()))
+	f.arm(min(next.Sub(f.now()), maxExpiryWait))
 }
 
 // OnExpiry implements Firewall.
@@ -1275,13 +1282,16 @@ func (f *nftFW) expireDue() error {
 		return nil
 	}
 	defer f.schedule()
-	err := f.rewriteExpired()
+	rewritten, err := f.rewriteExpired()
 	if err != nil {
 		f.notBefore = f.now().Add(min(expiryInterval<<min(f.failures, 10), maxExpiryBackoff))
 		f.failures++
 		return err
 	}
 	f.failures = 0
+	if !rewritten {
+		return nil // only a look at the clock
+	}
 	f.notBefore = f.now().Add(expiryInterval)
 	if n := f.unenforced(); n > 0 {
 		return fmt.Errorf("%w: %d bans and rate limits are not enforced", f.leftOutReason(), n)
@@ -1289,10 +1299,11 @@ func (f *nftFW) expireDue() error {
 	return nil
 }
 
-func (f *nftFW) rewriteExpired() error {
+// rewriteExpired rewrites the sets that hold expired records, if there are any.
+func (f *nftFW) rewriteExpired() (rewritten bool, err error) {
 	if f.unknown {
 		if err := f.reload(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	now := f.now()
@@ -1306,19 +1317,19 @@ func (f *nftFW) rewriteExpired() error {
 		}
 	}
 	if len(due) == 0 {
-		return nil
+		return false, nil
 	}
 	c, err := openConn()
 	if err != nil {
-		return err
+		return false, err
 	}
 	t, err := findTable(c)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if t == nil {
-		return ErrNoTable
+		return false, ErrNoTable
 	}
 	_, err = f.rewrite(c, t, due...)
-	return err
+	return true, err
 }
