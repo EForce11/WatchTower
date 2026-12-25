@@ -1,6 +1,7 @@
 package nft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -945,7 +946,7 @@ func (f *nftFW) setAllow(ps []netip.Prefix) error {
 
 // Offenders does not take f.mu: it reads only kernel state, and listing large
 // sets once a second must not hold up a ban.
-func (f *nftFW) Offenders() ([]Offender, error) {
+func (f *nftFW) Offenders(ctx context.Context) ([]Offender, error) {
 	c, err := openConn()
 	if err != nil {
 		return nil, err
@@ -956,6 +957,9 @@ func (f *nftFW) Offenders() ([]Offender, error) {
 			name := setName(m.set, v6)
 			if !f.layout.hasSet(name) {
 				continue // Flood Guard is off
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err // a full set takes about a second
 			}
 			now := f.now() // before the listing, so Expires is never too late
 			el, err := c.GetSetElements(&nftables.Set{Table: ourTable(), Name: name})

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,7 +99,7 @@ type unwatchedFirewall struct {
 	t *testing.T
 }
 
-func (f unwatchedFirewall) Offenders() ([]nft.Offender, error) {
+func (f unwatchedFirewall) Offenders(context.Context) ([]nft.Offender, error) {
 	f.t.Error("offenders listed although the Flood Guard is off")
 	return nil, nil
 }
@@ -116,5 +117,44 @@ func TestServeDoesNotWatchWhenOff(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state", "flood-events.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("event file created: %v", err)
+	}
+}
+
+// slowFirewall keeps its first poll in flight until some time after the
+// shutdown signal. Nothing may close or change the firewall until it is over.
+type slowFirewall struct {
+	*nft.Fake
+	t       *testing.T
+	polling atomic.Bool
+	closed  atomic.Bool
+}
+
+func (f *slowFirewall) Offenders(ctx context.Context) ([]nft.Offender, error) {
+	f.polling.Store(true)
+	<-ctx.Done() // SIGTERM; the only command was answered before it
+	before := len(f.Calls())
+	time.Sleep(200 * time.Millisecond)
+	if calls := f.Calls()[before:]; len(calls) != 0 {
+		f.t.Errorf("firewall used during the poll: %v", calls)
+	}
+	f.polling.Store(false)
+	return nil, ctx.Err()
+}
+
+func (f *slowFirewall) Close() error {
+	if f.polling.Load() {
+		f.t.Error("firewall closed during a poll")
+	}
+	f.closed.Store(true)
+	return f.Fake.Close()
+}
+
+func TestServeWaitsForPollBeforeClosing(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	fw := &slowFirewall{Fake: nft.NewFake(), t: t}
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
+	serveUntil(t, t.TempDir(), func(string) bool { return fw.polling.Load() })
+	if fw.polling.Load() || !fw.closed.Load() {
+		t.Fatalf("polling=%v closed=%v after serve returned", fw.polling.Load(), fw.closed.Load())
 	}
 }

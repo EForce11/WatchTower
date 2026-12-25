@@ -3,6 +3,8 @@
 package nft
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -65,7 +67,7 @@ func floodFW(t *testing.T, p FloodPolicy) Firewall {
 
 func offenders(t *testing.T, fw Firewall) []Offender {
 	t.Helper()
-	os, err := fw.Offenders()
+	os, err := fw.Offenders(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,6 +248,15 @@ func mustReleaseWithin(t *testing.T, p *peer, local, addr string, d time.Duratio
 			t.Fatalf("%s still blocked after %v", local, time.Since(start))
 		}
 		time.Sleep(time.Until(attempt.Add(dialTimeout)))
+	}
+}
+
+func TestOffendersStopsWhenCanceled(t *testing.T) {
+	fw := floodFW(t, lowPolicy(config.FloodAudit))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fw.Offenders(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
@@ -564,7 +575,7 @@ func TestOffendersListing(t *testing.T) {
 		mustHaveNoOffenders(t, floodFW(t, FloodPolicy{Mode: config.FloodOff}))
 	})
 	t.Run("missing table is an error", func(t *testing.T) {
-		if os, err := newFWWith(t, lowPolicy(config.FloodAudit)).Offenders(); err == nil {
+		if os, err := newFWWith(t, lowPolicy(config.FloodAudit)).Offenders(context.Background()); err == nil {
 			t.Fatalf("offenders without a table = %+v", os)
 		}
 	})

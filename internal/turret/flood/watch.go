@@ -34,7 +34,7 @@ type sighting struct {
 // fixed-size entry per source currently listed, so it is bounded by the size of
 // the kernel sets. Poll and Run must not be called concurrently.
 type Watcher struct {
-	list  func() ([]nft.Offender, error)
+	list  func(context.Context) ([]nft.Offender, error)
 	mode  config.FloodMode
 	sinks []Sink
 	log   *slog.Logger
@@ -47,7 +47,7 @@ type Watcher struct {
 
 // NewWatcher returns a Watcher reporting the sources list returns. Events are
 // always logged to log, in addition to being written to sinks.
-func NewWatcher(list func() ([]nft.Offender, error), mode config.FloodMode, sinks []Sink, log *slog.Logger, now func() time.Time) *Watcher {
+func NewWatcher(list func(context.Context) ([]nft.Offender, error), mode config.FloodMode, sinks []Sink, log *slog.Logger, now func() time.Time) *Watcher {
 	return &Watcher{
 		list:       list,
 		mode:       mode,
@@ -60,12 +60,13 @@ func NewWatcher(list func() ([]nft.Offender, error), mode config.FloodMode, sink
 }
 
 // Run polls immediately and then every interval until ctx is done. It emits no
-// ended events on shutdown: the kernel entries are still there.
+// ended events on shutdown: the kernel entries are still there. A poll in
+// flight is cut short, so its remaining events may be missing from the sinks.
 func (w *Watcher) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for ctx.Err() == nil {
-		_ = w.Poll() // Poll logs its own failures
+		_ = w.poll(ctx) // logs its own failures
 		select {
 		case <-ctx.Done():
 		case <-t.C:
@@ -75,8 +76,13 @@ func (w *Watcher) Run(ctx context.Context, every time.Duration) {
 
 // Poll lists the offenders once and emits the changes since the last
 // successful poll. A list error changes nothing and is returned.
-func (w *Watcher) Poll() error {
-	offenders, err := w.list()
+func (w *Watcher) Poll() error { return w.poll(context.Background()) }
+
+func (w *Watcher) poll(ctx context.Context) error {
+	offenders, err := w.list(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err() // shutting down: neither a failure nor a result
+	}
 	if err != nil {
 		if !w.listFailed {
 			w.log.Error("flood guard: listing offenders failed", "error", err)
@@ -88,7 +94,7 @@ func (w *Watcher) Poll() error {
 		w.log.Info("flood guard: listing offenders recovered")
 		w.listFailed = false
 	}
-	w.emit(w.diff(offenders, w.now()))
+	w.emit(ctx, w.diff(offenders, w.now()))
 	return nil
 }
 
@@ -137,13 +143,13 @@ func (w *Watcher) event(k Kind, id sourceID, s sighting, now time.Time) Event {
 	return Event{Time: now, Kind: k, Meter: id.meter, Source: id.addr, Mode: w.mode, FirstSeen: s.first, LastSeen: s.last}
 }
 
-func (w *Watcher) emit(events []Event) {
+func (w *Watcher) emit(ctx context.Context, events []Event) {
 	if len(events) == 0 {
 		return
 	}
 	w.logEvents(events)
 	for i := range w.sinks {
-		w.write(i, events)
+		w.write(ctx, i, events)
 	}
 }
 
@@ -181,10 +187,14 @@ func (w *Watcher) logEvent(e *Event) {
 
 // write sends one poll's events to sink i. Failures are judged per poll, so a
 // broken sink logs once when it breaks and once when it works again.
-func (w *Watcher) write(i int, events []Event) {
+func (w *Watcher) write(ctx context.Context, i int, events []Event) {
 	var firstErr error
 	failed := 0
 	for j := range events {
+		if ctx.Err() != nil {
+			w.log.Warn("flood guard: stopping before every event is written", "unwritten", len(events)-j)
+			break
+		}
 		if err := w.sinks[i].Write(events[j]); err != nil {
 			firstErr = cmp.Or(firstErr, err)
 			failed++
@@ -193,7 +203,7 @@ func (w *Watcher) write(i int, events []Event) {
 	switch {
 	case failed > 0 && !w.sinkFailed[i]:
 		w.log.Error("flood guard: writing events failed", "error", firstErr, "lost", failed)
-	case failed == 0 && w.sinkFailed[i]:
+	case failed == 0 && w.sinkFailed[i] && ctx.Err() == nil:
 		w.log.Info("flood guard: writing events recovered")
 	}
 	w.sinkFailed[i] = failed > 0
