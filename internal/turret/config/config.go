@@ -134,7 +134,7 @@ func Load(path string) (Config, error) {
 	}
 	c := defaults()
 	if err := strictUnmarshal(data, &c); err != nil {
-		return Config{}, fmt.Errorf("parse turret config %s: %w", path, err)
+		return Config{}, fmt.Errorf("parse turret config %s: %w", path, explainBlockFor(data, err))
 	}
 	if len(c.AllowedUIDs) == 0 {
 		if u, err := lookupUser("watchtower"); err == nil {
@@ -147,6 +147,26 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// explainBlockFor adds the key and the expected form to a decoding error if
+// block_for is at fault: yaml names only the Go type, and a number without a
+// unit is an easy mistake.
+func explainBlockFor(data []byte, err error) error {
+	var doc struct {
+		FloodGuard struct {
+			BlockFor yaml.Node `yaml:"block_for"`
+		} `yaml:"flood_guard"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil {
+		return err
+	}
+	v := &doc.FloodGuard.BlockFor
+	var d time.Duration
+	if v.IsZero() || v.Decode(&d) == nil {
+		return err
+	}
+	return fmt.Errorf("flood_guard.block_for: %q is not a duration with a unit, such as 60s: %w", v.Value, err)
 }
 
 // Validate checks the configuration for usability.

@@ -148,8 +148,12 @@ func TestLoadFloodGuardRejected(t *testing.T) {
 		{"explicit zero", "{syn_rate: 0}", "flood_guard.syn_rate"},
 		{"empty mode", `{mode: ""}`, "flood_guard.mode"},
 		// A unitless number must not be read as nanoseconds.
-		{"bare integer block_for", "{block_for: 60}", "time.Duration"},
-		{"bare nanosecond block_for", "{block_for: 60000000000}", "time.Duration"},
+		{"bare integer block_for", "{block_for: 60}", `flood_guard.block_for: "60" is not a duration with a unit, such as 60s`},
+		{"bare nanosecond block_for", "{block_for: 60000000000}", "flood_guard.block_for"},
+		{"quoted number block_for", `{block_for: "60"}`, "such as 60s"},
+		{"block_for is a list", "{block_for: [60s]}", "flood_guard.block_for"},
+		// The other mistake must not be hidden, nor blamed on block_for.
+		{"block_for and unknown key", "{block_for: 60, synrate: 5}", "synrate"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,6 +162,15 @@ func TestLoadFloodGuardRejected(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestLoadBlockForNotBlamed(t *testing.T) {
+	for _, block := range []string{"{synrate: 5}", "{synrate: 5, block_for: 60s}", "5"} {
+		_, err := Load(writeFile(t, required+"flood_guard: "+block+"\n"))
+		if err == nil || strings.Contains(err.Error(), "block_for") {
+			t.Errorf("%s: err = %v", block, err)
+		}
 	}
 }
 
