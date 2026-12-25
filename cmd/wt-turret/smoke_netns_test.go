@@ -17,19 +17,21 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/verify"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 // TestServeSmoke runs the real binary in the (unshared) network namespace:
-// a reflex ban is APPLIED, then panic-flush removes the table.
+// a signed ban is APPLIED, then panic-flush removes the table.
 func TestServeSmoke(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "wt-turret")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	cfgPath, sock := writeSmokeConfig(t, dir)
+	cfgPath, sock, key := writeSmokeConfig(t, dir)
 
 	cmd := exec.Command(bin, "serve", "--config", cfgPath)
 	cmd.Stderr = os.Stderr
@@ -43,9 +45,7 @@ func TestServeSmoke(t *testing.T) {
 	c := dialRetry(t, sock)
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	req := &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{
-		RequestId: "smoke-1", Action: synapsev1.Action_ACTION_BAN_TEMP, Target: "203.0.113.9", TtlSeconds: 60,
-	}}}
+	req := signedBan(t, key)
 	if err := synapsev1.WriteFrame(c, req); err != nil {
 		t.Fatal(err)
 	}
@@ -81,9 +81,30 @@ func TestServeSmoke(t *testing.T) {
 	}
 }
 
-func writeSmokeConfig(t *testing.T, dir string) (cfgPath, sock string) {
+// signedBan is a short automation-signed BAN_TEMP for the smoke agent.
+func signedBan(t *testing.T, key ed25519.PrivateKey) *synapsev1.TurretRequest {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	now := time.Now().Unix()
+	payload, err := proto.Marshal(&synapsev1.CommandPayload{
+		CommandId: "smoke-1", AgentId: "smoke", IssuedAt: now, ExpiresAt: now + 60,
+		Action: synapsev1.Action_ACTION_BAN_TEMP, Target: "203.0.113.9", TtlSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, ok := key.Public().(ed25519.PublicKey)
+	if !ok {
+		t.Fatal("not an ed25519 key")
+	}
+	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{
+		Payload: payload, Signature: ed25519.Sign(key, payload), KeyId: verify.KeyID(pub),
+		Scheme: synapsev1.SignatureScheme_SIGNATURE_SCHEME_ED25519,
+	}}}
+}
+
+func writeSmokeConfig(t *testing.T, dir string) (cfgPath, sock string, key ed25519.PrivateKey) {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +128,7 @@ func writeSmokeConfig(t *testing.T, dir string) (cfgPath, sock string) {
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return cfgPath, sock
+	return cfgPath, sock, key
 }
 
 func dialRetry(t *testing.T, sock string) net.Conn {

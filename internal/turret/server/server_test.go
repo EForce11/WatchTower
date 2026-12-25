@@ -20,7 +20,7 @@ import (
 
 func echo(req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
 	return &synapsev1.TurretResponse{
-		Id:     req.GetReflex().GetRequestId(),
+		Id:     string(req.GetSigned().GetPayload()),
 		Result: synapsev1.TurretResult_TURRET_RESULT_APPLIED,
 	}
 }
@@ -69,7 +69,7 @@ func dial(t *testing.T, path string) *net.UnixConn {
 }
 
 func request(id string) *synapsev1.TurretRequest {
-	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{RequestId: id}}}
+	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{Payload: []byte(id)}}}
 }
 
 func roundTrip(t *testing.T, c net.Conn, id string) (*synapsev1.TurretResponse, error) {

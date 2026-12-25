@@ -16,36 +16,33 @@ func TestOriginFor(t *testing.T) {
 func TestParseNetTarget(t *testing.T) {
 	tests := []struct {
 		in   string
-		o    Origin
 		want string // empty means error
 	}{
-		{"203.0.113.7", OriginReflex, "203.0.113.7/32"},
-		{"2001:db8::1", OriginReflex, "2001:db8::1/128"},
-		{"203.0.113.0/24", OriginReflex, ""},
-		{"203.0.113.0/24", OriginAutomation, "203.0.113.0/24"},
-		{"203.0.113.0/24", OriginAdmin, "203.0.113.0/24"},
-		{"10.0.0.0/16", OriginAdmin, "10.0.0.0/16"},
-		{"10.0.0.0/15", OriginAdmin, ""},
-		{"2001:db8::/32", OriginAdmin, "2001:db8::/32"},
-		{"2001:db8::/31", OriginAdmin, ""},
-		{"203.0.113.7/24", OriginAdmin, "203.0.113.0/24"},
-		{"::ffff:203.0.113.7", OriginReflex, "203.0.113.7/32"},
-		{"::ffff:203.0.113.0/120", OriginAdmin, ""},
-		{"203.0.113.7/32", OriginReflex, ""},
-		{"garbage", OriginAdmin, ""},
-		{"", OriginAdmin, ""},
-		{"fe80::1%eth0", OriginAdmin, ""},
+		{"203.0.113.7", "203.0.113.7/32"},
+		{"2001:db8::1", "2001:db8::1/128"},
+		{"203.0.113.0/24", "203.0.113.0/24"},
+		{"203.0.113.7/32", "203.0.113.7/32"},
+		{"10.0.0.0/16", "10.0.0.0/16"},
+		{"10.0.0.0/15", ""},
+		{"2001:db8::/32", "2001:db8::/32"},
+		{"2001:db8::/31", ""},
+		{"203.0.113.7/24", "203.0.113.0/24"},
+		{"::ffff:203.0.113.7", "203.0.113.7/32"},
+		{"::ffff:203.0.113.0/120", ""},
+		{"garbage", ""},
+		{"", ""},
+		{"fe80::1%eth0", ""},
 	}
 	for _, tc := range tests {
-		got, err := ParseNetTarget(tc.in, tc.o)
+		got, err := ParseNetTarget(tc.in)
 		if tc.want == "" {
 			if err == nil {
-				t.Errorf("%q origin %d: want error, got %v", tc.in, tc.o, got)
+				t.Errorf("%q: want error, got %v", tc.in, got)
 			}
 			continue
 		}
 		if err != nil || got != netip.MustParsePrefix(tc.want) {
-			t.Errorf("%q origin %d: got %v, %v; want %s", tc.in, tc.o, got, err, tc.want)
+			t.Errorf("%q: got %v, %v; want %s", tc.in, got, err, tc.want)
 		}
 	}
 }

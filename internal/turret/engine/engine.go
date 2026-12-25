@@ -34,14 +34,13 @@ const maxTTL = 100 * 365 * 24 * time.Hour
 
 const stateFile = "bans.json"
 
-// Deps are the engine's collaborators. Keys, Replay, Protected, Limiter and
-// FW are required; the rest default to the production implementations.
+// Deps are the engine's collaborators. Keys, Replay, Protected and FW are
+// required; the rest default to the production implementations.
 type Deps struct {
 	Cfg       config.Config
 	Keys      *verify.Keyring
 	Replay    *replay.Cache // opened with the same clock as Now
 	Protected *safety.Protected
-	Limiter   *safety.ReflexLimiter
 	FW        nft.Firewall
 	IOC       func() (*ioc.Set, error)
 	Kill      func(pid int, exe string, start uint64) error
@@ -55,7 +54,7 @@ type Engine struct {
 	d    Deps
 	prot atomic.Pointer[safety.Protected]
 
-	mu    sync.Mutex // guards store and orders limiter + firewall + persist
+	mu    sync.Mutex // guards store and orders firewall + persist
 	store *banStore
 
 	iocMu    sync.Mutex // guards the verified IOC set cache
@@ -110,8 +109,8 @@ func (e *Engine) iocSetCached() (*ioc.Set, error) {
 //
 //nolint:gocritic // signature fixed by the Task 6 contract; called once
 func New(d Deps) (*Engine, error) {
-	if d.Keys == nil || d.Replay == nil || d.Protected == nil || d.Limiter == nil || d.FW == nil {
-		return nil, errors.New("engine: Keys, Replay, Protected, Limiter and FW are required")
+	if d.Keys == nil || d.Replay == nil || d.Protected == nil || d.FW == nil {
+		return nil, errors.New("engine: Keys, Replay, Protected and FW are required")
 	}
 	if d.Cfg.StateDir == "" {
 		return nil, errors.New("engine: state_dir is required")
@@ -206,18 +205,17 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 	return e.d.FW.SetAllow(p.Prefixes())
 }
 
-// cmd is a request after origin resolution, common to both paths.
+// cmd is a verified signed command.
 type cmd struct {
 	id      string
 	origin  safety.Origin
 	action  synapsev1.Action
 	target  string
 	ttl     time.Duration
-	clamped bool  // ttl was clamped to maxTTL
-	pid     int32 // reflex only
+	clamped bool // ttl was clamped to maxTTL
 	exe     string
 	start   int64
-	record  func() error // replay recording (signed only)
+	record  func() error // replay recording
 }
 
 func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
@@ -247,8 +245,6 @@ func (e *Engine) save() error {
 
 func originName(o safety.Origin) string {
 	switch o {
-	case safety.OriginReflex:
-		return "reflex"
 	case safety.OriginAutomation:
 		return "automation"
 	case safety.OriginAdmin:
@@ -258,7 +254,8 @@ func originName(o safety.Origin) string {
 	}
 }
 
-// Handle processes one request. It never panics.
+// Handle processes one request. Only signed commands are accepted; anything
+// else is refused without side effects. It never panics.
 func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretResponse) {
 	id := requestID(req)
 	defer func() {
@@ -267,23 +264,18 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 			resp = reply(id, synapsev1.TurretResult_TURRET_RESULT_FAILED, "internal error")
 		}
 	}()
-	switch {
-	case req.GetReflex() != nil:
-		return e.handleReflex(req.GetReflex())
-	case req.GetSigned() != nil:
-		return e.handleSigned(req.GetSigned())
-	default:
-		e.d.Log.Warn("turret decision", "origin", "unknown", "result", "FAILED", "reason", "empty request")
-		return reply("", synapsev1.TurretResult_TURRET_RESULT_FAILED, "empty request")
+	sc := req.GetSigned()
+	if sc == nil {
+		const reason = "unsigned requests are not accepted"
+		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
+		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY, reason)
 	}
+	return e.handleSigned(sc)
 }
 
 // requestID extracts the id without verifying anything; it is only used to
 // label a panic response. Signed payloads are decoded best-effort.
 func requestID(req *synapsev1.TurretRequest) string {
-	if r := req.GetReflex(); r != nil {
-		return r.GetRequestId()
-	}
 	if sc := req.GetSigned(); sc != nil {
 		var p synapsev1.CommandPayload
 		if proto.Unmarshal(sc.GetPayload(), &p) == nil {
@@ -295,20 +287,6 @@ func requestID(req *synapsev1.TurretRequest) string {
 
 func reply(id string, r synapsev1.TurretResult, detail string) *synapsev1.TurretResponse {
 	return &synapsev1.TurretResponse{Id: id, Result: r, Detail: detail}
-}
-
-func (e *Engine) handleReflex(r *synapsev1.ReflexRequest) *synapsev1.TurretResponse {
-	ttl, clamped := ttlOf(r.GetTtlSeconds())
-	c := &cmd{
-		id:      r.GetRequestId(),
-		origin:  safety.OriginReflex,
-		action:  r.GetAction(),
-		target:  r.GetTarget(),
-		ttl:     ttl,
-		clamped: clamped,
-		pid:     r.GetPid(),
-	}
-	return e.finish(c, e.dispatch(c))
 }
 
 func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResponse {
@@ -366,12 +344,9 @@ func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
 	return reply(c.id, o.result, o.detail)
 }
 
-// commit records the replay id (signed commands). It runs after all checks
+// commit records the replay id. It runs after all checks
 // and before any side effect, so a crash can never replay an applied command.
 func (e *Engine) commit(c *cmd) (outcome, bool) {
-	if c.record == nil {
-		return outcome{}, true
-	}
 	err := c.record()
 	switch {
 	case err == nil:
@@ -401,14 +376,14 @@ func (e *Engine) dispatch(c *cmd) outcome {
 func isSingle(p netip.Prefix) bool { return p.Bits() == p.Addr().BitLen() }
 
 func (e *Engine) netAction(c *cmd) outcome {
-	prefix, err := safety.ParseNetTarget(c.target, c.origin)
+	prefix, err := safety.ParseNetTarget(c.target)
 	if err != nil {
 		return refused("%v", err)
 	}
 	if c.action == synapsev1.Action_ACTION_RATE_LIMIT && !isSingle(prefix) {
 		return refused("rate limit requires a single address")
 	}
-	// The protected check, limiter and firewall change form one critical
+	// The protected check and firewall change form one critical
 	// section with SetProtected, so a refresh cannot install a set covering
 	// the target between the check and the ban.
 	e.mu.Lock()
@@ -428,28 +403,7 @@ func (e *Engine) netAction(c *cmd) outcome {
 	if c.action == synapsev1.Action_ACTION_UNBAN {
 		return e.unban(prefix)
 	}
-	if c.origin == safety.OriginReflex {
-		var ok bool
-		if prefix, ok = e.admitReflex(prefix, c.action); !ok {
-			return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_BUDGET, "reflex budget exhausted"}
-		}
-	}
 	return e.ban(c, prefix)
-}
-
-// admitReflex accounts a reflex action with the limiter and returns the
-// prefix to act on; e.mu is held. The limiter only widens to a prefix that does not touch
-// a protected range, so what it records is what is applied. Rate limits
-// always act on the single address and never widen.
-func (e *Engine) admitReflex(single netip.Prefix, a synapsev1.Action) (netip.Prefix, bool) {
-	if a == synapsev1.Action_ACTION_RATE_LIMIT {
-		return single, e.d.Limiter.AdmitSingle(single.Addr())
-	}
-	prot := e.prot.Load()
-	return e.d.Limiter.Admit(single.Addr(), func(p netip.Prefix) bool {
-		_, hit := prot.Overlaps(p)
-		return !hit
-	})
 }
 
 func expiryUnix(now time.Time, ttl time.Duration) int64 {
@@ -478,9 +432,6 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 	}
 	now := e.d.Now()
 	if err := e.d.FW.Add(kind, p, ttl); err != nil {
-		if c.origin == safety.OriginReflex {
-			e.d.Limiter.Release(p)
-		}
 		return failed("firewall: %v", err)
 	}
 	var exp int64
@@ -523,14 +474,9 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 }
 
 func (e *Engine) killAction(c *cmd) outcome {
-	pid := int(c.pid)
-	if c.origin != safety.OriginReflex {
-		var err error
-		if pid, err = safety.ParsePIDTarget(c.target); err != nil {
-			return refused("%v", err)
-		}
-	} else if pid <= 1 {
-		return refused("invalid pid %d", pid)
+	pid, err := safety.ParsePIDTarget(c.target)
+	if err != nil {
+		return refused("%v", err)
 	}
 	if c.action == synapsev1.Action_ACTION_KILL_PROCESS && c.start < 0 {
 		return refused("invalid target_start_time")

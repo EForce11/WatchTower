@@ -13,9 +13,3 @@ core_endpoint: "10.8.0.1:50051"
 # state_dir: /var/lib/watchtower/turret
 # whitelist_file: /etc/watchtower/whitelist.txt
 # wireguard_cidr: 10.8.0.0/24
-# reflex_budget:
-#   max_targets: 50
-#   window: 10m
-# prefix_limiter:
-#   threshold: 10
-#   window: 60s
