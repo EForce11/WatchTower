@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
@@ -118,15 +119,12 @@ func newEnv(t *testing.T) *env {
 		StateDir:      e.state,
 		CoreEndpoint:  "192.0.2.10:7443",
 		WireGuardCIDR: "10.8.0.0/24",
-		ReflexBudget:  config.Budget{MaxTargets: 50, Window: 10 * time.Minute},
-		PrefixLimiter: config.Limiter{Threshold: 10, Window: 60 * time.Second},
 	}
 	e.fw = nft.NewFakeAt(e.clk.Now)
 	e.deps = Deps{
 		Cfg:       cfg,
 		Keys:      keys,
 		Protected: testProtected(t, &cfg),
-		Limiter:   safety.NewReflexLimiter(cfg.ReflexBudget, cfg.PrefixLimiter, e.clk.Now),
 		FW:        e.fw,
 		IOC:       func() (*ioc.Set, error) { return &ioc.Set{}, nil },
 		Kill: func(pid int, exe string, start uint64) error {
@@ -189,18 +187,11 @@ func (e *env) admin(id string, a synapsev1.Action, target string, ttl int64) *sy
 	return e.sign(e.admKey, e.admPub, e.payload(id, a, target, ttl, 600))
 }
 
-func reflex(id string, a synapsev1.Action, target string, ttl int64) *synapsev1.TurretRequest {
-	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{
-		RequestId: id, Action: a, Target: target, TtlSeconds: ttl,
-	}}}
-}
-
 const (
 	okRes     = synapsev1.TurretResult_TURRET_RESULT_APPLIED
 	safetyRef = synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY
 	sigRef    = synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE
 	replayRef = synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY
-	budgetRef = synapsev1.TurretResult_TURRET_RESULT_REFUSED_BUDGET
 	failedRes = synapsev1.TurretResult_TURRET_RESULT_FAILED
 )
 
@@ -215,76 +206,31 @@ func (e *env) expect(req *synapsev1.TurretRequest, want synapsev1.TurretResult) 
 
 func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
 
-func TestReflexBanTemp(t *testing.T) {
+func TestSignedBanTempExpiry(t *testing.T) {
 	e := newEnv(t)
-	r := e.expect(reflex("r1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), okRes)
-	if r.GetId() != "r1" {
-		t.Fatalf("id = %q", r.GetId())
-	}
-	if !e.fw.Has(nft.KindBan, pfx("203.0.113.9/32")) {
-		t.Fatal("ban not in firewall")
-	}
+	e.expect(e.auto("c1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), okRes)
 	if exp, _ := e.fw.Expiry(nft.KindBan, netip.MustParseAddr("203.0.113.9")); !exp.Equal(e.clk.Now().Add(600 * time.Second)) {
 		t.Fatalf("expiry = %v", exp)
 	}
 }
 
-func TestReflexRefusals(t *testing.T) {
+func TestSignedBanRefusals(t *testing.T) {
 	e := newEnv(t)
+	ban := synapsev1.Action_ACTION_BAN_TEMP
 	for name, req := range map[string]*synapsev1.TurretRequest{
-		"wireguard subnet": reflex("a", synapsev1.Action_ACTION_BAN_TEMP, "10.8.0.4", 60),
-		"core endpoint":    reflex("b", synapsev1.Action_ACTION_BAN_TEMP, "192.0.2.10", 60),
-		"cidr":             reflex("c", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.0/24", 60),
-		"ttl too long":     reflex("d", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 901),
-		"perm":             reflex("e", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.9", 0),
-		"unban":            reflex("f", synapsev1.Action_ACTION_UNBAN, "203.0.113.9", 0),
-		"kill process":     reflex("g", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0),
-		"garbage":          reflex("h", synapsev1.Action_ACTION_BAN_TEMP, "not-an-ip", 60),
-		"huge ttl":         reflex("i", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 1<<62),
-		"negative ttl":     reflex("j", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", -5),
+		"wireguard subnet": e.auto("a", ban, "10.8.0.4", 60),
+		"core endpoint":    e.auto("b", ban, "192.0.2.10", 60),
+		"ttl too long":     e.auto("d", ban, "203.0.113.9", 7*24*3600+1),
+		"perm":             e.auto("e", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.9", 0),
+		"kill process":     e.auto("g", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0),
+		"garbage":          e.auto("h", ban, "not-an-ip", 60),
+		"huge ttl":         e.auto("i", ban, "203.0.113.9", 1<<62),
+		"negative ttl":     e.auto("j", ban, "203.0.113.9", -5),
 	} {
 		t.Run(name, func(t *testing.T) { e.expect(req, safetyRef) })
 	}
 	if n := len(e.fw.Calls()); n != 2 { // Ensure + SetAllow only
 		t.Fatalf("firewall calls = %d, want 2", n)
-	}
-}
-
-func TestReflexBudget(t *testing.T) {
-	e := newEnv(t)
-	for i := range 50 {
-		e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, fmt.Sprintf("203.0.%d.9", i), 60), okRes)
-	}
-	e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, "203.0.99.9", 60), budgetRef)
-	if e.fw.Has(nft.KindBan, pfx("203.0.99.9/32")) {
-		t.Fatal("over-budget target was banned")
-	}
-}
-
-func TestReflexPrefixEscalation(t *testing.T) {
-	e := newEnv(t)
-	for i := 1; i <= 11; i++ {
-		e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, fmt.Sprintf("198.51.100.%d", i), 60), okRes)
-	}
-	if !e.fw.Has(nft.KindBan, pfx("198.51.100.0/24")) {
-		t.Fatalf("expected /24 ban, calls: %v", e.fw.Calls())
-	}
-}
-
-func TestReflexEscalationAvoidsProtectedPrefix(t *testing.T) {
-	e := newEnv(t)
-	// 192.168.1.0/24 is the interface subnet, but only .23 is protected here;
-	// use a protected /32 inside a /24 the reflex would widen to.
-	e.deps.Protected = testProtectedWith(t, &e.deps.Cfg, "198.51.100.200")
-	e.start()
-	for i := 1; i <= 11; i++ {
-		e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, fmt.Sprintf("198.51.100.%d", i), 60), okRes)
-	}
-	if e.fw.Has(nft.KindBan, pfx("198.51.100.0/24")) {
-		t.Fatal("widened prefix overlaps protected address")
-	}
-	if !e.fw.Has(nft.KindBan, pfx("198.51.100.11/32")) {
-		t.Fatal("expected single-address fallback")
 	}
 }
 
@@ -297,16 +243,6 @@ func testProtectedWith(t *testing.T, base *config.Config, whitelisted string) *s
 	cfg := *base
 	cfg.WhitelistFile = wl
 	return testProtected(t, &cfg)
-}
-
-func TestReflexRateLimitUsesSingleAddress(t *testing.T) {
-	e := newEnv(t)
-	for i := 1; i <= 11; i++ {
-		e.expect(reflex("r", synapsev1.Action_ACTION_RATE_LIMIT, fmt.Sprintf("198.51.100.%d", i), 60), okRes)
-	}
-	if !e.fw.Has(nft.KindRateLimit, pfx("198.51.100.11/32")) {
-		t.Fatal("rate limit should stay on the single address")
-	}
 }
 
 func TestSignedAutomationBanAndReplay(t *testing.T) {
@@ -400,16 +336,12 @@ func TestKillErrorMapping(t *testing.T) {
 
 func TestKillTempMalware(t *testing.T) {
 	e := newEnv(t)
-	r := &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{
-		RequestId: "r1", Action: synapsev1.Action_ACTION_KILL_TEMP_MALWARE, Pid: 777,
-	}}}
-	e.expect(r, okRes)
+	e.expect(e.admin("a1", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:777", 0), okRes)
 	e.expect(e.auto("k1", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), okRes)
 	if len(e.temps) != 2 || e.temps[0] != 777 || e.temps[1] != 888 {
 		t.Fatalf("temps = %v", e.temps)
 	}
-	r.GetReflex().Pid = 1
-	e.expect(r, safetyRef)
+	e.expect(e.auto("k0", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:1", 0), safetyRef)
 	e.deps.IOC = func() (*ioc.Set, error) { return nil, errors.New("no bundle") }
 	e.start()
 	e.expect(e.auto("k2", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), failedRes)
@@ -443,9 +375,8 @@ func TestUnban(t *testing.T) {
 		t.Fatal("perm ban resurrected")
 	}
 
-	// Automation may lift a temp ban; reflex may not.
+	// Automation may lift a temp ban.
 	e.expect(e.auto("t1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.6", 600), okRes)
-	e.expect(reflex("r1", synapsev1.Action_ACTION_UNBAN, "203.0.113.6", 0), safetyRef)
 	e.expect(e.auto("u3", synapsev1.Action_ACTION_UNBAN, "203.0.113.6", 0), okRes)
 	if e.fw.Blocked(nft.KindBan, netip.MustParseAddr("203.0.113.6")) {
 		t.Fatal("temp ban still present")
@@ -668,14 +599,51 @@ func TestBanNotAppliedAfterProtectedRefresh(t *testing.T) {
 	}
 }
 
+// oldReflexFrame is the body a pre-v0.5.0 Sentry sent for a local reflex ban:
+// TurretRequest field 1, which is now reserved.
+func oldReflexFrame() []byte {
+	var m []byte
+	m = protowire.AppendTag(m, 1, protowire.BytesType) // request_id
+	m = protowire.AppendString(m, "r1")
+	m = protowire.AppendTag(m, 2, protowire.VarintType) // action
+	m = protowire.AppendVarint(m, uint64(synapsev1.Action_ACTION_BAN_TEMP))
+	m = protowire.AppendTag(m, 3, protowire.BytesType) // target
+	m = protowire.AppendString(m, "203.0.113.9")
+	m = protowire.AppendTag(m, 4, protowire.VarintType) // ttl_seconds
+	m = protowire.AppendVarint(m, 60)
+	b := protowire.AppendTag(nil, 1, protowire.BytesType)
+	return protowire.AppendBytes(b, m)
+}
+
+func TestUnsignedRequestRefused(t *testing.T) {
+	e := newEnv(t)
+	old := &synapsev1.TurretRequest{}
+	if err := proto.Unmarshal(oldReflexFrame(), old); err != nil {
+		t.Fatal(err)
+	}
+	before := len(e.fw.Calls())
+	for name, req := range map[string]*synapsev1.TurretRequest{
+		"no kind":          {},
+		"old reflex frame": old,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := e.eng.Handle(req)
+			if r.GetResult() != safetyRef || r.GetDetail() != "unsigned requests are not accepted" {
+				t.Fatalf("resp = %s %q", r.GetResult(), r.GetDetail())
+			}
+		})
+	}
+	if n := len(e.fw.Calls()); n != before {
+		t.Fatalf("firewall touched: %v", e.fw.Calls()[before:])
+	}
+}
+
 func TestHandleNeverPanics(t *testing.T) {
 	e := newEnv(t)
 	for name, req := range map[string]*synapsev1.TurretRequest{
 		"nil":           nil,
 		"empty":         {},
-		"nil reflex":    {Kind: &synapsev1.TurretRequest_Reflex{}},
 		"nil signed":    {Kind: &synapsev1.TurretRequest_Signed{}},
-		"empty reflex":  {Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{}}},
 		"empty signed":  {Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{}}},
 		"garbage proto": {Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{Payload: []byte{0xff, 0xff}, Scheme: synapsev1.SignatureScheme_SIGNATURE_SCHEME_ED25519}}},
 	} {
@@ -720,62 +688,6 @@ func TestConcurrentSameCommand(t *testing.T) {
 	}
 }
 
-func countApplied(e *env, act synapsev1.Action, addrs func(i int) string, n int) int {
-	got := 0
-	for i := range n {
-		if e.eng.Handle(reflex("r", act, addrs(i), 60)).GetResult() == okRes {
-			got++
-		}
-	}
-	return got
-}
-
-func TestReflexBudgetNotBypassedByProtectedFallback(t *testing.T) {
-	e := newEnv(t)
-	e.deps.Protected = testProtectedWith(t, &e.deps.Cfg, "198.51.100.200")
-	e.deps.Limiter = safety.NewReflexLimiter(e.deps.Cfg.ReflexBudget, e.deps.Cfg.PrefixLimiter, e.clk.Now)
-	e.start()
-	got := countApplied(e, synapsev1.Action_ACTION_BAN_TEMP, func(i int) string { return fmt.Sprintf("198.51.100.%d", i+1) }, 150)
-	if got != 50 {
-		t.Fatalf("applied = %d, want exactly the budget (50)", got)
-	}
-	if e.fw.Has(nft.KindBan, pfx("198.51.100.0/24")) {
-		t.Fatal("/24 containing a protected address was banned")
-	}
-}
-
-func TestReflexRateLimitBudgetAndNoEscalation(t *testing.T) {
-	e := newEnv(t)
-	got := countApplied(e, synapsev1.Action_ACTION_RATE_LIMIT, func(i int) string { return fmt.Sprintf("198.51.100.%d", i+1) }, 100)
-	if got != 50 {
-		t.Fatalf("rate limits applied = %d, want 50", got)
-	}
-	// Rate limits never count toward the >10 bans/prefix rule.
-	e = newEnv(t)
-	for i := 1; i <= 12; i++ {
-		e.expect(reflex("r", synapsev1.Action_ACTION_RATE_LIMIT, fmt.Sprintf("198.51.100.%d", i), 60), okRes)
-	}
-	e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, "198.51.100.13", 60), okRes)
-	if e.fw.Has(nft.KindBan, pfx("198.51.100.0/24")) || !e.fw.Has(nft.KindBan, pfx("198.51.100.13/32")) {
-		t.Fatalf("rate limits caused escalation: %v", e.fw.Calls())
-	}
-}
-
-func TestReflexAdmissionReleasedWhenFirewallFails(t *testing.T) {
-	e := newEnv(t)
-	for i := range 50 {
-		if i == 0 {
-			e.fw.FailNext(errors.New("nft down"))
-			e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, "203.0.0.9", 60), failedRes)
-			continue
-		}
-		e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, fmt.Sprintf("203.0.%d.9", i), 60), okRes)
-	}
-	// The failed attempt must not have consumed budget: one slot is left.
-	e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, "203.0.99.9", 60), okRes)
-	e.expect(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, "203.0.98.9", 60), budgetRef)
-}
-
 func TestStateFilePrunesExpiredRecords(t *testing.T) {
 	e := newEnv(t)
 	e.expect(e.auto("a", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.1", 60), okRes)
@@ -806,9 +718,6 @@ func TestPanicResponseKeepsID(t *testing.T) {
 	if r := e.eng.Handle(e.admin("k1", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0)); r.GetId() != "k1" {
 		t.Fatalf("id = %q", r.GetId())
 	}
-	if r := e.eng.Handle(reflex("rq", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "", 0)); r.GetId() != "rq" && r.GetResult() == failedRes {
-		t.Fatalf("id = %q", r.GetId())
-	}
 }
 
 func TestKillNotExecutedWhenRecordFails(t *testing.T) {
@@ -833,11 +742,12 @@ func TestConcurrentMixedFinalState(t *testing.T) {
 	var mu sync.Mutex
 	bans := map[string]bool{}
 	for i := range 32 {
+		ip := fmt.Sprintf("203.0.%d.9", i)
+		req := e.auto(fmt.Sprintf("c%d", i), synapsev1.Action_ACTION_BAN_TEMP, ip, 60)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ip := fmt.Sprintf("203.0.%d.9", i)
-			r := e.eng.Handle(reflex("r", synapsev1.Action_ACTION_BAN_TEMP, ip, 60))
+			r := e.eng.Handle(req)
 			mu.Lock()
 			bans[ip] = r.GetResult() == okRes
 			mu.Unlock()

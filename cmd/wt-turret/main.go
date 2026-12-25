@@ -1,6 +1,6 @@
-// Command wt-turret is the root enforcement daemon: it receives Reflex
-// requests from Sentry and signed commands from Core or admins over a Unix
-// socket and enforces them through its own nftables table.
+// Command wt-turret is the root enforcement daemon: it receives commands
+// signed by Core or an administrator over a Unix socket and enforces them
+// through its own nftables table.
 package main
 
 import (
@@ -269,7 +269,6 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 		Keys:      keys,
 		Replay:    rc,
 		Protected: prot,
-		Limiter:   safety.NewReflexLimiter(cfg.ReflexBudget, cfg.PrefixLimiter, time.Now),
 		FW:        fw,
 		Now:       time.Now,
 		Log:       log,

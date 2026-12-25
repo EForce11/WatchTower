@@ -18,29 +18,20 @@ enum TurretResult {
   TURRET_RESULT_FAILED = 6;
 }
 
-// ReflexRequest is a locally-triggered, unsigned reflex action.
-message ReflexRequest {
-  string request_id = 1;
-  Action action = 2;
-  string target = 3;
-  int64 ttl_seconds = 4;
-  int32 pid = 5;
-  string exe_path = 6;
-  // ID of the rule that triggered the reflex.
-  string rule_id = 7;
-}
-
-// TurretRequest is either a local reflex or a Core-signed command.
+// TurretRequest carries a command signed by Core or an administrator. Turret
+// accepts nothing else.
 message TurretRequest {
+  // The unsigned reflex request, removed in v0.5.0.
+  reserved 1;
+  reserved "reflex";
   oneof kind {
-    ReflexRequest reflex = 1;
     SignedCommand signed = 2;
   }
 }
 
 // TurretResponse reports what Turret did with a request.
 message TurretResponse {
-  // request_id for reflexes, command_id for signed commands.
+  // command_id of the signed command; empty if it was not verified.
   string id = 1;
   TurretResult result = 2;
   string detail = 3;

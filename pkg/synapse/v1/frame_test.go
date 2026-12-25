@@ -11,12 +11,11 @@ import (
 )
 
 func TestFrameRoundTrip(t *testing.T) {
-	in := &TurretRequest{Kind: &TurretRequest_Reflex{Reflex: &ReflexRequest{
-		RequestId: "req-1",
-		Target:    "10.0.0.5",
-		Pid:       4242,
-		ExePath:   "/tmp/x",
-		RuleId:    "rule-1",
+	in := &TurretRequest{Kind: &TurretRequest_Signed{Signed: &SignedCommand{
+		Payload:   []byte("payload"),
+		Signature: []byte("signature"),
+		KeyId:     "key-1",
+		Scheme:    SignatureScheme_SIGNATURE_SCHEME_ED25519,
 	}}}
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, in); err != nil {

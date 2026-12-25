@@ -10,7 +10,6 @@ import (
 // TTL limits from the safety policy.
 const (
 	maxRateLimitTTL  = 15 * time.Minute
-	maxReflexBanTTL  = 900 * time.Second
 	maxAutomationTTL = 7 * 24 * time.Hour
 )
 
@@ -41,35 +40,21 @@ func Check(o Origin, a synapsev1.Action, ttl time.Duration) Decision {
 		if ttl <= 0 {
 			return refuse("rule ban-temp-ttl: ttl must be positive")
 		}
-		switch o {
-		case OriginReflex:
-			if ttl > maxReflexBanTTL {
-				return refuse("rule reflex-ban-ttl: ttl %s exceeds 900s", ttl)
-			}
-		case OriginAutomation:
-			if ttl > maxAutomationTTL {
-				return refuse("rule automation-ban-ttl: ttl %s exceeds 7d", ttl)
-			}
+		if o == OriginAutomation && ttl > maxAutomationTTL {
+			return refuse("rule automation-ban-ttl: ttl %s exceeds 7d", ttl)
 		}
 		return Decision{Allowed: true}
-	case synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
-		return allowFrom(o, OriginReflex, a)
-	case synapsev1.Action_ACTION_UNBAN:
-		return allowFrom(o, OriginAutomation, a)
+	case synapsev1.Action_ACTION_KILL_TEMP_MALWARE, synapsev1.Action_ACTION_UNBAN:
+		return Decision{Allowed: true}
 	case synapsev1.Action_ACTION_BAN_PERM, synapsev1.Action_ACTION_KILL_PROCESS,
 		synapsev1.Action_ACTION_ISOLATE_HOST, synapsev1.Action_ACTION_RELEASE_HOST:
-		return allowFrom(o, OriginAdmin, a)
+		if o != OriginAdmin {
+			return refuse("rule origin-action: %s not permitted from this origin", a)
+		}
+		return Decision{Allowed: true}
 	default:
 		return refuse("rule unknown-action: %s", a)
 	}
 }
 
-func validOrigin(o Origin) bool { return o >= OriginReflex && o <= OriginAdmin }
-
-// allowFrom allows the action for origins at or above min.
-func allowFrom(o, lowest Origin, a synapsev1.Action) Decision {
-	if o < lowest {
-		return refuse("rule origin-action: %s not permitted from this origin", a)
-	}
-	return Decision{Allowed: true}
-}
+func validOrigin(o Origin) bool { return o >= OriginAutomation && o <= OriginAdmin }
