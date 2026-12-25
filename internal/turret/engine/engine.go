@@ -23,6 +23,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -56,6 +57,8 @@ type Deps struct {
 	KillTemp  func(pid int, s *ioc.Set) (string, error)
 	Now       func() time.Time
 	Log       *slog.Logger
+	// PanicMarker is where panic-flush leaves its marker, see package panicflag.
+	PanicMarker string
 }
 
 // Engine handles Turret requests. It is safe for concurrent use.
@@ -71,6 +74,13 @@ type Engine struct {
 	syncErr    string // why the firewall does not hold exactly the store; "" if it does
 	allowStale bool   // the last SetAllow failed
 	closed     bool
+
+	// See checkTable.
+	tableDown      bool      // the table is not ours, and that was logged
+	tableFailed    time.Time // of the last check that did not end with our table in place
+	tableFailedLog time.Time // when that was last logged
+	panicLogged    bool      // that enforcement is off because of panic-flush
+	mustFlush      bool      // a table was put back during a panic-flush and is still there
 
 	iocMu    sync.Mutex // guards the verified IOC set cache
 	iocSet   *ioc.Set
@@ -124,7 +134,7 @@ func (e *Engine) iocSetCached() (*ioc.Set, error) {
 // validates deps: bans.json is neither read nor written, so it is intact for
 // the next start with a working firewall.
 //
-//nolint:gocritic // signature fixed by the Task 6 contract; called once
+//nolint:gocritic // passed by value on purpose; called once
 func New(d Deps) (*Engine, error) {
 	if d.Keys == nil || d.Replay == nil || d.Protected == nil {
 		return nil, errors.New("engine: Keys, Replay and Protected are required")
@@ -207,7 +217,21 @@ func (e *Engine) sync() error {
 			allowErr = fmt.Errorf("engine: set allow list: %w", allowErr)
 		}
 	}
-	if err := errors.Join(allowErr, e.replaceFromStore(e.d.Now())); err != nil {
+	err := errors.Join(allowErr, e.replaceFromStore(e.d.Now()))
+	if tableTrouble(err) {
+		restored, terr := e.checkTable()
+		switch {
+		case restored:
+			return nil
+		case errors.Is(terr, errPanicFlushed):
+			e.stopSync()
+			return terr
+		case terr != nil: // logged there
+			e.syncLater(terr)
+			return terr
+		}
+	}
+	if err != nil {
 		e.notEnforced(err)
 		if e.retry != nil {
 			e.retry.Reset(e.retryEvery)
@@ -237,11 +261,25 @@ func (e *Engine) notEnforced(err error) {
 	}
 }
 
+// syncLater arranges for a sync after the full interval, without logging why.
+func (e *Engine) syncLater(err error) {
+	e.stopSync()
+	if !e.closed {
+		e.syncErr = err.Error()
+		e.retry = time.AfterFunc(e.retryEvery, e.syncAgain)
+	}
+}
+
 // expiryTrouble is called by the firewall when an expiry failed or left bans
 // that do not fit.
 func (e *Engine) expiryTrouble(err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if tableTrouble(err) {
+		if restored, terr := e.checkTable(); restored || terr != nil {
+			return // CheckTable tries again
+		}
+	}
 	if e.syncErr == "" {
 		e.notEnforced(err)
 	}
@@ -327,6 +365,9 @@ func fillDefaults(d *Deps) {
 		path, keys := d.Cfg.IOCBundlePath, d.Keys
 		d.IOC = func() (*ioc.Set, error) { return ioc.Load(path, keys) }
 	}
+	if d.PanicMarker == "" {
+		d.PanicMarker = panicflag.DefaultPath
+	}
 	if d.Kill == nil {
 		d.Kill = proc.Kill
 	}
@@ -337,14 +378,14 @@ func fillDefaults(d *Deps) {
 	}
 }
 
-// replaceFromStore makes the firewall hold exactly the persisted records.
-func (e *Engine) replaceFromStore(now time.Time) error {
+// entries returns the recorded bans that are not over.
+func (e *Engine) entries(now time.Time) ([]nft.Entry, error) {
 	recs := e.store.sorted()
 	entries := make([]nft.Entry, 0, len(recs))
 	for _, r := range recs {
 		k, err := parseRecord(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ent := nft.Entry{Kind: k.kind, Prefix: k.prefix}
 		if k.kind != nft.KindPerm {
@@ -354,6 +395,15 @@ func (e *Engine) replaceFromStore(now time.Time) error {
 			}
 		}
 		entries = append(entries, ent)
+	}
+	return entries, nil
+}
+
+// replaceFromStore makes the firewall hold exactly the persisted records.
+func (e *Engine) replaceFromStore(now time.Time) error {
+	entries, err := e.entries(now)
+	if err != nil {
+		return err
 	}
 	if err := e.d.FW.Replace(entries); err != nil {
 		return fmt.Errorf("engine: restore bans: %w", err)
@@ -375,7 +425,15 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 	if e.observeOnly() {
 		return nil
 	}
-	return e.setAllow(p)
+	err := e.setAllow(p)
+	if tableTrouble(err) {
+		// After a panic-flush there is no allow list to update; the next start
+		// installs the current one. Trying again would not help before that.
+		if restored, terr := e.checkTable(); restored || errors.Is(terr, errPanicFlushed) {
+			return nil
+		}
+	}
+	return err
 }
 
 func (e *Engine) setAllow(p *safety.Protected) error {
@@ -660,7 +718,15 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 		ttl = 0
 	}
 	now := e.d.Now()
-	if err := e.d.FW.Add(kind, p, ttl); err != nil {
+	err := e.d.FW.Add(kind, p, ttl)
+	if tableTrouble(err) {
+		if _, terr := e.checkTable(); terr != nil {
+			err = terr
+		} else {
+			err = e.d.FW.Add(kind, p, ttl)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, nft.ErrOutcomeUnknown) {
 			e.notEnforced(err)
 		}
@@ -716,6 +782,9 @@ func (e *Engine) blocking(p netip.Prefix) (all []nft.Covering, reason string, er
 		_ = e.sync() // gives the firewall the recorded prefixes; logged there if it fails
 		fw, err = e.d.FW.Overlap(p)
 	}
+	if errors.Is(err, nft.ErrNoTable) {
+		fw, err = nft.Overlap{}, nil // the kernel blocks nothing; the records count
+	}
 	all = slices.Concat(recorded.Covering, fw.Covering)
 	if err != nil {
 		return all, "", err
@@ -768,17 +837,23 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 		e.d.Log.Error("persist ban state", "err", err)
 		return failed("unban %s not applied: state not persisted: %v", p, err)
 	}
-	if err := e.d.FW.Remove(p); err != nil {
+	off, err := e.removeFromFirewall(p)
+	if err != nil {
 		e.store.recs = prev
 		if perr := e.save(); perr != nil {
 			e.d.Log.Error("restore ban state after failed unban", "err", perr)
 		}
-		e.notEnforced(err)
+		if !tableTrouble(err) { // checkTable takes care of that
+			e.notEnforced(err)
+		}
 		return failed("firewall: %v", err)
 	}
 	detail := fmt.Sprintf("unban %s", p)
 	if n := e.store.overlap(p, e.d.Now()).Inside; n > 0 {
 		detail += fmt.Sprintf("; %d narrower ban(s) inside it stay recorded and enforced, or will be when there is room: unban them too to lift them", n)
+	}
+	if off != nil {
+		return applied("%s; nothing is enforced now: %v", detail, off)
 	}
 	if n := e.d.FW.Unenforced(); n > 0 {
 		reason := nft.ErrTooLarge
@@ -789,6 +864,26 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 		detail += fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
 	}
 	return applied("%s", detail)
+}
+
+// removeFromFirewall lifts p, which the store holds no more. Without a table
+// nothing blocks p, so that is a success even if the table cannot be restored;
+// off then says why.
+func (e *Engine) removeFromFirewall(p netip.Prefix) (off, err error) {
+	err = e.d.FW.Remove(p)
+	if !tableTrouble(err) {
+		return nil, err
+	}
+	restored, terr := e.checkTable()
+	switch {
+	case restored: // from the store
+		return nil, nil
+	case terr == nil:
+		return nil, e.d.FW.Remove(p)
+	case errors.Is(err, nft.ErrNoTable):
+		return terr, nil
+	}
+	return nil, err
 }
 
 func (e *Engine) killAction(c *cmd) outcome {

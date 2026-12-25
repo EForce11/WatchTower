@@ -32,18 +32,7 @@ type Sources struct {
 	Log          *slog.Logger // default slog.Default()
 }
 
-// Protected is an immutable set of self-preservation prefixes. Discover
-// returns a new value each time, so readers may share one concurrently.
-type Protected struct {
-	prefixes    []netip.Prefix
-	resolved    []netip.Addr // the part from Sources.ResolvedConf
-	resolvedErr string       // what was wrong with that file
-}
-
-// Discover collects every self-preservation range for cfg.
-//
-//nolint:gocritic // signature fixed by the Task 3 contract; called rarely
-func Discover(cfg config.Config, src Sources) (*Protected, error) {
+func (src *Sources) fillDefaults() {
 	if src.InterfaceAddrs == nil {
 		src.InterfaceAddrs = systemInterfaceAddrs
 	}
@@ -62,6 +51,21 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	if src.Log == nil {
 		src.Log = slog.Default()
 	}
+}
+
+// Protected is an immutable set of self-preservation prefixes. Discover
+// returns a new value each time, so readers may share one concurrently.
+type Protected struct {
+	prefixes    []netip.Prefix
+	resolved    []netip.Addr // the part from Sources.ResolvedConf
+	resolvedErr string       // what was wrong with that file
+}
+
+// Discover collects every self-preservation range for cfg.
+//
+//nolint:gocritic // passed by value on purpose; called rarely
+func Discover(cfg config.Config, src Sources) (*Protected, error) {
+	src.fillDefaults()
 
 	ps := []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),

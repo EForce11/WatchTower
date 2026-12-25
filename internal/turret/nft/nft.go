@@ -2,6 +2,7 @@ package nft
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -56,6 +57,7 @@ type nftFW struct {
 	merged    map[string]bool      // sets whose recs came from the kernel, see Overlap
 	unknown   bool                 // recs was dropped by a change with an unknown outcome
 	imported  map[string]recordSet // what Ensure found, for Imported
+	handle    uint64               // of the table that Ensure or Reinstall left in place; 0 if unknown
 	timer     *time.Timer          // fires at the earliest record deadline; nil if none
 	notBefore time.Time            // of the next expiry rewrite
 	failures  int                  // expiry rewrites that failed in a row
@@ -138,8 +140,24 @@ func commit(c *nftables.Conn) error {
 			return fmt.Errorf("%w: %w", ErrTooLarge, err)
 		}
 	}
-	if errors.Is(err, unix.ENOMEM) {
+	switch {
+	case errors.Is(err, unix.ENOMEM):
 		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	case errors.Is(err, unix.ENOENT):
+		return missingPart(c, err)
+	}
+	return err
+}
+
+// missingPart names the reason for an error if it is that something Turret
+// installed is not there. The library hides some errors in text, so a missing
+// table is looked for whatever the error is.
+func missingPart(c *nftables.Conn, err error) error {
+	if t, terr := findTable(c); terr == nil && t == nil {
+		return fmt.Errorf("%w: %w", ErrNoTable, err)
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("%w: %w", ErrTableChanged, err)
 	}
 	return err
 }
@@ -162,11 +180,83 @@ func findTable(c *nftables.Conn) (*nftables.Table, error) {
 	return nil, nil
 }
 
-// ---- Ensure --------------------------------------------------------------
+// attrTableHandle is NFTA_TABLE_HANDLE, which package unix lacks.
+const attrTableHandle = 4
+
+// tableHandle returns the number the kernel gave our table when it was created.
+// It is never used twice, so it tells a table from a copy of it. The library
+// does not read it.
+func tableHandle() (uint64, error) {
+	c, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	if err != nil {
+		return 0, fmt.Errorf("nft: open netlink: %w", err)
+	}
+	defer func() { _ = c.Close() }()
+	name, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_TABLE_NAME, Data: []byte(TableName + "\x00")}})
+	if err != nil {
+		return 0, err
+	}
+	reply, err := c.Execute(netlink.Message{
+		Header: netlink.Header{Type: unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_GETTABLE, Flags: netlink.Request},
+		Data:   append([]byte{unix.NFPROTO_INET, unix.NFNETLINK_V0, 0, 0}, name...),
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, m := range reply {
+		if len(m.Data) < 4 {
+			continue
+		}
+		ad, err := netlink.NewAttributeDecoder(m.Data[4:])
+		if err != nil {
+			return 0, err
+		}
+		ad.ByteOrder = binary.BigEndian
+		for ad.Next() {
+			if ad.Type() == attrTableHandle {
+				return ad.Uint64(), nil
+			}
+		}
+	}
+	return 0, errors.New("nft: the kernel reported no table handle")
+}
+
+// TableExists reports whether the Turret table is in the kernel. It changes
+// nothing.
+func TableExists() (bool, error) {
+	c, err := openConn()
+	if err != nil {
+		return false, err
+	}
+	t, err := findTable(c)
+	return t != nil, err
+}
+
+// ---- Ensure, Verify, Reinstall ---------------------------------------------
 
 func (f *nftFW) Ensure() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.handle = 0
+	err := f.ensure()
+	if err == nil || errors.Is(err, ErrStateLost) {
+		f.noteHandle()
+	}
+	return err
+}
+
+// noteHandle remembers which table is ours. Without a handle Verify compares
+// only the layout.
+func (f *nftFW) noteHandle() {
+	h, err := tableHandle()
+	if err != nil {
+		h = 0
+		f.log.Warn("cannot tell the firewall table from a copy of it", "err", err)
+	}
+	f.handle = h
+}
+
+func (f *nftFW) ensure() error {
 	c, err := openConn()
 	if err != nil {
 		return err
@@ -210,6 +300,125 @@ func (f *nftFW) Ensure() error {
 		return fmt.Errorf("%w: %w", ErrStateLost, lost)
 	}
 	return nil
+}
+
+// Verify implements Firewall.
+func (f *nftFW) Verify() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	err := f.verify()
+	if errors.Is(err, ErrNoTable) || errors.Is(err, ErrTableChanged) {
+		// The kernel lists the ruleset in parts. A change by another program in
+		// between, to its own tables, can make a part look wrong or missing.
+		err = f.verify()
+	}
+	return err
+}
+
+func (f *nftFW) verify() error {
+	c, err := openConn()
+	if err != nil {
+		return err
+	}
+	t, err := findTable(c)
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		return ErrNoTable
+	}
+	h, err := tableHandle()
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return ErrNoTable
+	case err == nil && f.handle != 0 && h != f.handle:
+		return fmt.Errorf("%w: it was created anew", ErrTableChanged)
+	}
+	ok, err := f.layout.matches(c, t)
+	switch {
+	case err != nil: // like in Ensure: not ours in its current form
+		return fmt.Errorf("%w: comparing it failed: %w", ErrTableChanged, err)
+	case !ok:
+		return fmt.Errorf("%w: its layout is not the wanted one", ErrTableChanged)
+	}
+	return nil
+}
+
+// Reinstall implements Firewall.
+func (f *nftFW) Reinstall(allow []netip.Prefix, entries []Entry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return errors.New("nft: closed")
+	}
+	defer f.schedule()
+	allowed, err := allowRecords(allow)
+	if err != nil {
+		return err
+	}
+	es, err := validateEntries(entries, f.now())
+	if err != nil {
+		return err
+	}
+	c, err := openConn()
+	if err != nil {
+		return err
+	}
+	t, err := findTable(c)
+	if err != nil {
+		return err
+	}
+	install := func(recs map[string]recordSet) error {
+		if t != nil {
+			c.DelTable(t) // same transaction as the re-create
+		}
+		return f.install(c, recs, allowed)
+	}
+	recs, left, merged := f.recs, f.left, f.merged
+	err = install(wantedRecords(es))
+	tooLarge := errors.Is(err, ErrTooLarge)
+	if tooLarge {
+		err = install(emptyRecords())
+	}
+	if err != nil {
+		if errors.Is(err, ErrOutcomeUnknown) {
+			// Either table may be there, and either allow list.
+			f.left, f.unknown, f.stale, f.handle = nil, true, true, 0
+		} else {
+			f.recs, f.left, f.merged = recs, left, merged
+		}
+		return err
+	}
+	f.stale, f.imported = false, nil
+	clear(f.merged) // recs are the requested entries
+	f.noteHandle()
+	if tooLarge {
+		return f.replace(c, es)
+	}
+	return nil
+}
+
+func allowRecords(ps []netip.Prefix) (map[string]recordSet, error) {
+	nps, err := normalizeAll(ps)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]recordSet{}
+	for i := range allowSets {
+		out[allowSets[i].name] = recordSet{}
+	}
+	for _, p := range nps {
+		out[setName("allow", p.Addr().Is6())].add(prefixSpan(p), time.Time{})
+	}
+	return out, nil
+}
+
+func wantedRecords(es []Entry) map[string]recordSet {
+	out := emptyRecords()
+	for _, e := range es {
+		out[entrySet(e.Kind, e.Prefix)].add(prefixSpan(e.Prefix), e.Deadline)
+	}
+	return out
 }
 
 // Imported implements Firewall.
@@ -306,7 +515,7 @@ func (f *nftFW) Flush() error {
 		return err
 	}
 	c.DelTable(t)
-	f.recs, f.left, f.imported, f.unknown = nil, nil, nil, false
+	f.recs, f.left, f.imported, f.unknown, f.handle = nil, nil, nil, false, 0
 	f.schedule()
 	if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
@@ -336,7 +545,7 @@ func baseName(k Kind) string {
 func (f *nftFW) set(c *nftables.Conn, t *nftables.Table, name string) (*nftables.Set, error) {
 	s, err := c.GetSetByName(t, name)
 	if err != nil {
-		return nil, fmt.Errorf("nft: set %s: %w (was Ensure called?)", name, err)
+		return nil, fmt.Errorf("nft: set %s: %w", name, missingPart(c, err))
 	}
 	return s, nil
 }
@@ -418,7 +627,7 @@ func (f *nftFW) ensureLoaded(c *nftables.Conn) (*nftables.Table, error) {
 		return nil, err
 	}
 	if t == nil {
-		return nil, errors.New("nft: table watchtower missing (was Ensure called?)")
+		return nil, ErrNoTable
 	}
 	if f.recs == nil {
 		if err := f.load(c, t); err != nil {
@@ -585,14 +794,15 @@ func (f *nftFW) Replace(entries []Entry) error {
 	if err != nil {
 		return err
 	}
+	return f.replace(c, es)
+}
+
+func (f *nftFW) replace(c *nftables.Conn, es []Entry) error {
 	t, err := f.ensureLoaded(c)
 	if err != nil {
 		return err
 	}
-	old, wanted := f.recs, emptyRecords()
-	for _, e := range es {
-		wanted[entrySet(e.Kind, e.Prefix)].add(prefixSpan(e.Prefix), e.Deadline)
-	}
+	old, wanted := f.recs, wantedRecords(es)
 	oldLeft := f.left
 	if f.stale {
 		f.left = f.notBlocked(wanted)
@@ -799,16 +1009,19 @@ func (f *nftFW) Remove(p netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	t, err := findTable(c)
-	if err != nil || t == nil {
-		return err
-	}
-	if f.recs == nil {
-		if err := f.load(c, t); err != nil {
-			return err
+	sp, now := prefixSpan(np), f.now()
+	t, err := f.ensureLoaded(c)
+	if errors.Is(err, ErrNoTable) {
+		// Nothing is blocked. The record must go all the same: Overlap would go on
+		// naming it, and a table that comes back would hold it.
+		for _, k := range []Kind{KindBan, KindPerm, KindRateLimit} {
+			delete(f.recs[entrySet(k, np)], sp)
+			delete(f.left[entrySet(k, np)], sp)
 		}
 	}
-	sp, now := prefixSpan(np), f.now()
+	if err != nil {
+		return err
+	}
 	type removal struct {
 		name     string
 		from     recordSet
@@ -964,7 +1177,7 @@ func (f *nftFW) Offenders(ctx context.Context) ([]Offender, error) {
 			now := f.now() // before the listing, so Expires is never too late
 			el, err := c.GetSetElements(&nftables.Set{Table: ourTable(), Name: name})
 			if err != nil {
-				return nil, fmt.Errorf("nft: list %s: %w (was Ensure called?)", name, err)
+				return nil, fmt.Errorf("nft: list %s: %w", name, missingPart(c, err))
 			}
 			for i := range el {
 				a, ok := netip.AddrFromSlice(el[i].Key)
@@ -1104,7 +1317,7 @@ func (f *nftFW) rewriteExpired() error {
 		return err
 	}
 	if t == nil {
-		return errors.New("nft: table watchtower missing")
+		return ErrNoTable
 	}
 	_, err = f.rewrite(c, t, due...)
 	return err

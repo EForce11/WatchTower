@@ -16,7 +16,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 ### Added
 - Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered. The connection meter does not count a source while it is listed, so one source with very many connections cannot keep a CPU core busy
 - Offender events (`offender_started`, `offender_ended`) in the log and in `<state_dir>/flood-events.jsonl`, which is rotated at 10 MiB with one previous file kept
-- `wt-turret doctor` checks what the kernel and the current privileges allow. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce)
+- `wt-turret doctor` checks what the kernel and the current privileges allow. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce). It also says if a running daemon has no firewall table
 - Degraded modes, each named in the log: observe-only without nf_tables or `CAP_NET_ADMIN`; no Flood Guard and no `RATE_LIMIT` without the needed kernel expressions; no process kill without pidfd
 - 50 000 separate bans per address family are tested; without root in the initial user namespace (for example in a container) the limit is lower. A ban that does not fit is answered with `FAILED`, and recorded bans that do not fit are logged, kept in `bans.json` and enforced as room appears
 
@@ -27,6 +27,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it
 - Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace
 - Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
+- `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. With `--clear-state` it warns if the daemon is still running
 - Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
 
 ### Removed
@@ -40,6 +41,7 @@ These bugs were in v0.4.0:
 - A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced
 - Bans were lost when the firewall table had to be rebuilt without a `bans.json`, and bans found in the kernel without a `bans.json` were not recorded, so they disappeared later
 - Bans kept across a restart could end early, by about the time it takes to list the set (up to about 2 seconds with 50 000 bans)
+- When another program removed or changed the firewall table (`nft flush ruleset`, a reload of `nftables.service`), all bans were off until a restart. Turret now notices within a minute, logs an error and restores the table with all bans. `UNBAN` also works while the table is missing
 - `wt-turret serve` did not start on a full disk if a recorded ban or command id had expired. It now logs the failed write and enforces the recorded bans; commands fail until there is room
 
 ---

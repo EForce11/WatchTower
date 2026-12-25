@@ -25,6 +25,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/verify"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -71,6 +72,87 @@ func TestDoctor(t *testing.T) {
 				t.Fatalf("code=%d want %d\nstdout=%q\nwant   %q\nstderr=%q", code, tt.code, stdout, tt.out, stderr)
 			}
 		})
+	}
+}
+
+// doctor beside a daemon that listens on the default socket.
+func TestDoctorNamesDisabledDaemon(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	oldSocket, oldExists := daemonSocket, tableExists
+	t.Cleanup(func() { daemonSocket, tableExists = oldSocket, oldExists })
+	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
+	const checks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n"
+	for _, tt := range []struct {
+		name                   string
+		running, table, marker bool
+		err                    error
+		want                   string // in the extra line, "" for none
+	}{
+		{name: "no daemon"},
+		{name: "no daemon, old marker", marker: true},
+		{name: "enforcing", running: true, table: true},
+		{name: "table missing", running: true, want: "its firewall table is missing"},
+		{name: "panic-flushed", running: true, marker: true, want: "because of panic-flush"},
+		{name: "marker beside a table", running: true, table: true, marker: true, want: "panic-flush"},
+		{name: "cannot look", running: true, err: errors.New("no permission")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stubMarker(t)
+			tableExists = func() (bool, error) { return tt.table, tt.err }
+			if tt.marker {
+				if err := panicflag.Set(panicMarker); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.running {
+				l, err := net.Listen("unix", daemonSocket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer l.Close()
+			}
+			code, stdout, stderr := runCmd(t, "doctor")
+			extra, ok := strings.CutPrefix(stdout, checks)
+			if code != 0 || stderr != "" || !ok {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if (extra == "") != (tt.want == "") || !strings.Contains(extra, tt.want) || strings.Count(extra, "\n") > 1 {
+				t.Fatalf("extra output %q, want one line with %q", extra, tt.want)
+			}
+		})
+	}
+}
+
+func TestServeRemovesMarker(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	fw := nft.NewFake()
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
+		if markerPresent(t) {
+			t.Error("the marker is still there when the firewall is set up")
+		}
+		return fw, nil
+	})
+	dir := t.TempDir()
+	stubMarker(t)
+	panicMarker = filepath.Join(dir, "run", "panic-flush") // beside the socket, like the real one
+	if err := panicflag.Set(panicMarker); err != nil {
+		t.Fatal(err)
+	}
+	// Without the marker the daemon restores the table, and the poll of the
+	// Flood Guard notices within a second that it is gone.
+	broken := false
+	resp, logs := serveUntil(t, dir, func(logs string) bool {
+		if !broken {
+			broken = true
+			fw.Break(nft.ErrNoTable)
+		}
+		return strings.Contains(logs, "firewall table reinstalled")
+	})
+	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
+		t.Fatalf("resp = %v\n%s", resp, logs)
+	}
+	if fi, err := os.Stat(filepath.Dir(panicMarker)); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("socket directory: %v %v", fi, err)
 	}
 }
 
@@ -195,6 +277,9 @@ func serveOnce(t *testing.T) (resp *synapsev1.TurretResponse, logs string) {
 // gets the log so far, returns true.
 func serveUntil(t *testing.T, dir string, done func(logs string) bool) (resp *synapsev1.TurretResponse, logs string) {
 	t.Helper()
+	if panicMarker == panicflag.DefaultPath {
+		stubMarker(t)
+	}
 	// Keeps a SIGTERM that arrives after serve returned from killing the test.
 	guard := make(chan os.Signal, 1)
 	signal.Notify(guard, syscall.SIGTERM)
