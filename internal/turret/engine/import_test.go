@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -31,7 +31,7 @@ func (e *env) restartFresh(fw *nft.Fake) string { e.t.Helper(); return e.startOn
 
 func (e *env) startOn(fake *nft.Fake, fw nft.Firewall) string {
 	e.t.Helper()
-	var logs bytes.Buffer
+	var logs testenv.LogBuffer
 	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	e.fw, e.deps.FW = fake, fw
 	e.start()

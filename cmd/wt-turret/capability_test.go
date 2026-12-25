@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -185,24 +184,6 @@ func assertWarns(t *testing.T, logs, what, reason string) {
 	t.Fatalf("no warning with %q and %q in:\n%s", what, reason, logs)
 }
 
-// syncBuffer is a log destination that can be read while the daemon runs.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // serveOnce runs "serve" in this process, sends one signed ban, stops the
 // daemon with SIGTERM and returns the response and everything it logged.
 func serveOnce(t *testing.T) (resp *synapsev1.TurretResponse, logs string) {
@@ -220,7 +201,7 @@ func serveUntil(t *testing.T, dir string, done func(logs string) bool) (resp *sy
 	defer signal.Stop(guard)
 
 	cfgPath, sock, key := writeServeConfig(t, dir)
-	var stderr syncBuffer
+	var stderr testenv.LogBuffer
 	exited := make(chan int, 1)
 	go func() { exited <- run([]string{"serve", "--config", cfgPath}, &stderr, &stderr) }()
 

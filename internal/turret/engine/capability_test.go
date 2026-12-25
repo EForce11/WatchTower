@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
@@ -212,7 +213,7 @@ func TestRateLimitObserveOnlyReason(t *testing.T) {
 func TestLostKernelStateIsLoggedNotFatal(t *testing.T) {
 	e := newEnv(t)
 	e.expect(e.auto("ban", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.7", 600), okRes)
-	var logs bytes.Buffer
+	var logs testenv.LogBuffer
 	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	e.fw = nft.NewFakeAt(e.clk.Now)
 	e.deps.FW = e.fw
