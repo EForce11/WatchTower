@@ -563,7 +563,7 @@ func (e *Engine) dispatch(c *cmd) outcome {
 	case synapsev1.Action_ACTION_KILL_PROCESS, synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
 		return e.killAction(c)
 	default:
-		return failed("not implemented in v0.4.0")
+		return failed("not implemented")
 	}
 }
 
