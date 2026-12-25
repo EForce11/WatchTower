@@ -639,8 +639,14 @@ func (f *nftFW) enforced(name string, now time.Time) []segment {
 	return in.segments(now)
 }
 
-// notBlocked returns the wanted records that cover something the kernel does
-// not block now.
+// notBlocked returns the wanted records that are left out already, or cover
+// something the kernel does not block for as long as they last. A wider ban over
+// a left-out one does not enforce it: the left-out one would get an element of
+// its own when the wider one ends.
+//
+// Known gap: after a lost answer f.left is unknown, so a left-out record under a
+// wider one that ends no earlier counts as enforced. It cannot block longer than
+// the wider one would have.
 func (f *nftFW) notBlocked(wanted map[string]recordSet) map[string]recordSet {
 	now := f.now()
 	out := make(map[string]recordSet, len(wanted))
@@ -648,7 +654,7 @@ func (f *nftFW) notBlocked(wanted map[string]recordSet) map[string]recordSet {
 		segs := f.enforced(name, now)
 		out[name] = recordSet{}
 		for sp, deadline := range rs {
-			if !covered(segs, sp, now) {
+			if _, was := f.left[name][sp]; was || !covered(segs, sp, deadline) {
 				out[name][sp] = deadline
 			}
 		}

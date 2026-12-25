@@ -123,6 +123,7 @@ func (f *tightFirewall) Replace(es []nft.Entry) error {
 	if err := f.Fake.Replace(es[:1]); err != nil {
 		return err
 	}
+	f.LeaveOut(es[1:])
 	return fmt.Errorf("%w: %d of %d bans are not enforced", nft.ErrTooLarge, len(es)-1, len(es))
 }
 
@@ -231,6 +232,55 @@ func TestSyncInstallsStaleAllowListFirst(t *testing.T) {
 	mu.Unlock()
 	waitFor(t, "the bans", func() bool { return e.blocked("203.0.113.5") })
 	if !slices.Contains(fw.Allow(), pfx("203.0.113.5/32")) {
+		t.Fatalf("allow = %v", fw.Allow())
+	}
+}
+
+// The ban on a protected address was left out, and a wider one covers it. The
+// sync must not take it for enforced, or it would outlast the wider one.
+func TestSyncKeepsBanUnderWiderOneOut(t *testing.T) {
+	retryFast(t)
+	e := newEnv(t)
+	e.expect(e.auto("w", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.0/28", 1200), okRes)
+	e.expect(e.auto("x", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 600), okRes)
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fw := &tightFirewall{Fake: nft.NewFakeFrom(e.fw)}
+	fw.full.Store(true)
+	e.startOn(fw.Fake, fw)
+	wide, narrow := pfx("203.0.113.0/28"), pfx("203.0.113.5/32")
+	if !fw.Has(nft.KindBan, wide) || fw.Has(nft.KindBan, narrow) {
+		t.Fatal("the test needs the wide ban enforced and the other one left out")
+	}
+	var refuse atomic.Bool
+	refuse.Store(true)
+	fw.OnCall(func(c nft.Call) {
+		if c.Op == "SetAllow" && refuse.Load() {
+			fw.FailNext(errors.New("no allow list"))
+		}
+	})
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "203.0.113.5")); err == nil {
+		t.Fatal("SetProtected hid the failure")
+	}
+	fw.full.Store(false)
+	syncs := func() {
+		t.Helper()
+		n := fw.replaces.Load()
+		waitFor(t, "a few syncs", func() bool { return fw.replaces.Load() >= n+3 })
+	}
+	syncs()
+	e.expect(e.auto("u", unbanAction, "203.0.113.0/28", 0), okRes)
+	if e.blocked("203.0.113.5") {
+		t.Fatal("the left-out ban came in under the wider one")
+	}
+	syncs()
+	if e.blocked("203.0.113.5") {
+		t.Fatal("the left-out ban came in before the allow list")
+	}
+	refuse.Store(false)
+	waitFor(t, "the ban", func() bool { return fw.Has(nft.KindBan, narrow) })
+	if !slices.Contains(fw.Allow(), narrow) {
 		t.Fatalf("allow = %v", fw.Allow())
 	}
 }
