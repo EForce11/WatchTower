@@ -315,7 +315,7 @@ func TestPanicFlushStaysEffective(t *testing.T) {
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := panicflag.Clear(e.deps.PanicMarker); err != nil {
+	if err := panicflag.Clear(e.deps.PanicMarker, panicflag.Now()); err != nil {
 		t.Fatal(err)
 	}
 	e.start()
@@ -326,7 +326,7 @@ func TestPanicFlushStaysEffective(t *testing.T) {
 
 // panic-flush can run between the daemon's look at the marker and its reinstall.
 func TestPanicFlushDuringReinstall(t *testing.T) {
-	for name, answer := range map[string]error{"answered": nil, "lost answer": nft.ErrOutcomeUnknown} {
+	for name, answer := range map[string]error{"answered": nil, "lost answer": nft.ErrOutcomeUnknown, "too large": nft.ErrTooLarge} {
 		t.Run(name, func(t *testing.T) {
 			e, _ := tableEnv(t)
 			e.deps.FW = &lateAnswer{Fake: e.fw, err: answer}
@@ -504,5 +504,167 @@ func TestConcurrentReinstall(t *testing.T) {
 	e.mustBeRestored()
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// flushedStart runs f before or after one firewall call of the engine's start.
+type flushedStart struct {
+	*nft.Fake
+	at string
+	f  func()
+}
+
+func (s *flushedStart) step(name string, call func() error) error {
+	if s.at == "before "+name {
+		s.f()
+	}
+	err := call()
+	if s.at == "after "+name {
+		s.f()
+	}
+	return err
+}
+
+func (s *flushedStart) Ensure() error { return s.step("Ensure", s.Fake.Ensure) }
+func (s *flushedStart) SetAllow(p []netip.Prefix) error {
+	return s.step("SetAllow", func() error { return s.Fake.SetAllow(p) })
+}
+func (s *flushedStart) Replace(es []nft.Entry) error {
+	return s.step("Replace", func() error { return s.Fake.Replace(es) })
+}
+
+// panic-flush wins over a daemon that is just starting, whenever it comes, and
+// the daemon goes on: a supervisor would start it again, and enforce again.
+func TestPanicFlushDuringStart(t *testing.T) {
+	for _, at := range []string{
+		"before start", "before Ensure", "after Ensure", "before SetAllow", "after SetAllow", "before Replace", "after Replace",
+	} {
+		t.Run(at, func(t *testing.T) {
+			e, logs := tableEnv(t)
+			if err := e.eng.Close(); err != nil {
+				t.Fatal(err)
+			}
+			saved := e.stateFile()
+			e.deps.FW = &flushedStart{e.fw, at, e.panicFlush}
+			if at == "before start" { // but after main has removed old markers
+				e.panicFlush()
+			}
+			e.start()
+			if err := e.fw.Verify(); !errors.Is(err, nft.ErrNoTable) {
+				t.Fatalf("there is a table after panic-flush: %v", err)
+			}
+			mustLog(t, logs, 1, "WARN", errPanicFlushed.Error())
+			if err := e.eng.CheckTable(); !errors.Is(err, errPanicFlushed) {
+				t.Fatalf("err = %v", err)
+			}
+			r := e.expect(e.auto("n", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), failedRes)
+			if !strings.Contains(r.GetDetail(), "panic-flush") {
+				t.Fatalf("detail = %q", r.GetDetail())
+			}
+			if e.stateFile() != saved {
+				t.Fatalf("bans.json changed from %s to %s", saved, e.stateFile())
+			}
+			if err := panicflag.Clear(e.deps.PanicMarker, panicflag.Now()); err != nil {
+				t.Fatal(err)
+			}
+			e.deps.FW = e.fw
+			e.start()
+			e.mustBeRestored()
+		})
+	}
+}
+
+// Then the table must go later.
+func TestPanicFlushDuringStartIsRepeated(t *testing.T) {
+	e, _ := tableEnv(t)
+	flushes := 0
+	fw := &stubbornFlush{Fake: e.fw, flushes: &flushes}
+	e.deps.FW = fw
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "SetAllow" {
+			if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	e.start()
+	if e.fw.Verify() != nil {
+		t.Fatal("the test needs a flush that fails")
+	}
+	_ = e.eng.CheckTable()
+	if err := e.fw.Verify(); !errors.Is(err, nft.ErrNoTable) {
+		t.Fatalf("after %d flushes: %v", flushes, err)
+	}
+}
+
+// Without the marker a table that disappears during the start is an error, or is
+// put back; the daemon never runs without one and without saying so.
+func TestTableLostDuringStart(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.deps.FW = &flushedStart{e.fw, "before SetAllow", func() { e.fw.Break(nft.ErrNoTable) }}
+	if _, err := New(e.deps); !errors.Is(err, nft.ErrNoTable) {
+		t.Fatalf("err = %v, want ErrNoTable", err)
+	}
+}
+
+// After a lost answer the firewall's records are what it read from the kernel,
+// and UNBAN waits for a sync. Without a table that would never come.
+func TestUnbanAfterLostAnswerWithoutTable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gone func(e *env)
+		want synapsev1.TurretResult
+	}{
+		"missing, no reinstall": {func(e *env) { e.fw.Break(nft.ErrNoTable) }, okRes},
+		"panic-flush":           {(*env).panicFlush, okRes},
+		// The kernel may still block the address then.
+		"changed, no reinstall": {func(e *env) { e.fw.Break(nft.ErrTableChanged) }, failedRes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := tableEnv(t)
+			e.failReinstall()
+			e.fw.LoseRecords()
+			tc.gone(e)
+			r := e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), tc.want)
+			gone := !strings.Contains(e.stateFile(), "203.0.113.4/32")
+			if gone != (tc.want == okRes) || !strings.Contains(e.stateFile(), "203.0.113.5/32") {
+				t.Fatalf("%q, bans.json = %s", r.GetDetail(), e.stateFile())
+			}
+		})
+	}
+}
+
+// panic-flush has written its marker, but not deleted the table yet.
+func TestUnbanAfterLostAnswerDuringPanicFlush(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.failReinstall()
+	e.fw.LoseRecords()
+	if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+		t.Fatal(err)
+	}
+	e.fw.Break(nft.ErrTableChanged)
+	e.expectNotLifted(e.auto("u", unbanAction, "203.0.113.4", 0), "203.0.113.4", failedRes)
+}
+
+// The reinstall may not have happened, so the allow list goes in before any ban.
+func TestLostReinstallRepeatsAllowList(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.fw.Break(nft.ErrNoTable)
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "Reinstall" {
+			e.fw.Break(nil) // it did happen
+			e.fw.FailNext(nft.ErrOutcomeUnknown)
+		}
+	})
+	if err := e.eng.CheckTable(); !errors.Is(err, nft.ErrOutcomeUnknown) {
+		t.Fatalf("err = %v", err)
+	}
+	n := len(e.fw.Calls())
+	e.eng.syncAgain()
+	var after []string
+	for _, c := range e.fw.Calls()[n:] {
+		after = append(after, c.Op)
+	}
+	if !slices.Equal(after, []string{"SetAllow", "Replace"}) {
+		t.Fatalf("calls of the sync = %v", after)
 	}
 }

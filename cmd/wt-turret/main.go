@@ -181,12 +181,11 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "panic-flush: unexpected argument %q\n%s\n", fs.Arg(0), usage)
 		return 2
 	}
-	// First the marker: a running daemon restores a table that disappears.
-	markErr := panicflag.Set(panicMarker)
+	markErr, err := markAndFlush()
 	if markErr != nil {
 		fmt.Fprintf(stderr, "panic-flush: %v\npanic-flush: a running wt-turret may restore the table within a minute: stop it\n", markErr)
 	}
-	if err := flush(); err != nil {
+	if err != nil {
 		fmt.Fprintf(stderr, "panic-flush: %v\n", err)
 		return 1
 	}
@@ -213,6 +212,23 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// markAndFlush leaves the marker and removes the firewall table. The marker goes
+// first: a running daemon restores a table that disappears. A daemon that starts
+// at the same moment can take the marker for an old one and remove it, so if it
+// is gone afterwards both are done again.
+func markAndFlush() (markErr, err error) {
+	for range 3 {
+		markErr = panicflag.Set(panicMarker)
+		if err = flush(); err != nil || markErr != nil {
+			return markErr, err
+		}
+		if ok, _ := panicflag.Present(panicMarker); ok {
+			return nil, nil
+		}
+	}
+	return errors.New("panic-flush marker: something keeps removing it"), nil
 }
 
 // acquireLock takes an exclusive, non-blocking flock on <stateDir>/turret.lock,
@@ -329,6 +345,7 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 var protectedRetryMin = time.Second
 
 func serve(args []string, stderr io.Writer) int {
+	started := panicflag.Now() // first of all, see runDaemon
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "/etc/watchtower/turret.yaml", "path to turret.yaml")
@@ -356,7 +373,7 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	defer lock.Close()
 
-	if err := runDaemon(&cfg, log); err != nil {
+	if err := runDaemon(&cfg, started, log); err != nil {
 		log.Error("wt-turret failed", "err", err)
 		return 1
 	}
@@ -423,9 +440,11 @@ func newFloodWatcher(cfg *config.Config, caps *capability.Report, eng *engine.En
 	return flood.NewWatcher(eng.Offenders, cfg.FloodGuard.Mode, sinks, log, time.Now)
 }
 
-func runDaemon(cfg *config.Config, log *slog.Logger) error {
-	// Left by a panic-flush before this start, which ends its effect.
-	if err := panicflag.Clear(panicMarker); err != nil {
+// runDaemon serves until a signal arrives. started is when this start began.
+func runDaemon(cfg *config.Config, started time.Duration, log *slog.Logger) error {
+	// A panic-flush before this start ends with it. One since then counts: the
+	// engine heeds its marker.
+	if err := panicflag.Clear(panicMarker, started); err != nil {
 		log.Error("the firewall table will not be restored if another program removes it", "err", err)
 	}
 	caps := newProber().Run()
