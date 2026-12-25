@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
+	"github.com/EForce11/WatchTower/internal/turret/flood"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -37,6 +39,8 @@ var Version = "dev"
 const (
 	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | doctor | version"
 	protectedRefresh = 60 * time.Second
+	floodPoll        = time.Second // how often the Flood Guard offenders are listed
+	floodEventsFile  = "flood-events.jsonl"
 )
 
 var errLocked = errors.New("another wt-turret is running")
@@ -293,7 +297,9 @@ func applyCapabilities(cfg *config.Config, caps *capability.Report, log *slog.Lo
 		}
 	}
 	if !caps.NFTables.OK() {
-		log.Warn("observe-only: no firewall table is installed and every network action fails", "reason", caps.NFTables.Reason)
+		log.Warn("observe-only: this run installs or changes no firewall table and every network action fails; "+
+			"a table from an earlier run may still be enforcing: wt-turret panic-flush, run with the needed privileges, removes it",
+			"reason", caps.NFTables.Reason)
 	}
 	if caps.NFTables.OK() && !caps.FloodExprs.OK() {
 		log.Warn("rate limiting unavailable: RATE_LIMIT fails and existing rate limits have no effect", "reason", caps.FloodExprs.Reason)
@@ -302,6 +308,42 @@ func applyCapabilities(cfg *config.Config, caps *capability.Report, log *slog.Lo
 		log.Warn("flood guard forced off", "configured", cfg.FloodGuard.Mode, "reason", caps.FloodExprs.Reason)
 		cfg.FloodGuard.Mode = config.FloodOff
 	}
+}
+
+// runInBackground runs each job in a goroutine until ctx is done or stop is
+// called. stop returns only after every job has returned, so that what they use
+// can be closed then.
+func runInBackground(ctx context.Context, jobs ...func(context.Context)) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			job(ctx)
+		}()
+	}
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+// newFloodWatcher returns the watcher that reports Flood Guard offenders, or
+// nil if there is nothing to watch. Without the event file they are still
+// logged: a full or broken disk must not keep the daemon from starting.
+func newFloodWatcher(cfg *config.Config, fw nft.Firewall, log *slog.Logger) *flood.Watcher {
+	if fw == nil || cfg.FloodGuard.Mode == config.FloodOff {
+		return nil
+	}
+	var sinks []flood.Sink
+	sink, err := flood.NewJSONLSink(filepath.Join(cfg.StateDir, floodEventsFile), flood.DefaultMaxEventFile)
+	if err != nil {
+		log.Error("flood guard: no event file; offenders are only logged", "err", err)
+	} else {
+		sinks = append(sinks, sink)
+	}
+	return flood.NewWatcher(fw.Offenders, cfg.FloodGuard.Mode, sinks, log, time.Now)
 }
 
 func runDaemon(cfg *config.Config, log *slog.Logger) error {
@@ -359,19 +401,18 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
-	refreshCtx, stopRefresh := context.WithCancel(ctx)
-	defer stopRefresh()
-	refreshDone := make(chan struct{})
-	go func() {
-		defer close(refreshDone)
-		refreshProtected(refreshCtx.Done(), protectedRefresh, prot, discover, eng, log)
-	}()
+	jobs := []func(context.Context){func(ctx context.Context) {
+		refreshProtected(ctx.Done(), protectedRefresh, prot, discover, eng, log)
+	}}
+	if w := newFloodWatcher(cfg, fw, log); w != nil {
+		jobs = append(jobs, func(ctx context.Context) { w.Run(ctx, floodPoll) })
+	}
+	stopJobs := runInBackground(ctx, jobs...)
 
-	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version)
+	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version, "flood_mode", cfg.FloodGuard.Mode)
 	serveErr := srv.Serve(ctx)
-	// The refresher uses the engine: it must be gone before Close.
-	stopRefresh()
-	<-refreshDone
+	// The jobs use the engine and the firewall: they must be gone before Close.
+	stopJobs()
 	// Shutdown never flushes the firewall: bans persist across restarts.
 	if err := eng.Close(); err != nil {
 		log.Error("persisting ban state", "err", err)

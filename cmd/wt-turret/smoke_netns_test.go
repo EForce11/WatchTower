@@ -3,21 +3,48 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 
+	"github.com/EForce11/WatchTower/internal/turret/config"
+	"github.com/EForce11/WatchTower/internal/turret/flood"
+	"github.com/EForce11/WatchTower/internal/turret/nft"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
-// TestServeSmoke runs the real binary in the (unshared) network namespace:
-// a signed ban is APPLIED, then panic-flush removes the table.
+const (
+	hostAddr  = "10.98.0.1" // where the daemon runs
+	flooder   = "10.98.0.2" // the other three belong to the peer
+	banned    = "10.98.0.3"
+	bystander = "10.98.0.4"
+
+	// smokeFlood has a SYN threshold that a burst exceeds and single
+	// connections do not. A long block_for keeps the slow steps of the test
+	// inside one block.
+	smokeFlood = ", syn_rate: 5, syn_burst: 20, block_for: 60s}\n"
+	floodSize  = 60
+)
+
+// TestServeSmoke runs the real binary against the real kernel: it records a
+// flood without dropping it in audit, applies a signed ban, and after a restart
+// in enforce drops the flood and still has the ban. panic-flush removes the
+// table, and SIGTERM ends the daemon cleanly both times.
 func TestServeSmoke(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "wt-turret")
@@ -25,7 +52,76 @@ func TestServeSmoke(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	cfgPath, sock, key := writeServeConfig(t, dir)
+	base, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMode := func(mode config.FloodMode) {
+		t.Helper()
+		body := string(base) + "flood_guard: {mode: " + string(mode) + smokeFlood
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events := filepath.Join(dir, "state", "flood-events.jsonl")
+	p := newPeer(t)
+	addr := listen(t)
 
+	// 1. audit records the flood and drops nothing.
+	setMode(config.FloodAudit)
+	stop := startDaemon(t, bin, cfgPath, sock)
+	p.floodUntilRecorded(t, addr, events, config.FloodAudit)
+	p.synBurst(t, addr)
+	for _, src := range []string{flooder, banned, bystander} {
+		if err := p.dial(src, addr); err != nil {
+			t.Fatalf("audit dropped %s: %v", src, err)
+		}
+	}
+
+	// 2. A signed ban works.
+	resp := send(t, sock, signedBan(t, key, banned))
+	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
+		t.Fatalf("result = %v (%s), want APPLIED", resp.GetResult(), resp.GetDetail())
+	}
+	p.mustBeDropped(t, banned, addr)
+	doctorBesideDaemon(t)
+	stop()
+
+	// 3. enforce drops the flood, and only that, and the ban is still there.
+	setMode(config.FloodEnforce)
+	stop = startDaemon(t, bin, cfgPath, sock)
+	p.mustBeDropped(t, banned, addr)
+	if err := p.dial(flooder, addr); err != nil {
+		t.Fatalf("dropped before it flooded in enforce: %v", err)
+	}
+	p.floodUntilRecorded(t, addr, events, config.FloodEnforce)
+	p.mustBeDropped(t, flooder, addr)
+	if err := p.dial(bystander, addr); err != nil {
+		t.Fatalf("bystander: %v", err)
+	}
+
+	// 4. panic-flush lifts everything while the daemon runs.
+	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
+		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
+	}
+	if hasTable(t) {
+		t.Fatal("table inet watchtower still present after panic-flush")
+	}
+	for _, src := range []string{flooder, banned} {
+		if err := p.dial(src, addr); err != nil {
+			t.Fatalf("%s after panic-flush: %v", src, err)
+		}
+	}
+
+	// 5. SIGTERM exits 0.
+	stop()
+}
+
+// startDaemon runs the binary until the returned function stops it with SIGTERM
+// and requires exit code 0. It returns once the daemon answers on its socket,
+// which it creates after its table.
+func startDaemon(t *testing.T, bin, cfgPath, sock string) (stop func()) {
+	t.Helper()
 	cmd := exec.Command(bin, "serve", "--config", cfgPath)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -34,44 +130,23 @@ func TestServeSmoke(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
-
-	c := dialRetry(t, sock)
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	req := signedBan(t, key)
-	if err := synapsev1.WriteFrame(c, req); err != nil {
-		t.Fatal(err)
-	}
-	var resp synapsev1.TurretResponse
-	if err := synapsev1.ReadFrame(c, &resp); err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
-		t.Fatalf("result = %v (%s), want APPLIED", resp.GetResult(), resp.GetDetail())
-	}
-
+	_ = dialRetry(t, sock).Close()
 	if !hasTable(t) {
-		t.Fatal("table inet watchtower missing after APPLIED")
+		t.Fatal("table inet watchtower missing while serving")
 	}
-	doctorBesideDaemon(t)
-	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
-		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
-	}
-	if hasTable(t) {
-		t.Fatal("table inet watchtower still present after panic-flush")
-	}
-
-	// SIGTERM shuts down cleanly (exit 0).
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("serve exit: %v", err)
+	return func() {
+		t.Helper()
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not exit on SIGTERM")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("serve exit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("serve did not exit on SIGTERM")
+		}
 	}
 }
 
@@ -91,7 +166,7 @@ func doctorBesideDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tabs) != 1 || tabs[0].Name != "watchtower" {
+	if len(tabs) != 1 || tabs[0].Name != nft.TableName {
 		t.Fatalf("tables after doctor = %v, want only watchtower", tabs)
 	}
 	set, err := c.GetSetByName(tabs[0], "ban4")
@@ -114,9 +189,197 @@ func hasTable(t *testing.T) bool {
 		t.Fatal(err)
 	}
 	for _, tb := range tabs {
-		if tb.Name == "watchtower" {
+		if tb.Name == nft.TableName {
 			return true
 		}
 	}
 	return false
+}
+
+func listen(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", hostAddr+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// peer is a second network namespace, joined to this one by a veth pair.
+type peer struct{ ns netns.NsHandle }
+
+func newPeer(t *testing.T) *peer {
+	t.Helper()
+	p := &peer{}
+	// On a thread of its own: the new namespace must not leak into the test.
+	made := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the runtime discards the thread
+		var err error
+		p.ns, err = netns.New()
+		made <- err
+	}()
+	if err := <-made; err != nil {
+		t.Fatalf("netns.New: %v", err)
+	}
+	t.Cleanup(func() { _ = p.ns.Close() })
+
+	la := netlink.NewLinkAttrs()
+	la.Name = "wtsmoke0"
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: la, PeerName: "wtsmoke1"}); err != nil {
+		t.Fatalf("veth: %v", err)
+	}
+	t.Cleanup(func() {
+		if l, err := netlink.LinkByName("wtsmoke0"); err == nil {
+			_ = netlink.LinkDel(l)
+		}
+	})
+	far, err := netlink.LinkByName("wtsmoke1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetNsFd(far, int(p.ns)); err != nil {
+		t.Fatal(err)
+	}
+	here, err := netlink.NewHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer here.Close()
+	there, err := netlink.NewHandleAt(p.ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer there.Close()
+	setUp(t, here, "wtsmoke0", hostAddr)
+	setUp(t, there, "wtsmoke1", flooder, banned, bystander)
+	waitFor(t, 10*time.Second, "the link", func() bool {
+		return errors.Is(p.dial(flooder, hostAddr+":1"), unix.ECONNREFUSED)
+	})
+	return p
+}
+
+func setUp(t *testing.T, h *netlink.Handle, name string, ips ...string) {
+	t.Helper()
+	l, err := h.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ip := range ips {
+		a := &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP(ip).To4(), Mask: net.CIDRMask(24, 32)}}
+		if err := h.AddrAdd(l, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// in runs f on a thread inside the peer's namespace, which is then discarded.
+func (p *peer) in(f func() error) error {
+	ch := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		if err := netns.Set(p.ns); err != nil {
+			ch <- err
+			return
+		}
+		ch <- f()
+	}()
+	return <-ch
+}
+
+// dial opens and closes one connection from src.
+func (p *peer) dial(src, addr string) error {
+	return p.in(func() error {
+		d := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}}
+		c, err := d.Dial("tcp", addr)
+		if err == nil {
+			_ = c.Close()
+		}
+		return err
+	})
+}
+
+func (p *peer) mustBeDropped(t *testing.T, src, addr string) {
+	t.Helper()
+	err := p.dial(src, addr)
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("connection from %s: err = %v, want a timeout", src, err)
+	}
+}
+
+// synBurst sends floodSize connection attempts from flooder without waiting for
+// answers.
+func (p *peer) synBurst(t *testing.T, addr string) {
+	t.Helper()
+	dst := netip.MustParseAddrPort(addr)
+	err := p.in(func() error {
+		for range floodSize {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			err = unix.Bind(fd, &unix.SockaddrInet4{Addr: netip.MustParseAddr(flooder).As4()})
+			if err == nil {
+				err = unix.Connect(fd, &unix.SockaddrInet4{Addr: dst.Addr().As4(), Port: int(dst.Port())})
+			}
+			_ = unix.Close(fd)
+			if err != nil && !errors.Is(err, unix.EINPROGRESS) {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// floodUntilRecorded floods until the daemon has written an offender_started
+// event for flooder in the given mode.
+func (p *peer) floodUntilRecorded(t *testing.T, addr, events string, mode config.FloodMode) {
+	t.Helper()
+	waitFor(t, 15*time.Second, "an offender_started event in "+string(mode), func() bool {
+		p.synBurst(t, addr)
+		return recorded(t, events, mode)
+	})
+}
+
+func recorded(t *testing.T, path string, mode config.FloodMode) bool {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		t.Fatal(err)
+	}
+	found := false
+	for line := range bytes.Lines(b) {
+		if !bytes.HasSuffix(line, []byte("\n")) {
+			break // still being written
+		}
+		var e flood.Event
+		if err := json.Unmarshal(line, &e); err != nil {
+			t.Fatalf("event %q: %v", line, err)
+		}
+		if e.Source != netip.MustParseAddr(flooder) {
+			t.Fatalf("unexpected source: %+v", e)
+		}
+		found = found || (e.Kind == flood.KindStarted && e.Meter == nft.MeterSYN && e.Mode == mode)
+	}
+	return found
 }

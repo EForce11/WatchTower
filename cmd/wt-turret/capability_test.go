@@ -15,12 +15,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -95,6 +97,9 @@ func TestServeObserveOnly(t *testing.T) {
 		t.Fatalf("resp = %v\n%s", resp, logs)
 	}
 	assertWarns(t, logs, "observe-only", reason)
+	// A table from an earlier run is still there and still drops.
+	assertWarns(t, logs, "observe-only", "an earlier run")
+	assertWarns(t, logs, "observe-only", "panic-flush")
 	assertWarns(t, logs, "flood guard forced off", reason)
 }
 
@@ -180,35 +185,52 @@ func assertWarns(t *testing.T, logs, what, reason string) {
 	t.Fatalf("no warning with %q and %q in:\n%s", what, reason, logs)
 }
 
+// syncBuffer is a log destination that can be read while the daemon runs.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // serveOnce runs "serve" in this process, sends one signed ban, stops the
 // daemon with SIGTERM and returns the response and everything it logged.
 func serveOnce(t *testing.T) (resp *synapsev1.TurretResponse, logs string) {
+	t.Helper()
+	return serveUntil(t, t.TempDir(), func(string) bool { return true })
+}
+
+// serveUntil is serveOnce in dir, but stops the daemon only when done, which
+// gets the log so far, returns true.
+func serveUntil(t *testing.T, dir string, done func(logs string) bool) (resp *synapsev1.TurretResponse, logs string) {
 	t.Helper()
 	// Keeps a SIGTERM that arrives after serve returned from killing the test.
 	guard := make(chan os.Signal, 1)
 	signal.Notify(guard, syscall.SIGTERM)
 	defer signal.Stop(guard)
 
-	cfgPath, sock, key := writeServeConfig(t, t.TempDir())
-	var stderr bytes.Buffer
-	done := make(chan int, 1)
-	go func() { done <- run([]string{"serve", "--config", cfgPath}, &stderr, &stderr) }()
+	cfgPath, sock, key := writeServeConfig(t, dir)
+	var stderr syncBuffer
+	exited := make(chan int, 1)
+	go func() { exited <- run([]string{"serve", "--config", cfgPath}, &stderr, &stderr) }()
 
-	c := dialRetry(t, sock)
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := synapsev1.WriteFrame(c, signedBan(t, key)); err != nil {
-		t.Fatal(err)
-	}
-	resp = &synapsev1.TurretResponse{}
-	if err := synapsev1.ReadFrame(c, resp); err != nil {
-		t.Fatal(err)
-	}
+	resp = send(t, sock, signedBan(t, key, "203.0.113.9"))
+	waitFor(t, 5*time.Second, "the daemon to get there", func() bool { return done(stderr.String()) })
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case code := <-done:
+	case code := <-exited:
 		if code != 0 {
 			t.Fatalf("serve exit code %d\n%s", code, stderr.String())
 		}
@@ -218,23 +240,48 @@ func serveOnce(t *testing.T) (resp *synapsev1.TurretResponse, logs string) {
 	return resp, stderr.String()
 }
 
+// send delivers one request to the daemon and returns its answer.
+func send(t *testing.T, sock string, req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
+	t.Helper()
+	c := dialRetry(t, sock)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := synapsev1.WriteFrame(c, req); err != nil {
+		t.Fatal(err)
+	}
+	resp := &synapsev1.TurretResponse{}
+	if err := synapsev1.ReadFrame(c, resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func waitFor(t *testing.T, d time.Duration, what string, f func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(d); !f(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
 // ownGroup names the test process's group, which it may always chown to.
 func ownGroup(t *testing.T) string {
 	t.Helper()
 	g, err := user.LookupGroupId(strconv.Itoa(os.Getgid()))
 	if err != nil {
-		t.Fatal(err)
+		testenv.Skip(t, "the gid has no group name: "+err.Error())
 	}
 	return g.Name
 }
 
-// signedBan is a short automation-signed BAN_TEMP for the smoke agent.
-func signedBan(t *testing.T, key ed25519.PrivateKey) *synapsev1.TurretRequest {
+// signedBan is an automation-signed BAN_TEMP of target for the smoke agent.
+func signedBan(t *testing.T, key ed25519.PrivateKey, target string) *synapsev1.TurretRequest {
 	t.Helper()
 	now := time.Now().Unix()
 	payload, err := proto.Marshal(&synapsev1.CommandPayload{
 		CommandId: "smoke-1", AgentId: "smoke", IssuedAt: now, ExpiresAt: now + 60,
-		Action: synapsev1.Action_ACTION_BAN_TEMP, Target: "203.0.113.9", TtlSeconds: 60,
+		Action: synapsev1.Action_ACTION_BAN_TEMP, Target: target, TtlSeconds: 600,
 	})
 	if err != nil {
 		t.Fatal(err)
