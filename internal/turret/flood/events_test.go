@@ -275,6 +275,59 @@ func TestJSONLSinkShortWriteLeavesNoFragment(t *testing.T) {
 	}
 }
 
+// A file that someone else shrank is shorter than the tracked size. Removing a
+// failed write must not fill the difference with NUL bytes.
+func TestJSONLSinkDiscardNeverExtends(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	s := newSink(t, path, DefaultMaxEventFile)
+	write(t, s, 0)
+	write(t, s, 1)
+	if err := os.Truncate(path, lineLen(t)); err != nil {
+		t.Fatal(err)
+	}
+	// What Write does after a short write, such as on a full disk.
+	n, err := s.f.WriteString(`{"time":"2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.discard([]byte(`{"time":"2`)[:n])
+	if got := size(t, path); got != lineLen(t) || s.size != got {
+		t.Fatalf("file %d bytes, tracked %d, want %d", got, s.size, lineLen(t))
+	}
+	write(t, s, 2)
+	if got := readEvents(t, path); len(got) != 2 || got[0] != testEvent(0) || got[1] != testEvent(2) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// Shrinking can also cut a line in half: the next event starts on a new one.
+func TestJSONLSinkDiscardAfterCutLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	s := newSink(t, path, DefaultMaxEventFile)
+	write(t, s, 0)
+	if err := os.Truncate(path, lineLen(t)-5); err != nil {
+		t.Fatal(err)
+	}
+	restore := limitFileSize(t, lineLen(t)+10)
+	err := s.Write(testEvent(1))
+	restore()
+	if err == nil {
+		t.Fatal("want a write error")
+	}
+	write(t, s, 2)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 2 || int64(len(lines[0])) != lineLen(t)-5 || !json.Valid([]byte(lines[1])) {
+		t.Fatalf("lines %q", lines)
+	}
+	if s.size != int64(len(raw)) {
+		t.Fatalf("tracked size %d, file %d", s.size, len(raw))
+	}
+}
+
 // A sealed memfd cannot be truncated, so the fragment has to stay.
 func TestJSONLSinkTerminatesFragmentItCannotRemove(t *testing.T) {
 	s := newSink(t, filepath.Join(t.TempDir(), "ev.jsonl"), DefaultMaxEventFile)
