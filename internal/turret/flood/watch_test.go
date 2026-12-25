@@ -196,7 +196,7 @@ func TestWatcherLogLimit(t *testing.T) {
 			switch {
 			case strings.Contains(l, "source="):
 				individual++
-			case strings.Contains(l, "suppressed="):
+			case strings.Contains(l, "suppressed_"):
 				summary++
 			}
 		}
@@ -212,15 +212,34 @@ func TestWatcherLogLimit(t *testing.T) {
 	lines()
 
 	f.poll(t, manyOffenders(maxLoggedPerPoll+7)...)
-	if !strings.Contains(f.logs.String(), "suppressed=7") {
+	if !strings.Contains(f.logs.String(), "suppressed_started=7 suppressed_ended=0") {
 		t.Fatalf("missing suppressed count:\n%s", f.logs)
 	}
 	if i, s := lines(); i != maxLoggedPerPoll || s != 1 {
 		t.Fatalf("over the limit: %d individual, %d summary", i, s)
 	}
 	f.poll(t) // ended events are limited too
+	if !strings.Contains(f.logs.String(), "suppressed_started=0 suppressed_ended=7") {
+		t.Fatalf("missing suppressed count:\n%s", f.logs)
+	}
 	if i, s := lines(); i != maxLoggedPerPoll || s != 1 {
 		t.Fatalf("expiry: %d individual, %d summary", i, s)
+	}
+}
+
+func TestWatcherExpiriesDoNotHideNewOffenders(t *testing.T) {
+	f := newFixture()
+	all := manyOffenders(maxLoggedPerPoll + 5)
+	f.poll(t, all[:maxLoggedPerPoll]...)
+	f.logs.Reset()
+
+	f.poll(t, all[maxLoggedPerPoll:]...)
+	out := f.logs.String()
+	if n := strings.Count(out, "msg=\"flood guard: offender_started\""); n != 5 {
+		t.Fatalf("%d new offenders logged, want 5:\n%s", n, out)
+	}
+	if !strings.Contains(out, "suppressed_started=0 suppressed_ended=5") {
+		t.Fatalf("summary:\n%s", out)
 	}
 }
 
