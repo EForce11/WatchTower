@@ -4,71 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/nftables"
-	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
-
-const chainName = "input"
-
-type setSpec struct {
-	name     string
-	v6       bool
-	interval bool
-	timeout  bool
-}
-
-// Spec §3.4.2, in definition order.
-var setSpecs = []setSpec{
-	{"ban4", false, true, true},
-	{"ban6", true, true, true},
-	{"perm4", false, true, false},
-	{"perm6", true, true, false},
-	{"ratelim4", false, false, true},
-	{"ratelim6", true, false, true},
-	{"allow4", false, true, false},
-	{"allow6", true, true, false},
-}
-
-type ruleSpec struct {
-	set     string
-	v6      bool
-	verdict expr.VerdictKind
-	limit   bool
-}
-
-// Spec §3.4.2 rule order: allow wins, then perm, ban, ratelimit.
-var ruleSpecs = []ruleSpec{
-	{"allow4", false, expr.VerdictAccept, false},
-	{"allow6", true, expr.VerdictAccept, false},
-	{"perm4", false, expr.VerdictDrop, false},
-	{"perm6", true, expr.VerdictDrop, false},
-	{"ban4", false, expr.VerdictDrop, false},
-	{"ban6", true, expr.VerdictDrop, false},
-	{"ratelim4", false, expr.VerdictDrop, true},
-	{"ratelim6", true, expr.VerdictDrop, true},
-}
-
-func keyType(v6 bool) nftables.SetDatatype {
-	if v6 {
-		return nftables.TypeIP6Addr
-	}
-	return nftables.TypeIPAddr
-}
-
-func setName(base string, v6 bool) string {
-	if v6 {
-		return base + "6"
-	}
-	return base + "4"
-}
 
 // expiryMargin is added to every kernel element timeout. While Turret runs,
 // the expiry timer (see schedule) rewrites a set at the earliest record
@@ -82,16 +25,21 @@ const expiryMargin = 5 * time.Second
 const expiryRetry = time.Second
 
 type nftFW struct {
-	mu     sync.Mutex // serializes read-modify-write sequences; guards all fields
+	layout layout // immutable, like now
 	now    func() time.Time
+
+	mu     sync.Mutex            // serializes read-modify-write sequences; guards the fields below
 	recs   map[string]*recordSet // set name -> requested entries; nil until loaded
 	timer  *time.Timer           // fires at the earliest record deadline; nil if none
 	closed bool
 }
 
-// NewNFT returns the nftables-backed Firewall. It verifies that the kernel
-// accepts nftables netlink requests.
-func NewNFT() (Firewall, error) {
+// NewNFT returns the nftables-backed Firewall whose Ensure installs the layout
+// for p. It verifies that the kernel accepts nftables netlink requests.
+func NewNFT(p FloodPolicy) (Firewall, error) {
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
 	c, err := nftables.New()
 	if err != nil {
 		return nil, fmt.Errorf("nft: open netlink: %w", err)
@@ -99,7 +47,7 @@ func NewNFT() (Firewall, error) {
 	if _, err := c.ListTablesOfFamily(nftables.TableFamilyINet); err != nil {
 		return nil, fmt.Errorf("nft: nftables unavailable: %w", err)
 	}
-	return &nftFW{now: time.Now}, nil
+	return &nftFW{layout: newLayout(p), now: time.Now}, nil
 }
 
 func ourTable() *nftables.Table {
@@ -134,7 +82,7 @@ func (f *nftFW) Ensure() error {
 		return err
 	}
 	if t != nil {
-		ok, err := layoutMatches(c, t)
+		ok, err := f.layout.matches(c, t)
 		if err != nil {
 			return err
 		}
@@ -148,153 +96,22 @@ func (f *nftFW) Ensure() error {
 		}
 		c.DelTable(t) // same transaction as the re-create below
 	}
-	buildLayout(c)
+	f.layout.build(c)
 	if err := c.Flush(); err != nil {
 		f.recs = nil
-		return err
+		return f.layout.explain(err)
 	}
-	f.recs = map[string]*recordSet{}
-	for _, sp := range setSpecs {
-		f.recs[sp.name] = &recordSet{}
-	}
+	f.recs = emptyRecords()
 	f.schedule()
 	return nil
 }
 
-func buildLayout(c *nftables.Conn) {
-	tab := c.AddTable(ourTable())
-	sets := make(map[string]*nftables.Set, len(setSpecs))
-	for _, s := range setSpecs {
-		set := &nftables.Set{
-			Table:      tab,
-			Name:       s.name,
-			KeyType:    keyType(s.v6),
-			Interval:   s.interval,
-			HasTimeout: s.timeout,
-		}
-		// Elements are added later; AddSet only fails on anonymous sets.
-		_ = c.AddSet(set, nil)
-		sets[s.name] = set
+func emptyRecords() map[string]*recordSet {
+	recs := make(map[string]*recordSet, len(recordSets))
+	for _, sp := range recordSets {
+		recs[sp.name] = &recordSet{}
 	}
-	policy := nftables.ChainPolicyAccept
-	ch := c.AddChain(&nftables.Chain{
-		Name:     chainName,
-		Table:    tab,
-		Type:     nftables.ChainTypeFilter,
-		Hooknum:  nftables.ChainHookInput,
-		Priority: nftables.ChainPriorityRef(-10),
-		Policy:   &policy,
-	})
-	for _, r := range ruleSpecs {
-		c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: ruleExprs(r, sets[r.set])})
-	}
-}
-
-func ruleExprs(r ruleSpec, set *nftables.Set) []expr.Any {
-	proto, off, n := byte(unix.NFPROTO_IPV4), uint32(12), uint32(4) // ip saddr
-	if r.v6 {
-		proto, off, n = unix.NFPROTO_IPV6, 8, 16 // ip6 saddr
-	}
-	e := []expr.Any{
-		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
-		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: off, Len: n},
-		&expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID},
-	}
-	if r.limit {
-		// NOTE: one shared token bucket for ALL addresses in the ratelim set
-		// (aggregate, not per-source), exactly as spec 3.4.2 (R10).
-		e = append(e, &expr.Limit{Type: expr.LimitTypePkts, Rate: 2, Unit: expr.LimitTimeSecond, Burst: 4, Over: true})
-	}
-	return append(e, &expr.Verdict{Kind: r.verdict})
-}
-
-// layoutMatches reports whether the existing table has exactly the spec
-// layout: 8 sets with the right key type and flags, one input chain with the
-// right hook/priority/policy, and the 8 rules in order.
-func layoutMatches(c *nftables.Conn, t *nftables.Table) (bool, error) {
-	if ok, err := setsMatch(c, t); !ok || err != nil {
-		return false, err
-	}
-	ch, err := ourChain(c)
-	if ch == nil || err != nil {
-		return false, err
-	}
-	rules, err := c.GetRules(t, ch)
-	if err != nil || len(rules) != len(ruleSpecs) {
-		return false, err
-	}
-	for i, r := range rules {
-		if !ruleMatches(r, ruleSpecs[i]) {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-func setsMatch(c *nftables.Conn, t *nftables.Table) (bool, error) {
-	sets, err := c.GetSets(t)
-	if err != nil || len(sets) != len(setSpecs) {
-		return false, err
-	}
-	byName := make(map[string]*nftables.Set, len(sets))
-	for _, s := range sets {
-		byName[s.Name] = s
-	}
-	for _, w := range setSpecs {
-		s := byName[w.name]
-		if s == nil || s.KeyType.Name != keyType(w.v6).Name || s.Interval != w.interval ||
-			s.HasTimeout != w.timeout || s.IsMap || s.Anonymous {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// ourChain returns the single, correctly configured input chain, or nil.
-func ourChain(c *nftables.Conn) (*nftables.Chain, error) {
-	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
-	if err != nil {
-		return nil, err
-	}
-	var ours []*nftables.Chain
-	for _, ch := range chains {
-		if ch.Table != nil && ch.Table.Name == TableName {
-			ours = append(ours, ch)
-		}
-	}
-	if len(ours) != 1 {
-		return nil, nil
-	}
-	ch := ours[0]
-	if ch.Name != chainName || ch.Type != nftables.ChainTypeFilter ||
-		ch.Hooknum == nil || *ch.Hooknum != *nftables.ChainHookInput ||
-		ch.Priority == nil || *ch.Priority != -10 ||
-		ch.Policy == nil || *ch.Policy != nftables.ChainPolicyAccept {
-		return nil, nil
-	}
-	return ch, nil
-}
-
-// ruleMatches compares the kernel's expression list with the one we would
-// install (set IDs are per-transaction and ignored), so any tampering such as
-// a daddr match or a changed limit triggers a recreate.
-func ruleMatches(r *nftables.Rule, w ruleSpec) bool {
-	want := ruleExprs(w, &nftables.Set{Name: w.set})
-	return reflect.DeepEqual(stripIDs(r.Exprs), stripIDs(want))
-}
-
-func stripIDs(in []expr.Any) []expr.Any {
-	out := make([]expr.Any, len(in))
-	for i, e := range in {
-		if l, ok := e.(*expr.Lookup); ok {
-			cp := *l
-			cp.SetID = 0
-			e = &cp
-		}
-		out[i] = e
-	}
-	return out
+	return recs
 }
 
 // ---- Flush ---------------------------------------------------------------
@@ -350,10 +167,7 @@ func (f *nftFW) set(c *nftables.Conn, t *nftables.Table, name string) (*nftables
 func (f *nftFW) load(c *nftables.Conn, t *nftables.Table) error {
 	recs := map[string]*recordSet{}
 	now := f.now()
-	for _, sp := range setSpecs {
-		if strings.HasPrefix(sp.name, "allow") {
-			continue
-		}
+	for _, sp := range recordSets {
 		s, err := f.set(c, t, sp.name)
 		if err != nil {
 			return err
@@ -472,21 +286,13 @@ func (f *nftFW) Replace(entries []Entry) error {
 	if t == nil {
 		return errors.New("nft: table watchtower missing (was Ensure called?)")
 	}
-	recs := map[string]*recordSet{}
-	for _, sp := range setSpecs {
-		if !strings.HasPrefix(sp.name, "allow") {
-			recs[sp.name] = &recordSet{}
-		}
-	}
+	recs := emptyRecords()
 	for _, e := range es {
 		recs[setName(baseName(e.Kind), e.Prefix.Addr().Is6())].add(prefixSpan(e.Prefix), e.Deadline)
 	}
 	old := f.recs
 	f.recs = recs
-	for _, sp := range setSpecs {
-		if strings.HasPrefix(sp.name, "allow") {
-			continue
-		}
+	for _, sp := range recordSets {
 		if err := f.queueRewrite(c, t, sp.name); err != nil {
 			f.recs = old
 			return err
@@ -636,6 +442,42 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 	return c.Flush()
 }
 
+// ---- offenders -----------------------------------------------------------
+
+// Offenders does not take f.mu: it reads only kernel state, and listing large
+// sets once a second must not hold up a ban.
+func (f *nftFW) Offenders() ([]Offender, error) {
+	c, err := nftables.New()
+	if err != nil {
+		return nil, err
+	}
+	var out []Offender
+	for _, m := range offenderSets {
+		for _, v6 := range []bool{false, true} {
+			name := setName(m.set, v6)
+			if !f.layout.hasSet(name) {
+				continue // Flood Guard is off
+			}
+			now := f.now() // before the listing, so Expires is never too late
+			el, err := c.GetSetElements(&nftables.Set{Table: ourTable(), Name: name})
+			if err != nil {
+				return nil, fmt.Errorf("nft: list %s: %w (was Ensure called?)", name, err)
+			}
+			for i := range el {
+				a, ok := netip.AddrFromSlice(el[i].Key)
+				if !ok {
+					return nil, fmt.Errorf("nft: list %s: malformed key", name)
+				}
+				if el[i].Expires <= 0 {
+					continue // expired, not collected yet
+				}
+				out = append(out, Offender{Meter: m.meter, Addr: a.Unmap(), Expires: now.Add(el[i].Expires)})
+			}
+		}
+	}
+	return out, nil
+}
+
 // ---- expiry ----------------------------------------------------------------
 
 // Close stops the expiry timer. Elements already in the kernel keep their
@@ -704,7 +546,7 @@ func (f *nftFW) expire() {
 func (f *nftFW) rewriteExpired() error {
 	now := f.now()
 	var due []string
-	for _, sp := range setSpecs {
+	for _, sp := range recordSets {
 		rs := f.recs[sp.name]
 		if !sp.timeout || rs == nil {
 			continue

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 )
@@ -70,9 +71,12 @@ func validateEntries(entries []Entry, now time.Time) ([]Entry, error) {
 
 // Firewall is the enforcement surface the Turret engine drives.
 type Firewall interface {
-	// Ensure creates table/sets/chain if missing and keeps the contents of an
-	// existing, correctly laid out table. A table whose layout differs from
-	// the spec is deleted and recreated empty.
+	// Ensure creates the table if missing and keeps the contents of an
+	// existing one that has exactly the layout for the current policy. Any
+	// other table (tampered with, from another version, or built for another
+	// policy) is replaced by an empty one in the same transaction; the caller
+	// restores the bans with Replace. If the kernel rejects a metering rule the
+	// error wraps ErrUnsupported and the existing table is left as it was.
 	Ensure() error
 	// SetAllow atomically replaces the allow4/allow6 contents.
 	SetAllow(p []netip.Prefix) error
@@ -87,6 +91,9 @@ type Firewall interface {
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
 	// missing entry is not an error.
 	Remove(p netip.Prefix) error
+	// Offenders lists the sources currently held in the Flood Guard offenders
+	// sets, without expired ones. It is empty when the Flood Guard is off.
+	Offenders() ([]Offender, error)
 	// Flush deletes table inet watchtower. A missing table is not an error.
 	Flush() error
 	// Close releases background resources (the expiry timer). The table and
@@ -156,13 +163,14 @@ type Call struct {
 // the latest deadline of any entry covering it, and Remove deletes exactly
 // the given prefix.
 type Fake struct {
-	mu       sync.Mutex
-	now      func() time.Time
-	state    map[Kind]*recordSet
-	allow    []netip.Prefix
-	calls    []Call
-	failNext error
-	hook     func(Call)
+	mu        sync.Mutex
+	now       func() time.Time
+	state     map[Kind]*recordSet
+	allow     []netip.Prefix
+	offenders []Offender
+	calls     []Call
+	failNext  error
+	hook      func(Call)
 }
 
 var _ Firewall = (*Fake)(nil)
@@ -358,7 +366,28 @@ func (f *Fake) Remove(p netip.Prefix) error {
 	return nil
 }
 
-// Flush clears all state, including the allow list.
+// SetOffenders replaces what Offenders reports, until each entry expires.
+func (f *Fake) SetOffenders(o []Offender) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.offenders = slices.Clone(o)
+	for i := range f.offenders {
+		f.offenders[i].Addr = f.offenders[i].Addr.Unmap()
+	}
+}
+
+// Offenders returns the unexpired entries given to SetOffenders.
+func (f *Fake) Offenders() ([]Offender, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.begin(Call{Op: "Offenders"}); err != nil {
+		return nil, err
+	}
+	now := f.now()
+	return slices.DeleteFunc(slices.Clone(f.offenders), func(o Offender) bool { return !o.Expires.After(now) }), nil
+}
+
+// Flush clears all state, including the allow list and the offenders.
 func (f *Fake) Flush() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -367,6 +396,7 @@ func (f *Fake) Flush() error {
 	}
 	f.state = map[Kind]*recordSet{}
 	f.allow = nil
+	f.offenders = nil
 	return nil
 }
 

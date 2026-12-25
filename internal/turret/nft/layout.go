@@ -1,0 +1,403 @@
+package nft
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/config"
+)
+
+// chainPriority runs before the default filter chains (priority 0).
+const chainPriority = -10
+
+// chainSpecs are the two base chains; both carry the same rule list.
+var chainSpecs = []struct {
+	name string
+	hook *nftables.ChainHook
+}{
+	{"input", nftables.ChainHookInput},
+	{"forward", nftables.ChainHookForward}, // DNAT-ed container traffic never reaches input
+}
+
+const (
+	meterTimeout   = time.Minute // idle time after which a source's bucket is dropped
+	dynamicSetSize = 65535       // bounds kernel memory; a full set fails open
+)
+
+type setSpec struct {
+	name           string
+	v6             bool
+	interval       bool
+	timeout        bool
+	dynamic        bool
+	defaultTimeout time.Duration // of elements added by packets
+	size           uint32
+}
+
+// recordSets hold what Turret was asked to enforce. They are the only sets
+// that are imported, rewritten and expired from userspace.
+var recordSets = []setSpec{
+	{name: "ban4", interval: true, timeout: true},
+	{name: "ban6", v6: true, interval: true, timeout: true},
+	{name: "perm4", interval: true},
+	{name: "perm6", v6: true, interval: true},
+	{name: "ratelim4", timeout: true},
+	{name: "ratelim6", v6: true, timeout: true},
+}
+
+// Features the kernel may lack, as named in ErrUnsupported errors.
+const (
+	featureRateLimit = "per-source rate limit (dynamic set with limit)"
+	featureSYN       = "flood guard SYN meter (dynamic set with limit, ct state)"
+	featurePkt       = "flood guard packet meter (dynamic set with limit, ct state)"
+	featureConn      = "flood guard connection meter (dynamic set with ct count)"
+)
+
+type ruleSpec struct {
+	feature string // "" for rules every nf_tables kernel accepts
+	exprs   []expr.Any
+}
+
+// layout is the complete content of the table except set elements.
+type layout struct {
+	sets  []setSpec
+	rules []ruleSpec // of every chain, in order
+}
+
+// newLayout returns the layout of docs/architecture.md §3.4.2 for p.
+func newLayout(p FloodPolicy) layout {
+	var l layout
+	l.sets = append(l.sets, recordSets...)
+	for _, v6 := range []bool{false, true} {
+		l.sets = append(l.sets,
+			setSpec{name: setName("allow", v6), v6: v6, interval: true},
+			dynamicSet("rlmeter", v6, meterTimeout))
+	}
+	// Allow wins over everything: nothing may be metered or dropped before it.
+	for _, r := range []struct {
+		set     string
+		verdict expr.VerdictKind
+	}{{"allow", expr.VerdictAccept}, {"perm", expr.VerdictDrop}, {"ban", expr.VerdictDrop}} {
+		for _, v6 := range []bool{false, true} {
+			l.add("", saddr(v6), lookup(r.set, v6), verdict(r.verdict))
+		}
+	}
+	for _, v6 := range []bool{false, true} {
+		l.add(featureRateLimit, saddr(v6), lookup("ratelim", v6),
+			update("rlmeter", v6, limitOver(2, 4)), verdict(expr.VerdictDrop))
+	}
+	if p.Mode == config.FloodOff {
+		return l
+	}
+	for _, v6 := range []bool{false, true} {
+		l.addFloodGuard(p, v6)
+	}
+	return l
+}
+
+// addFloodGuard adds the meters and, in enforce mode only, the drops for one
+// address family. The meters come first and carry no verdict, so they also see
+// the packets of a blocked source: its block lasts as long as the flood plus
+// BlockFor, and no longer.
+func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
+	l.sets = append(l.sets,
+		dynamicSet("fgsyn", v6, meterTimeout),
+		dynamicSet("fgpkt", v6, meterTimeout),
+		dynamicSet("fgconn", v6, 0), // the kernel rejects ct count in a set with timeouts
+		dynamicSet("offsyn", v6, p.BlockFor),
+		dynamicSet("offpkt", v6, p.BlockFor),
+		dynamicSet("offconn", v6, p.BlockFor))
+
+	isNew := ctState(expr.CtStateBitNEW, expr.CmpOpNeq)
+	unestablished := ctState(expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED, expr.CmpOpEq)
+	// A meter breaks off the rule unless the source is over its limit.
+	l.add(featureSYN, tcpSYN(), isNew, saddr(v6),
+		update("fgsyn", v6, limitOver(p.SynRate, p.SynBurst)), update("offsyn", v6))
+	l.add(featurePkt, unestablished, saddr(v6),
+		update("fgpkt", v6, limitOver(p.PktRate, p.PktBurst)), update("offpkt", v6))
+	l.add(featureConn, isNew, saddr(v6),
+		dynset(unix.NFT_DYNSET_OP_ADD, "fgconn", v6, &expr.Connlimit{Count: p.ConnLimit, Flags: expr.NFT_CONNLIMIT_F_INV}),
+		update("offconn", v6))
+
+	if p.Mode != config.FloodEnforce {
+		return
+	}
+	for _, m := range offenderSets {
+		l.add("", saddr(v6), lookup(m.set, v6), verdict(expr.VerdictDrop))
+	}
+}
+
+// offenderSets maps each meter to the base name of its offenders sets.
+var offenderSets = []struct {
+	meter Meter
+	set   string
+}{{MeterSYN, "offsyn"}, {MeterPkt, "offpkt"}, {MeterConn, "offconn"}}
+
+func dynamicSet(base string, v6 bool, timeout time.Duration) setSpec {
+	return setSpec{
+		name: setName(base, v6), v6: v6, dynamic: true, size: dynamicSetSize,
+		timeout: timeout != 0, defaultTimeout: timeout,
+	}
+}
+
+func keyType(v6 bool) nftables.SetDatatype {
+	if v6 {
+		return nftables.TypeIP6Addr
+	}
+	return nftables.TypeIPAddr
+}
+
+func setName(base string, v6 bool) string {
+	if v6 {
+		return base + "6"
+	}
+	return base + "4"
+}
+
+// ---- rule parts -------------------------------------------------------------
+//
+// Every part works on register 1. The expressions are exactly what the kernel
+// returns for the installed rule, which is what layout.matches relies on.
+
+func (l *layout) add(feature string, parts ...[]expr.Any) {
+	r := ruleSpec{feature: feature}
+	for _, p := range parts {
+		r.exprs = append(r.exprs, p...)
+	}
+	l.rules = append(l.rules, r)
+}
+
+// saddr matches the address family and loads the source address, which stays
+// in the register for the parts after it.
+func saddr(v6 bool) []expr.Any {
+	proto, off, n := byte(unix.NFPROTO_IPV4), uint32(12), uint32(4) // ip saddr
+	if v6 {
+		proto, off, n = unix.NFPROTO_IPV6, 8, 16 // ip6 saddr
+	}
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: off, Len: n},
+	}
+}
+
+func lookup(base string, v6 bool) []expr.Any {
+	return []expr.Any{&expr.Lookup{SourceRegister: 1, SetName: setName(base, v6)}}
+}
+
+func verdict(k expr.VerdictKind) []expr.Any { return []expr.Any{&expr.Verdict{Kind: k}} }
+
+func update(base string, v6 bool, stateful ...expr.Any) []expr.Any {
+	return dynset(unix.NFT_DYNSET_OP_UPDATE, base, v6, stateful...)
+}
+
+// dynset adds the loaded address to a set. With a stateful expression, kept
+// per element, the rule continues only if that expression matches.
+func dynset(op uint32, base string, v6 bool, stateful ...expr.Any) []expr.Any {
+	return []expr.Any{&expr.Dynset{SrcRegKey: 1, SetName: setName(base, v6), Operation: op, Exprs: stateful}}
+}
+
+func limitOver(perSecond, burst uint32) expr.Any {
+	return &expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(perSecond), Unit: expr.LimitTimeSecond, Burst: burst, Over: true}
+}
+
+// tcpSYN is "tcp flags syn": the SYN bit is set, whatever the others are.
+func tcpSYN() []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x02}, Xor: []byte{0}},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte{0}},
+	}
+}
+
+// ctState matches when some (CmpOpNeq) or none (CmpOpEq) of bits is the
+// packet's conntrack state.
+func ctState(bits uint32, op expr.CmpOp) []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(bits), Xor: make([]byte, 4)},
+		&expr.Cmp{Op: op, Register: 1, Data: make([]byte, 4)},
+	}
+}
+
+// ---- install and compare ------------------------------------------------------
+
+// build queues the creation of the whole table on c.
+func (l *layout) build(c *nftables.Conn) {
+	tab := c.AddTable(ourTable())
+	for i := range l.sets {
+		s := &l.sets[i]
+		// Elements are added later; AddSet only fails on anonymous sets.
+		_ = c.AddSet(&nftables.Set{
+			Table:      tab,
+			Name:       s.name,
+			KeyType:    keyType(s.v6),
+			Interval:   s.interval,
+			HasTimeout: s.timeout,
+			Dynamic:    s.dynamic,
+			Timeout:    s.defaultTimeout,
+			Size:       s.size,
+		}, nil)
+	}
+	policy := nftables.ChainPolicyAccept
+	for _, cs := range chainSpecs {
+		ch := c.AddChain(&nftables.Chain{
+			Name:     cs.name,
+			Table:    tab,
+			Type:     nftables.ChainTypeFilter,
+			Hooknum:  cs.hook,
+			Priority: nftables.ChainPriorityRef(chainPriority),
+			Policy:   &policy,
+		})
+		for _, r := range l.rules {
+			c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: r.exprs})
+		}
+	}
+}
+
+func (l *layout) hasSet(name string) bool {
+	return slices.ContainsFunc(l.sets, func(s setSpec) bool { return s.name == name })
+}
+
+// matches reports whether the existing table is exactly this layout: the sets
+// with their types, flags, timeouts and sizes, both chains, and every rule in
+// order with every expression, limits included.
+func (l *layout) matches(c *nftables.Conn, t *nftables.Table) (bool, error) {
+	if ok, err := l.setsMatch(c, t); !ok || err != nil {
+		return false, err
+	}
+	if ok, err := chainsMatch(c); !ok || err != nil {
+		return false, err
+	}
+	for _, cs := range chainSpecs {
+		rules, err := c.GetRules(t, &nftables.Chain{Name: cs.name})
+		if err != nil || len(rules) != len(l.rules) {
+			return false, err
+		}
+		for i, r := range rules {
+			if !reflect.DeepEqual(r.Exprs, l.rules[i].exprs) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (l *layout) setsMatch(c *nftables.Conn, t *nftables.Table) (bool, error) {
+	sets, err := c.GetSets(t)
+	if err != nil || len(sets) != len(l.sets) {
+		return false, err
+	}
+	byName := make(map[string]*nftables.Set, len(sets))
+	for _, s := range sets {
+		byName[s.Name] = s
+	}
+	for i := range l.sets {
+		w := &l.sets[i]
+		s := byName[w.name]
+		if s == nil || s.KeyType.Name != keyType(w.v6).Name || s.IsMap || s.Anonymous ||
+			s.Interval != w.interval || s.HasTimeout != w.timeout || s.Dynamic != w.dynamic ||
+			s.Size != w.size || !sameTimeout(s.Timeout, w.defaultTimeout) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// sameTimeout allows for the kernel rounding a timeout down to its timer
+// resolution (at worst 10 ms, plus the millisecond of the netlink unit).
+func sameTimeout(kernel, want time.Duration) bool {
+	d := want - kernel
+	return d >= 0 && d <= 11*time.Millisecond
+}
+
+// chainsMatch reports whether the table has exactly our base chains.
+func chainsMatch(c *nftables.Conn) (bool, error) {
+	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
+	if err != nil {
+		return false, err
+	}
+	ours := map[string]*nftables.Chain{}
+	for _, ch := range chains {
+		if ch.Table != nil && ch.Table.Name == TableName {
+			ours[ch.Name] = ch
+		}
+	}
+	if len(ours) != len(chainSpecs) {
+		return false, nil
+	}
+	for _, w := range chainSpecs {
+		ch := ours[w.name]
+		if ch == nil || ch.Type != nftables.ChainTypeFilter ||
+			ch.Hooknum == nil || *ch.Hooknum != *w.hook ||
+			ch.Priority == nil || *ch.Priority != chainPriority ||
+			ch.Policy == nil || *ch.Policy != nftables.ChainPolicyAccept {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ---- unsupported features --------------------------------------------------
+
+// explain turns the error of a rejected install into one wrapping
+// ErrUnsupported if the kernel refuses the rules of one feature while it
+// accepts the rest of the layout. The library does not say which message of a
+// transaction failed, so each feature is tried in a transaction of its own
+// that is always aborted: nothing is ever installed.
+func (l *layout) explain(cause error) error {
+	base := layout{sets: l.sets}
+	byFeature := map[string][]ruleSpec{}
+	var features []string
+	for _, r := range l.rules {
+		if r.feature == "" {
+			base.rules = append(base.rules, r)
+			continue
+		}
+		if byFeature[r.feature] == nil {
+			features = append(features, r.feature)
+		}
+		byFeature[r.feature] = append(byFeature[r.feature], r)
+	}
+	if rejected(&base) != nil {
+		return cause
+	}
+	for _, name := range features {
+		if err := rejected(&layout{sets: l.sets, rules: byFeature[name]}); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrUnsupported, name, err)
+		}
+	}
+	return cause
+}
+
+// rejected returns the first thing the kernel objects to when l replaces whatever table
+// there is, without changing anything.
+func rejected(l *layout) error {
+	c, err := nftables.New()
+	if err != nil {
+		return err
+	}
+	c.DelTable(c.AddTable(ourTable())) // adding first makes the delete valid either way
+	l.build(c)
+	// Deleting a set that does not exist fails, which aborts the transaction.
+	c.DelSet(&nftables.Set{Table: ourTable(), Name: "wt_abort"})
+	var joined interface{ Unwrap() []error }
+	if err := c.Flush(); !errors.As(err, &joined) {
+		return err
+	}
+	// One error per refused message, in order; the last one is deliberate.
+	if errs := joined.Unwrap(); len(errs) > 1 {
+		return errs[0]
+	}
+	return nil
+}
