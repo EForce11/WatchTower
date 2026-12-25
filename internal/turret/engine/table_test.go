@@ -200,6 +200,25 @@ func TestCommandsWithMissingTable(t *testing.T) {
 	})
 }
 
+// Another program can put a saved table with the ban in it back between the
+// Remove and a reinstall that fails. Then the ban is not lifted.
+func TestUnbanWhileOldTableComesBack(t *testing.T) {
+	e, _ := tableEnv(t)
+	e.fw.Break(nft.ErrNoTable)
+	e.fw.OnCall(func(c nft.Call) {
+		switch c.Op {
+		case "Verify":
+			e.fw.Break(nft.ErrTableChanged)
+		case "Reinstall":
+			e.fw.FailNext(errors.New("kernel says no"))
+		}
+	})
+	e.expect(e.auto("u", unbanAction, "203.0.113.4", 0), failedRes)
+	if s := e.stateFile(); !strings.Contains(s, "203.0.113.4/32") {
+		t.Fatalf("bans.json lost a ban that is still enforced: %s", s)
+	}
+}
+
 func TestSetProtectedWithMissingTable(t *testing.T) {
 	e, _ := tableEnv(t)
 	e.fw.Break(nft.ErrNoTable)

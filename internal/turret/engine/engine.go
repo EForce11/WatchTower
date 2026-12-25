@@ -871,12 +871,11 @@ func (e *Engine) removeFromFirewall(p netip.Prefix) (off, err error) {
 		return nil, err
 	}
 	restored, terr := e.checkTable()
-	switch {
-	case restored: // from the store
+	if restored { // from the store
 		return nil, nil
-	case terr == nil:
-		return nil, e.d.FW.Remove(p)
-	case errors.Is(err, nft.ErrNoTable):
+	}
+	// Again: another program may have put a table with p in it back by now.
+	if err = e.d.FW.Remove(p); terr != nil && errors.Is(err, nft.ErrNoTable) {
 		return terr, nil
 	}
 	return nil, err
