@@ -460,7 +460,7 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 | `KILL_PROCESS` | ✗ | ✔ |
 | `ISOLATE_HOST` / `RELEASE_HOST` | ✗ | ✔ |
 
-   - **Minimum prefix:** a ban target must be at least a `/16` (IPv4) or a `/32` (IPv6); anything wider is refused.
+   - **Minimum prefix:** a ban target must be at least a `/16` (IPv4) or a `/32` (IPv6); anything wider is refused. `UNBAN` has no such limit: a ban imported from the kernel can be wider.
    - **Overlap rule:** any target that overlaps a protected range is refused, whether it is wider than, equal to or inside that range.
    - **Name-based immunity** (processes, hosts) applies only under fixed system prefixes (`/usr/bin/`, `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/bin/`, `/sbin/`, `/opt/watchtower/`), so a process in a writable path cannot claim immunity by its name.
 3. **`KILL_TEMP_MALWARE` re-verification:** Turret reads `/proc/<pid>/exe` itself, `filepath.Clean` + `EvalSymlinks`, requires a prefix of `/tmp/`, `/var/tmp/` or `/dev/shm/`, computes SHA-256 itself and requires it to be in the **Core-signed** IOC bundle on disk. Any hash in the command is ignored. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
@@ -520,12 +520,13 @@ table inet watchtower {
 - **Bans never shorten.** Every mutation is recorded as (span, absolute deadline) and the affected set is rewritten from a sweep over all records, so overlapping records keep the later deadline and a narrower or shorter ban cannot cut a longer one.
 - `RATE_LIMIT` is **per source**: each address in `ratelim4/6` has its own 2 pps bucket in `rlmeter4/6`.
 - Changes are applied as nftables transactions through `google/nftables` (atomic; no shelling out).
-- **Capacity.** 50 000 separate bans per address family are tested; adding one more then takes a few tenths of a second, because the whole set is rewritten. The limit is the netlink send buffer: 64 MiB for root in the initial user namespace, `2 × net.core.wmem_max` elsewhere (with the usual default about 8 000 IPv4 or 5 500 IPv6 bans). A ban that does not fit returns `FAILED` and changes nothing. At startup, too many bans never stop the daemon: an error log states how many are not enforced, and all of them stay in `bans.json`. Turret tries again every minute and logs when all of them are enforced.
-- **`UNBAN` lifts exactly the given prefix, and `APPLIED` means that this ban no longer blocks it.**
-  - If another ban covers the target, wider or merged by the kernel, nothing changes. The answer is `FAILED` and names that ban, its kind and its expiry, and the prefix to unban instead. For the automation key it is `REFUSED_SAFETY` if a permanent ban covers the target.
+- **Capacity.** 50 000 separate bans per address family are tested; adding one more then takes a few tenths of a second, because the whole set is rewritten. The limit is the netlink send buffer: 64 MiB for root in the initial user namespace, `2 × net.core.wmem_max` elsewhere (with the usual default about 8 000 IPv4 or 5 500 IPv6 bans). A ban that does not fit returns `FAILED` and changes nothing. Bans hidden under a wider one count as well, so everything still fits when the wider one is lifted.
+- **When recorded bans do not fit** (for example after a move to a container with a smaller limit), each set gets its own transaction. A set that is still too large holds the bans that last longest. All bans stay in `bans.json`, and the others are enforced as room appears. An error log states how many are not enforced, and another entry says when all of them are. This never stops the daemon.
+- **`UNBAN` lifts exactly the given prefix, and `APPLIED` means that no recorded ban covers all of it any more.**
+  - If a wider ban covers the target, nothing changes. The answer is `FAILED`, names the widest such ban with its kind and expiry, and says to unban that prefix instead. For the automation key it is `REFUSED_SAFETY` if a permanent ban covers the target.
   - Ranges are never split.
-  - Narrower bans inside an unbanned range stay; the `APPLIED` answer says how many.
-  - While the kernel holds merged ranges because `bans.json` does not fit, an `UNBAN` that cannot be matched to one ban is `FAILED`.
+  - Narrower bans inside an unbanned range stay recorded and have to be unbanned too. The `APPLIED` answer says how many there are, and how many recorded bans do not fit into the firewall.
+  - **Every ban can be lifted:** following these answers with an admin key always leads to `APPLIED`, also when the bans do not fit.
 - **Lost answers.** If the kernel's answer to a change is lost, the change may be in effect. The command is `FAILED`, Turret reads the sets again, and within a minute it makes them match `bans.json`.
 - **Expired bans are removed at most once per second**, together. A ban can therefore last up to a second longer than requested, or about 5 seconds if Turret is not running.
 - **Bans survive a table rebuild.** At startup a table that differs from the wanted layout in any way (older version, changed policy, tampering, `dormant` flag) is replaced in one transaction that carries its bans, rate limits and allow entries over. A set that cannot be read is named in an error log, and so are entries that do not fit into that transaction; the new table is then installed without them. `bans.json` still wins afterwards.

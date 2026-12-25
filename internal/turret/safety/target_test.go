@@ -60,3 +60,16 @@ func TestParsePIDTarget(t *testing.T) {
 		t.Errorf("got %d, %v", n, err)
 	}
 }
+
+func TestParseUnbanTargetHasNoWidthLimit(t *testing.T) {
+	for in, want := range map[string]string{"10.1.2.3/8": "10.0.0.0/8", "2001:db8::/16": "2001::/16", "192.0.2.1": "192.0.2.1/32"} {
+		if got, err := ParseUnbanTarget(in); err != nil || got.String() != want {
+			t.Errorf("%s: %v, %v, want %s", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "x", "10.0.0.0/33", "fe80::1%eth0", "::ffff:10.0.0.0/104"} {
+		if got, err := ParseUnbanTarget(in); err == nil {
+			t.Errorf("%q accepted as %v", in, got)
+		}
+	}
+}

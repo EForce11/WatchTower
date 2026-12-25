@@ -254,6 +254,72 @@ func (rs recordSet) segments(now time.Time) []segment {
 // down a little.
 const deadlineSlack = time.Second + 20*time.Millisecond
 
+// maxSegments returns a bound for the number of segments that rs, or any part
+// of it that is left after removals and expiries, can have. A record adds one
+// segment, or two if it can stand out inside one that ends earlier. Records
+// that are hidden now count too: they show once the ban over them is gone.
+func (rs recordSet) maxSegments(now time.Time) int {
+	todo := make([]segment, 0, len(rs))
+	for sp, deadline := range rs {
+		if live(deadline, now) {
+			todo = append(todo, segment{sp, deadline})
+		}
+	}
+	slices.SortFunc(todo, func(a, b segment) int {
+		if c := a.lo.Compare(b.lo); c != 0 || a.span == b.span {
+			return c
+		}
+		if a.contains(b.span) {
+			return -1
+		}
+		return 1
+	})
+	n := 0
+	around := make([]segment, 0, 8) // records around the current one, each with the earliest deadline up to it
+	for _, r := range todo {
+		for len(around) > 0 && !around[len(around)-1].covers(r.lo) {
+			around = around[:len(around)-1]
+		}
+		n++
+		if len(around) > 0 {
+			outer := around[len(around)-1]
+			if !outer.contains(r.span) || endsBefore(outer.deadline, r.deadline) {
+				n++
+			}
+			if endsBefore(outer.deadline, r.deadline) {
+				r.deadline = outer.deadline
+			}
+		}
+		around = append(around, r)
+	}
+	return n
+}
+
+// endsBefore compares deadlines, zero being never.
+func endsBefore(a, b time.Time) bool { return !a.IsZero() && (b.IsZero() || a.Before(b)) }
+
+// longest returns the live records, the ones that last longest first.
+func (rs recordSet) longest(now time.Time) []segment {
+	out := make([]segment, 0, len(rs))
+	for sp, deadline := range rs {
+		if live(deadline, now) {
+			out = append(out, segment{sp, deadline})
+		}
+	}
+	slices.SortFunc(out, func(a, b segment) int {
+		switch {
+		case endsBefore(b.deadline, a.deadline):
+			return -1
+		case endsBefore(a.deadline, b.deadline):
+			return 1
+		case a.contains(b.span) && a.span != b.span:
+			return -1
+		}
+		return a.lo.Compare(b.lo)
+	})
+	return out
+}
+
 // covered reports whether segs, as returned by segments, block all of sp until
 // the given deadline (zero = forever).
 func covered(segs []segment, sp span, until time.Time) bool {

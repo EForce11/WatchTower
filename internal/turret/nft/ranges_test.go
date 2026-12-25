@@ -110,6 +110,50 @@ func TestSegmentsMatchReference(t *testing.T) {
 	}
 }
 
+func TestMaxSegmentsBoundsEveryPart(t *testing.T) {
+	const seed = 11
+	rnd := rand.New(rand.NewPCG(seed, seed))
+	now := time.Unix(1_700_000_000, 0)
+	addrs := refAddrs(false)
+	for round := range 4000 {
+		rs := recordSet{}
+		for range rnd.IntN(16) {
+			s := prefixSpan(netip.PrefixFrom(addrs[rnd.IntN(refSize)], 32-rnd.IntN(7)).Masked())
+			if round%2 == 1 { // any range, as read from a kernel set
+				i := rnd.IntN(refSize - 1)
+				s = span{lo: addrs[i], hi: addrs[i+1+rnd.IntN(refSize-1-i)]}
+			}
+			var deadline time.Time
+			if m := rnd.IntN(8); m > 0 {
+				deadline = now.Add(time.Duration(m) * time.Minute)
+			}
+			rs.add(s, deadline)
+		}
+		bound := rs.maxSegments(now)
+		for range 20 {
+			part := recordSet{}
+			for s, deadline := range rs {
+				if rnd.IntN(3) > 0 {
+					part[s] = deadline
+				}
+			}
+			at := now.Add(time.Duration(rnd.IntN(4)) * time.Minute)
+			if n := len(part.segments(at)); n > bound {
+				t.Fatalf("seed %d round %d: %d segments, bound %d\n all %v\npart %v", seed, round, n, bound, rs, part)
+			}
+		}
+	}
+	// Exact for what bans usually are, so that no room is wasted.
+	rs := recordSet{}
+	for i := range 32 {
+		rs.add(prefixSpan(netip.PrefixFrom(addrs[2*i], 32)), now.Add(time.Minute))
+	}
+	rs.add(prefixSpan(mp("255.255.255.0/24")), now.Add(time.Hour))
+	if n := rs.maxSegments(now); n != 33 {
+		t.Fatalf("bound = %d for 32 bans hidden under one, want 33", n)
+	}
+}
+
 // assertPrefixes checks that the prefixes of every segment cover exactly it,
 // without overlap.
 func assertPrefixes(t *testing.T, addrs []netip.Addr, segs []segment) {

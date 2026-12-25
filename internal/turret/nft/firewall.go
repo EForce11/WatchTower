@@ -109,17 +109,28 @@ type Firewall interface {
 	// Add inserts p into the set for k. ttl is ignored for KindPerm and must
 	// be positive otherwise. KindRateLimit requires a single address. Adding
 	// a prefix that is already present refreshes it. An error wrapping
-	// ErrTooLarge means there is no room for another entry.
+	// ErrTooLarge means there is no room for another entry. Entries hidden under
+	// a wider one count too, so that removing any entry always fits.
 	Add(k Kind, p netip.Prefix, ttl time.Duration) error
 	// Replace makes entries the complete content of the ban, perm and
-	// ratelimit sets (expired entries are skipped) in one transaction; the
-	// allow sets are untouched. The table must exist (Ensure). An error
-	// wrapping ErrTooLarge says how many entries are not enforced. Like Add and
-	// Remove it changes nothing if it fails, except with ErrOutcomeUnknown.
+	// ratelimit sets (expired entries are skipped); the allow sets are
+	// untouched. The table must exist (Ensure). It takes one transaction, or one
+	// per set if that is too large. If a set does not fit by itself, the entries
+	// that last longest are enforced and the error wraps ErrTooLarge and says how
+	// many entries are not. All entries are kept, and enforced as others end.
+	// After any other error a set has either its old or its new content.
 	Replace(entries []Entry) error
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
 	// missing entry is not an error. Other bans can still block p: see Overlap.
+	// It never fails for lack of room: what it uncovers and does not fit is left
+	// out, see Unenforced.
 	Remove(p netip.Prefix) error
+	// Unenforced returns how many entries do not fit and are therefore not in
+	// the kernel, or not for as long as they should be.
+	Unenforced() int
+	// OnExpiry sets the function that is called, without any lock, when an
+	// expiry left entries unenforced or could not be carried out.
+	OnExpiry(fn func(error))
 	// Overlap returns the bans that affect p, one for exactly p included.
 	Overlap(p netip.Prefix) (Overlap, error)
 	// Offenders lists the sources currently held in the Flood Guard offenders
@@ -392,6 +403,12 @@ func (f *Fake) Replace(entries []Entry) error {
 	f.merged = false
 	return nil
 }
+
+// Unenforced is always 0: the Fake has no limit.
+func (f *Fake) Unenforced() int { return 0 }
+
+// OnExpiry does nothing: the Fake needs no expiry timer.
+func (f *Fake) OnExpiry(func(error)) {}
 
 // Overlap reports on the current state. Like Imported it is not recorded.
 func (f *Fake) Overlap(p netip.Prefix) (Overlap, error) {
