@@ -6,7 +6,7 @@
   <img src="assets/banner.png" alt="WatchTower XDR Banner" width="100%">
 </p>
 
-  **Self-hosted, explainable detection and response for small Linux server fleets.**
+  **Self-hosted, explainable detection and response for your home servers, IoT devices and cloud hosts.**
 
   <p align="center">
     <a href="https://github.com/EForce11/WatchTower/actions/workflows/ci.yml"><img src="https://github.com/EForce11/WatchTower/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
@@ -22,7 +22,7 @@
 
 ## What is WatchTower XDR?
 
-WatchTower is an **open-source, self-hosted XDR (Extended Detection and Response)** platform for small-to-medium Linux server fleets (VPS, bare metal, hybrid; roughly 1–200 hosts). Agents collect host, application and network telemetry into one normalized event model. Core correlates weak signals **across layers and across hosts** and responds with bounded, reversible actions. Anything destructive needs a human.
+WatchTower is an **open-source, self-hosted XDR (Extended Detection and Response)** platform for homelabs and small fleets: home servers, the IoT devices around them, and the VPSes and containerised services you run in the cloud. Agents collect host, application and network telemetry into one normalized event model. Core correlates weak signals **across layers and across hosts** and responds with bounded, reversible actions. Anything destructive needs a human.
 
 What sets it apart from per-host tools like Fail2Ban:
 
@@ -32,7 +32,7 @@ What sets it apart from per-host tools like Fail2Ban:
 - **Deterministic authority:** a rule-based policy engine decides every action. AI is optional and advisory only.
 - **Bounded risk:** every automated action has a TTL. Destructive actions (kill process, isolate host, permanent ban) need an administrator's signature that Core cannot produce.
 
-> **Status:** Pre-alpha, single maintainer. The architecture was redesigned in **v3.2** (see [docs/architecture.md](docs/architecture.md)), and the code is moving from the `v0.2.0` prototype to that design. See the [Roadmap](#roadmap).
+> **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not, so WatchTower does not protect anything yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.4). See the [Roadmap](#roadmap).
 
 ---
 
@@ -44,18 +44,18 @@ What sets it apart from per-host tools like Fail2Ban:
 │  - log watcher → normalized events  - self-preservation rules    │
 │  - read-only FIM + package verify   - signature & replay checks  │
 │  - process / network telemetry      - nftables table + rollback  │
-│  - local Sigma rules  ── reflex ──► - verified process kill      │
+│  - local Sigma rules                - verified process kill      │
 └──────────────┬───────────────────────────────────────────────────┘
                │ gRPC / mTLS (agent-initiated)
 ┌──────────────▼──────────────── Core host ────────────────────────┐
 │  wt-core                                                         │
 │  - CSR enrollment CA, ingest, heartbeat, command stream          │
 │  - entity correlator + deterministic scoring (tiers T0–T3)       │
-│  - fleet immunity, baselines, CTI feeds                          │
+│  - fleet immunity, agentless device inventory (IoT)              │
 │  - signs reversible network actions only                         │
 │  Web Console · PostgreSQL + TimescaleDB · wt-frontal (opt. AI)   │
 └──────────────┬───────────────────────────────────────────────────┘
-               │ WireGuard
+               │ LAN, Tailscale or WireGuard
 ┌──────────────▼──────────── Administrator ────────────────────────┐
 │  browser console (passkeys) · wt-cli (admin key) · ntfy          │
 └──────────────────────────────────────────────────────────────────┘
@@ -86,21 +86,20 @@ For full architecture details, see [docs/architecture.md](docs/architecture.md).
 - Log file watcher (`fsnotify`), regex pattern matcher and `/proc` metrics collector, with unit tests
 - Integration test suite
 
-The prototype's log watcher and pattern matcher are migrated to the v3.2 design in Phase 2. The regex patterns become Sigma rules, and the log watcher will emit normalized events.
+The prototype's log watcher and pattern matcher are migrated to the new design in Phase 2. The regex patterns become Sigma rules, and the log watcher will emit normalized events.
 
-### 🔲 Planned (v3.2 roadmap)
+### 🔲 Planned
 | Phase | Focus | Target |
 |-------|-------|--------|
-| 0 | Contracts: protobuf schemas, SQL migrations, rule layout | v0.3.0 |
-| 1 | `wt-turret`: safety layer, signed commands, nftables | v0.4.0 |
-| 2 | `wt-sentry`: normalized events, Sigma engine, FIM, reflex arc | v0.5.0 |
-| 3 | `wt-core`: enrollment, correlation, scoring, **fleet immunity**, demo stack | v0.6.0 |
-| 4 | `wt-cli` + human-in-the-loop approvals | v0.7.0 |
-| 5 | **Web Console**: incidents, fleet, bans, approvals, live attack map | v0.8.0 |
-| 6 | Process telemetry: auditd and eBPF collectors | v0.9.0 |
-| 7 | Baselines and anomaly signals | v0.10.0 |
-| 8 | Installer, hardening, production release | v1.0.0 |
-| 9 | Optional AI analyst, CTI feeds, decoys | v1.1+ |
+| 1.5 | Core decides every response; kernel Flood Guard; container traffic covered | v0.5.0 |
+| 2 | `wt-sentry`: normalized events, journald, Sigma engine, FIM, event spool | v0.6.0 |
+| 3 | `wt-core` + simple installation: correlation, scoring, **fleet immunity** (**first usable release**) | v0.7.0 |
+| 4 | `wt-cli`, human-in-the-loop approvals, Tailscale/WireGuard setup, backup | v0.8.0 |
+| 5 | **Web Console**: incidents, hosts, bans, approvals, live attack map | v0.9.0 |
+| 6 | **IoT and other agentless devices**: network sensor, Pi-hole/AdGuard Home, Home Assistant | v0.10.0 |
+| 7 | Process telemetry with auditd | v0.11.0 |
+| 8 | Hardening, production release | v1.0.0 |
+| 9 | Router integrations, Kubernetes, eBPF, baselines, CTI feeds, optional AI analyst | v1.1+ |
 
 ---
 
@@ -196,7 +195,7 @@ WatchTower/
 ├── configs/             # Example configuration files
 ├── test/
 │   └── integration/     # End-to-end integration tests
-├── docs/                # Architecture (v3.2) and archived revisions
+├── docs/                # Architecture (v3.4), CI guide and archived revisions
 └── scripts/             # Developer helper scripts
 ```
 
@@ -217,14 +216,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines, branch namin
 - [x] v0.2.0 prototype: gRPC communication, heartbeat, log watcher
 - [x] Phase 0: Contracts (protobuf schemas, SQL migrations, rule layout) (v0.3.0)
 - [x] Phase 1: `wt-turret` safety-first enforcement (v0.4.0)
-- [ ] Phase 2: `wt-sentry` normalized telemetry and local detection
-- [ ] Phase 3: `wt-core` correlation and fleet immunity
-- [ ] Phase 4: `wt-cli` and human-in-the-loop approvals
-- [ ] Phase 5: Web Console (embedded in `wt-core`, passkey login and approvals)
-- [ ] Phase 6: Process telemetry (auditd, eBPF)
-- [ ] Phase 7: Baselines and anomaly signals
-- [ ] v1.0.0: Production release
-- [ ] v1.1+: Optional AI analyst, CTI feeds, decoys
+- [ ] Phase 1.5: Core-only decisions and kernel Flood Guard (v0.5.0)
+- [ ] Phase 2: `wt-sentry` normalized telemetry and local detection (v0.6.0)
+- [ ] Phase 3: `wt-core` correlation, fleet immunity and installation (v0.7.0)
+- [ ] Phase 4: `wt-cli`, approvals, remote access and backup (v0.8.0)
+- [ ] Phase 5: Web Console (v0.9.0)
+- [ ] Phase 6: IoT and other agentless devices (v0.10.0)
+- [ ] Phase 7: Process telemetry with auditd (v0.11.0)
+- [ ] Phase 8: Hardening and v1.0.0 release
+- [ ] v1.1+: Router integrations, Kubernetes, eBPF, baselines, CTI feeds, optional AI analyst
 
 Details and verification gates for each phase: [docs/architecture.md §7](docs/architecture.md#7-development-roadmap).
 

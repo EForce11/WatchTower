@@ -2,7 +2,7 @@
 
 **Status:** input for the Phase 2 design and plan. This is not a plan: it collects the environment and portability problems found while designing Phase 1.5, so the Phase 2 work can address them deliberately.
 **Date:** 2026-11-27
-**Spec:** `docs/architecture.md` v3.3, §3.3 (Sentry), §3.4.6 (Turret capabilities, for contrast), §7 Phase 2, §9.
+**Spec:** `docs/architecture.md` v3.4, §3.3 (Sentry, including the event spool §3.3.6 and trusted proxies §3.3.7), §4.1 (`via` and `device` contract additions), §3.4.6 (Turret capabilities, for contrast), §7 Phase 2, §9.
 
 ## Context: decisions already taken (v3.3)
 
@@ -35,7 +35,7 @@ Core needs to know what each host is and runs. Sentry collects a snapshot at sta
 |---|---|---|
 | `/var/log/auth.log` does not exist; logs live only in **journald** | Arch, modern Fedora, minimal Debian/Ubuntu without rsyslog | (a) Pure-Go journal file reader. `coreos/go-systemd/sdjournal` needs cgo, so it is excluded. (b) Run `journalctl -o json --follow` as a subprocess; this conflicts with the current "Sentry never spawns tools" rule, so it needs an explicit exception. (c) Require rsyslog. **Decide (Q1).** journald must be a first-class source. |
 | `/var/log/secure` is `root:root 0600` | RHEL/Rocky | The installer adds an ACL or group, or the source is reported as unreadable |
-| Reading the journal needs group `systemd-journal`; `adm` semantics differ per distro | systemd distros, Arch | Per-distro group setup in the installer (Phase 8); `doctor` reports it |
+| Reading the journal needs group `systemd-journal`; `adm` semantics differ per distro | systemd distros, Arch | Per-distro group setup in the installer (Phase 3); `doctor` reports it |
 | Docker container logs (`/var/lib/docker/containers/*/*-json.log`) are root-only | Docker hosts | Out of reach for unprivileged Sentry. Options: a log driver to syslog/journald (documented), or accept the gap. **Decide (Q3).** |
 | Web server logs in non-default paths or inside containers | everyone | Configurable source list; autodetect common paths and say what was found |
 
@@ -95,4 +95,4 @@ Exit codes: `0` ok, `1` degraded, `2` cannot run.
 - **Q3 — Docker container logs:** document a syslog/journald log driver, add an optional privileged helper, or accept the gap?
 - **Q4 — Flood Guard events to Core:** does Sentry read Turret's event file, or does Turret serve the events on its socket?
 - **Q5 — inventory contract:** what is the shape of the `host_inventory` and `inventory_change` WES classes, and how often are snapshots taken?
-- **Q6 — supported platforms:** which rows of §7 are "tier 1", meaning tested in CI with a container or VM per distro?
+- **Q6 — supported platforms:** *Decided in v3.4 (§6.1):* Debian, Ubuntu, Raspberry Pi OS (64-bit) and Proxmox VE are tested in CI; Fedora, Rocky and Arch are expected to work.
