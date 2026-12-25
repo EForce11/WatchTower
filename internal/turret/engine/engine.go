@@ -493,7 +493,8 @@ func (e *Engine) warnProtectedBans(old, p *safety.Protected) {
 			if !entries[i].Prefix.Overlaps(q) {
 				continue
 			}
-			if n++; n == 1 {
+			n++
+			if n == 1 {
 				first = &entries[i]
 			}
 		}

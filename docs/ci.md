@@ -13,7 +13,7 @@ What each CI job guarantees, what environment it assumes, and how to run it loca
 | **Vulnerabilities** | `govulncheck` finds no known vulnerability **reachable from our code** in dependencies or the standard library. | `go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...` |
 | **Test** | Unit tests pass under `-race`. The heartbeat integration test (real `wt-core` + `wt-sentry` binaries) passes. | `go test -race ./internal/... ./pkg/... ./cmd/wt-turret/ && go test ./test/integration/` |
 | **Migrations (PostgreSQL 14, 16)** | The schema migrates on a fresh TimescaleDB 2.17.2 and passes the role and privilege tests on both the minimum and the current PostgreSQL. | see below |
-| **Netns** | The nftables firewall, the capability checks and the `wt-turret` smoke test (audit, signed ban, enforce, `panic-flush`) pass against the **real kernel** inside an unprivileged user + network namespace. | `make test-netns` |
+| **Netns** | The nftables firewall, the capability checks, the `wt-turret` smoke test (audit, signed ban, enforce, `panic-flush`) and a short model test pass against the **real kernel** inside an unprivileged user + network namespace. | `make test-netns` |
 
 `make verify` runs Proto, Build (without goreleaser), Lint, Test and, when user namespaces are available, Netns.
 
@@ -22,6 +22,25 @@ What each CI job guarantees, what environment it assumes, and how to run it loca
 Tests that depend on the environment (memfd exec, root vs non-root, …) skip through `internal/testenv.Skip`. The Test, Migrations and Netns jobs set `WT_NO_SKIP=1`, which turns every such skip into a **failure**. A test that stops running in CI therefore shows up red instead of looking like a pass. The migration tests additionally use `WT_REQUIRE_DB=1`, which fails when `WT_TEST_DATABASE_URL` is missing.
 
 Locally, skips stay skips unless you set `WT_NO_SKIP=1` yourself.
+
+## Model test
+
+`TestModel` in `internal/turret/engine` drives the engine and the real firewall with random commands, clock steps, transactions that fail or whose answer is lost, tables that other programs delete or replace, `panic-flush` (also in the middle of a change), restarts, crashes and a full disk. After every step it compares `bans.json`, the engine and the kernel with what the answers promised.
+
+`make test-netns` runs a few fixed seeds. For a long session, before a release or after a change to `internal/turret/{engine,nft}`:
+
+```bash
+WT_MODEL_SEEDS=300 WT_MODEL_STEPS=300 make test-model
+```
+
+| Variable | Meaning |
+|---|---|
+| `WT_MODEL_SEEDS` | how many seeds, starting at 0, or `<first>:<count>` |
+| `WT_MODEL_STEPS` | steps per seed |
+
+A failure names the seed and the step, prints the last steps, and says which values repeat it. Real time passes during a run, so a failure near the end of a ban may not repeat exactly.
+
+The build tag `netns` replaces `internal/turret/nft/kernel.go` with `kernel_netns.go`, which lets tests make transactions fail. The released binary is built without the tag and has none of it.
 
 ## Environment assumptions
 

@@ -187,7 +187,8 @@ func readResolved(path string) ([]netip.Addr, error) {
 		switch {
 		case !isServer || slices.Contains(servers, a):
 		case err != nil:
-			if bad++; bad == 1 {
+			bad++
+			if bad == 1 {
 				trouble = append(trouble, fmt.Errorf("%s: a nameserver line has no usable address: %.60q", path, strings.TrimSpace(line)))
 			}
 		case len(servers) == maxResolved:

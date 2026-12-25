@@ -70,7 +70,8 @@ func TestPanicFlushLeavesMarkerFirst(t *testing.T) {
 func TestPanicFlushRepeatsIfMarkerDisappears(t *testing.T) {
 	flushes := 0
 	stubFlush(t, func() error {
-		if flushes++; flushes == 1 {
+		flushes++
+		if flushes == 1 {
 			return panicflag.Clear(panicMarker, panicflag.Now())
 		}
 		return nil

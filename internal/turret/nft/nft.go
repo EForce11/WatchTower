@@ -1181,6 +1181,9 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 	defer f.mu.Unlock()
 	err := f.setAllow(ps)
 	f.stale = err != nil
+	if err == nil && f.handle == 0 { // the answer to Reinstall was lost
+		f.noteHandle()
+	}
 	return err
 }
 

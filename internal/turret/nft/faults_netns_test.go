@@ -125,19 +125,27 @@ func TestLostReinstallMakesAllowListStale(t *testing.T) {
 	mustHoldExactly(t, "ban4", nil)
 }
 
-// Once the records are read again, it is known which table they are from.
+// Once something in the table is known to be right, it is known which table that
+// is. Otherwise a copy of it could stay in place with an old allow list.
 func TestCopyIsNoticedAfterLostReinstall(t *testing.T) {
-	fw := ensured(t)
-	failing(t, FaultLostApplied)
-	if err := fw.Reinstall(nil, nil); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
-	}
-	if err := errors.Join(fw.SetAllow(nil), fw.Replace(nil), fw.Verify()); err != nil {
-		t.Fatal(err)
-	}
-	damages["restored from a file"].do(t)
-	if err := fw.Verify(); !errors.Is(err, ErrTableChanged) {
-		t.Fatalf("err = %v, want ErrTableChanged for a copy of the table", err)
+	for name, next := range map[string]func(Firewall) error{
+		"allow list": func(fw Firewall) error { return fw.SetAllow([]netip.Prefix{mp("192.0.2.1/32")}) },
+		"records":    func(fw Firewall) error { return fw.Add(KindBan, mp("203.0.113.9/32"), time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fw := ensured(t)
+			failing(t, FaultLostApplied)
+			if err := fw.Reinstall(nil, nil); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+			}
+			if err := errors.Join(next(fw), fw.Verify()); err != nil {
+				t.Fatal(err)
+			}
+			damages["restored from a file"].do(t)
+			if err := fw.Verify(); !errors.Is(err, ErrTableChanged) {
+				t.Fatalf("err = %v, want ErrTableChanged for a copy of the table", err)
+			}
+		})
 	}
 }
 
@@ -152,7 +160,8 @@ func TestVerifyLooksTwice(t *testing.T) {
 	}
 	opened := 0
 	withHooks(t, Hooks{Open: func() {
-		if opened++; opened == 2 {
+		opened++
+		if opened == 2 {
 			c.DelChain(other)
 			if err := c.Flush(); err != nil {
 				t.Error(err)

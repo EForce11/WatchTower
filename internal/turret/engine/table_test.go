@@ -660,7 +660,7 @@ func TestLostReinstallRepeatsAllowList(t *testing.T) {
 	}
 	n := len(e.fw.Calls())
 	e.eng.syncAgain()
-	var after []string
+	after := make([]string, 0, 2)
 	for _, c := range e.fw.Calls()[n:] {
 		after = append(after, c.Op)
 	}
