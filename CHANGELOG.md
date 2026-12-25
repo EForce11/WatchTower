@@ -24,7 +24,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - **Breaking:** Turret accepts only signed commands. Every unsigned request is refused
 - Bans, rate limits and the Flood Guard now also cover forwarded traffic, such as connections to published container ports. Before, a banned address could still reach containers
 - `RATE_LIMIT` is per source: each address has its own 2 packets per second. Before, all limited addresses shared one budget
-- `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it
+- `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`.
 - Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace
 - Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
 - `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. With `--clear-state` it warns if the daemon is still running
@@ -40,6 +40,7 @@ These bugs were in v0.4.0:
 - Large ban sets were silently cut in the kernel while Turret reported success: of 2000 bans, only 740 were enforced
 - A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced
 - Bans were lost when the firewall table had to be rebuilt without a `bans.json`, and bans found in the kernel without a `bans.json` were not recorded, so they disappeared later
+- A ban lasted too long if the clock was corrected forward after Turret started, for example on a Raspberry Pi without a real-time clock. It now ends within a minute of the right time
 - Bans kept across a restart could end early, by about the time it takes to list the set (up to about 2 seconds with 50 000 bans)
 - When another program removed or changed the firewall table (`nft flush ruleset`, a reload of `nftables.service`), all bans were off until a restart. Turret now notices within a minute, logs an error and restores the table with all bans. `UNBAN` also works while the table is missing
 - `wt-turret serve` did not start on a full disk if a recorded ban or command id had expired. It now logs the failed write and enforces the recorded bans; commands fail until there is room

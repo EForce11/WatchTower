@@ -19,7 +19,13 @@ admin_keys_dir: /etc/watchtower/admin_keys.d
 ioc_bundle: /var/lib/watchtower/ioc.bundle
 # Directory for Turret's own state.
 state_dir: /var/lib/watchtower/turret
-# Addresses that are never blocked.
+# Addresses that are never blocked or metered; the file may be missing. One IP
+# address or CIDR range per line, "#" starts a comment. Host names are not
+# allowed. Changes are picked up within 60 seconds. With a line that is not
+# valid, serve does not start; a running Turret logs an error every minute and
+# keeps all protected addresses as they were until the line is corrected.
+# If you reach this host through a tunnel, add the public address of the
+# tunnel's other end: Turret does not protect it by itself.
 whitelist_file: /etc/watchtower/whitelist.txt
 # Management network; never blocked.
 wireguard_cidr: 10.8.0.0/24
