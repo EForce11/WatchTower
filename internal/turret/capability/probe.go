@@ -136,7 +136,7 @@ func probeTable() *nftables.Table {
 // (tests look at the kernel there).
 func withProbeTable(build func(*nftables.Conn, *nftables.Table), installed func()) error {
 	// An earlier process with this pid may have died before its delete.
-	if err := deleteProbeTable(); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err := deleteProbeTable(); err != nil {
 		return explain(err)
 	}
 	c, err := nftables.New()
@@ -148,25 +148,33 @@ func withProbeTable(build func(*nftables.Conn, *nftables.Table), installed func(
 		build(c, t)
 	}
 	if err := c.Flush(); err != nil {
-		_ = deleteProbeTable() // normally absent: the transaction is atomic
-		return explain(err)
+		// Normally there is nothing to delete: the transaction is atomic.
+		return errors.Join(explain(err), cleanUp())
 	}
 	if installed != nil {
 		installed()
 	}
+	return cleanUp()
+}
+
+func cleanUp() error {
 	if err := deleteProbeTable(); err != nil {
 		return fmt.Errorf("delete probe table: %w", explain(err))
 	}
 	return nil
 }
 
+// deleteProbeTable removes the probe table. A missing one is not an error.
 func deleteProbeTable() error {
 	c, err := nftables.New()
 	if err != nil {
 		return err
 	}
 	c.DelTable(probeTable())
-	return c.Flush()
+	if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return nil
 }
 
 func explain(err error) error {
