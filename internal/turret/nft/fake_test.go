@@ -2,6 +2,7 @@ package nft
 
 import (
 	"errors"
+	"log/slog"
 	"net/netip"
 	"strings"
 	"testing"
@@ -204,7 +205,7 @@ func TestFakeNeverShortens(t *testing.T) {
 
 func TestRecordSetSegments(t *testing.T) {
 	c := newClock()
-	var rs recordSet
+	rs := recordSet{}
 	rs.add(prefixSpan(mp("10.0.0.0/24")), c.now().Add(2*time.Second))
 	rs.add(prefixSpan(mp("10.0.0.2/32")), c.now().Add(8*time.Second))
 	segs := rs.segments(c.now())
@@ -215,7 +216,7 @@ func TestRecordSetSegments(t *testing.T) {
 		t.Fatalf("middle=%+v", segs[1])
 	}
 	// Whole address space: no end element.
-	var all recordSet
+	all := recordSet{}
 	all.add(prefixSpan(mp("0.0.0.0/0")), c.now().Add(time.Second))
 	if s := all.segments(c.now()); len(s) != 1 || !s[0].open {
 		t.Fatalf("segments=%+v", s)
@@ -265,7 +266,7 @@ func TestParseSpansOrphanEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := prefixSpan(netip.MustParsePrefix("10.99.0.2/32"))
-	if len(got) != 1 || !got[0].equal(want) || got[0].expires != time.Minute {
+	if len(got) != 1 || got[0].span != want || got[0].expires != time.Minute {
 		t.Fatalf("spans = %+v, want [%+v]", got, want)
 	}
 }
@@ -333,7 +334,7 @@ func TestNewNFTValidatesPolicy(t *testing.T) {
 				t.Fatalf("valid %s policy rejected: %v", mode, err)
 			}
 			spoil(&p)
-			if _, err := NewNFT(p); err == nil || !strings.Contains(err.Error(), "flood policy") {
+			if _, err := NewNFT(p, slog.Default()); err == nil || !strings.Contains(err.Error(), "flood policy") {
 				t.Errorf("%s: zero %s: err = %v", mode, name, err)
 			}
 		}
@@ -346,10 +347,10 @@ func TestNewNFTValidatesPolicy(t *testing.T) {
 	}
 	noLimit := valid
 	noLimit.Mode, noLimit.NoRateLimit = config.FloodAudit, true
-	if _, err := NewNFT(noLimit); err == nil {
+	if _, err := NewNFT(noLimit, slog.Default()); err == nil {
 		t.Error("meters without the expressions rate limiting lacks must be rejected")
 	}
-	if _, err := NewNFT(valid); err == nil {
+	if _, err := NewNFT(valid, slog.Default()); err == nil {
 		t.Error("a policy without a mode must be rejected")
 	}
 }

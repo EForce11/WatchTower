@@ -30,6 +30,7 @@ Locally, skips stay skips unless you set `WT_NO_SKIP=1` yourself.
 - **Netns job:**
   - Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, so the job sets `kernel.apparmor_restrict_unprivileged_userns=0`.
   - It loads `nf_tables`.
+  - It raises `net.core.wmem_max` and `net.core.rmem_max` to 32 MiB. One transaction with 50 000 bans needs a netlink send buffer of about 4 MB. The daemon gets it as root (`SO_SNDBUFFORCE`), but root in a user namespace is bound to these limits. Without them the 50 000 ban tests skip locally, and the 4 000–5 000 ban ones still run.
   - It logs `uname -r`, because nftables behaviour can differ by kernel.
   - The namespace has **no network**. Modules and the toolchain are fetched beforehand, and `make test-netns` runs with `GOPROXY=off` so a missing dependency fails fast.
   - The packages run serially (`-p 1`) because they share one nftables namespace.

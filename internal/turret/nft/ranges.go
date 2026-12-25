@@ -2,7 +2,9 @@ package nft
 
 import (
 	"bytes"
+	"container/heap"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -12,7 +14,8 @@ import (
 )
 
 // span is a half-open address range [lo, hi). open means hi lies beyond the
-// end of the address space (no end element exists).
+// end of the address space (no end element exists); hi is then the zero Addr,
+// so equal spans compare equal with ==.
 type span struct {
 	lo, hi netip.Addr
 	open   bool
@@ -24,16 +27,38 @@ func prefixSpan(p netip.Prefix) span {
 		b[i/8] |= 0x80 >> (i % 8)
 	}
 	last, _ := netip.AddrFromSlice(b)
-	hi := last.Next()
+	hi := last.Next() // the zero Addr after the last address
 	return span{lo: p.Addr(), hi: hi, open: !hi.IsValid()}
-}
-
-func (s span) equal(o span) bool {
-	return s.lo == o.lo && s.open == o.open && (s.open || s.hi == o.hi)
 }
 
 func (s span) covers(a netip.Addr) bool {
 	return s.lo.Compare(a) <= 0 && (s.open || s.hi.Compare(a) > 0)
+}
+
+// contains reports whether every address of o is in s.
+func (s span) contains(o span) bool {
+	return s.lo.Compare(o.lo) <= 0 && (s.open || (!o.open && o.hi.Compare(s.hi) <= 0))
+}
+
+// prefixes returns the fewest prefixes that cover exactly s.
+func (s span) prefixes() []netip.Prefix {
+	var out []netip.Prefix
+	for {
+		p := netip.PrefixFrom(s.lo, s.lo.BitLen())
+		for p.Bits() > 0 {
+			wider := netip.PrefixFrom(s.lo, p.Bits()-1)
+			if wider.Masked() != wider || !s.contains(prefixSpan(wider)) {
+				break
+			}
+			p = wider
+		}
+		out = append(out, p)
+		next := prefixSpan(p)
+		if next.open || next.hi == s.hi {
+			return out
+		}
+		s.lo = next.hi
+	}
 }
 
 // elems returns the interval start (carrying ttl) and end elements.
@@ -48,13 +73,16 @@ func (s span) elems(ttl time.Duration) []nftables.SetElement {
 // spanElem is one imported interval with its remaining lifetime.
 type spanElem struct {
 	span
-	expires time.Duration
+	expires   time.Duration
+	noTimeout bool // the element never expires
 }
 
 // parseSpans pairs interval start/end elements into ranges. An end element
 // without a start is an error (the set is not something this package wrote)
 // unless orphanEnds is set: in a timeout set the kernel expires a start
 // element but leaves its end element behind, so such leftovers are skipped.
+// The nft tool adds an end element at the all-zero address to any interval set
+// it edits; without a start it means nothing and is always skipped.
 func parseSpans(elems []nftables.SetElement, orphanEnds bool) ([]spanElem, error) {
 	es := slices.Clone(elems)
 	sort.SliceStable(es, func(i, j int) bool {
@@ -77,13 +105,13 @@ func parseSpans(elems []nftables.SetElement, orphanEnds bool) ([]spanElem, error
 				cur.open = true
 				out = append(out, *cur)
 			}
-			cur = &spanElem{span: span{lo: a}, expires: e.Expires}
+			cur = &spanElem{span: span{lo: a}, expires: e.Expires, noTimeout: e.Timeout == 0}
 		case cur != nil:
 			cur.hi = a
 			out = append(out, *cur)
 			cur = nil
-		case orphanEnds:
-			// leftover of a kernel-expired interval
+		case orphanEnds, a.IsUnspecified():
+			// leftover of a kernel-expired interval, or of the nft tool
 		default:
 			return nil, errors.New("nft: interval end element without a start")
 		}
@@ -93,13 +121,6 @@ func parseSpans(elems []nftables.SetElement, orphanEnds bool) ([]spanElem, error
 		out = append(out, *cur)
 	}
 	return out, nil
-}
-
-// record is one requested entry. A zero deadline means it never expires
-// (perm sets only).
-type record struct {
-	span
-	deadline time.Time
 }
 
 // later returns the later of two deadlines, zero (never) winning.
@@ -113,100 +134,111 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
-func (r *record) live(now time.Time) bool {
-	return r.deadline.IsZero() || r.deadline.After(now)
+func live(deadline, now time.Time) bool {
+	return deadline.IsZero() || deadline.After(now)
 }
 
-// recordSet is the requested content of one set: effective coverage is the
-// union of the live records, each address living until the latest deadline
-// of any record covering it (bans are never shortened).
-type recordSet []record
+// recordSet is the requested content of one set, by exact span: effective
+// coverage is the union of the live records, each address living until the
+// latest deadline of any record covering it (bans are never shortened). A zero
+// deadline means the record never expires (perm sets only).
+type recordSet map[span]time.Time
 
 // add inserts sp, keeping the later deadline if it already exists.
-func (rs *recordSet) add(sp span, deadline time.Time) {
-	for i := range *rs {
-		if (*rs)[i].equal(sp) {
-			(*rs)[i].deadline = later((*rs)[i].deadline, deadline)
-			return
-		}
+func (rs recordSet) add(sp span, deadline time.Time) {
+	if old, ok := rs[sp]; ok {
+		deadline = later(old, deadline)
 	}
-	*rs = append(*rs, record{span: sp, deadline: deadline})
+	rs[sp] = deadline
 }
 
-// remove deletes exactly sp and reports whether it existed.
-func (rs *recordSet) remove(sp span) bool {
-	for i := range *rs {
-		if (*rs)[i].equal(sp) {
-			*rs = slices.Delete(*rs, i, i+1)
-			return true
-		}
-	}
-	return false
-}
-
-func (rs *recordSet) prune(now time.Time) {
-	*rs = slices.DeleteFunc(*rs, func(r record) bool { return !r.live(now) })
+func (rs recordSet) prune(now time.Time) {
+	maps.DeleteFunc(rs, func(_ span, deadline time.Time) bool { return !live(deadline, now) })
 }
 
 func (rs recordSet) has(sp span, now time.Time) bool {
-	for i := range rs {
-		if rs[i].equal(sp) && rs[i].live(now) {
-			return true
-		}
-	}
-	return false
+	deadline, ok := rs[sp]
+	return ok && live(deadline, now)
 }
 
 // coverage returns the latest deadline over live records covering a
 // (zero time = never expires) and whether any covers it.
 func (rs recordSet) coverage(a netip.Addr, now time.Time) (time.Time, bool) {
-	var dl time.Time
+	var latest time.Time
 	found := false
-	for i := range rs {
-		if !rs[i].live(now) || !rs[i].covers(a) {
-			continue
-		}
-		if !found {
-			dl, found = rs[i].deadline, true
-		} else {
-			dl = later(dl, rs[i].deadline)
+	for sp, deadline := range rs {
+		switch {
+		case !live(deadline, now) || !sp.covers(a):
+		case !found:
+			latest, found = deadline, true
+		default:
+			latest = later(latest, deadline)
 		}
 	}
-	return dl, found
+	return latest, found
 }
 
+// segment is a span with one deadline.
 type segment struct {
 	span
 	deadline time.Time
 }
 
+// byDeadline is a heap of segments with the latest deadline (never = zero
+// first) on top.
+type byDeadline []segment
+
+func (h byDeadline) Len() int { return len(h) }
+func (h byDeadline) Less(i, j int) bool {
+	a, b := h[i].deadline, h[j].deadline
+	return !b.IsZero() && (a.IsZero() || a.After(b))
+}
+func (h byDeadline) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *byDeadline) Push(x any)   { *h = append(*h, x.(segment)) }
+func (h *byDeadline) Pop() any {
+	last := len(*h) - 1
+	x := (*h)[last]
+	*h = (*h)[:last]
+	return x
+}
+
 // segments sweeps all record boundaries and returns disjoint, ordered
 // ranges whose deadline is the latest of the records covering them.
-// Adjacent ranges with equal deadlines are merged.
+// Adjacent ranges with equal deadlines are merged. It takes O(n log n).
 func (rs recordSet) segments(now time.Time) []segment {
+	todo := make([]segment, 0, len(rs)) // live records by first address
 	bounds := make([]netip.Addr, 0, 2*len(rs))
-	for i := range rs {
-		if !rs[i].live(now) {
+	for sp, deadline := range rs {
+		if !live(deadline, now) {
 			continue
 		}
-		bounds = append(bounds, rs[i].lo)
-		if !rs[i].open {
-			bounds = append(bounds, rs[i].hi)
+		todo = append(todo, segment{sp, deadline})
+		bounds = append(bounds, sp.lo)
+		if !sp.open {
+			bounds = append(bounds, sp.hi)
 		}
 	}
+	slices.SortFunc(todo, func(a, b segment) int { return a.lo.Compare(b.lo) })
 	slices.SortFunc(bounds, netip.Addr.Compare)
 	bounds = slices.Compact(bounds)
 	out := make([]segment, 0, len(bounds))
+	var reached byDeadline // records starting at or before b; the top one covers b
 	for i, b := range bounds {
-		dl, ok := rs.coverage(b, now)
-		if !ok {
+		for len(todo) > 0 && todo[0].lo == b {
+			heap.Push(&reached, todo[0])
+			todo = todo[1:]
+		}
+		for len(reached) > 0 && !reached[0].covers(b) {
+			heap.Pop(&reached) // ended before b, so it covers no later bound either
+		}
+		if len(reached) == 0 {
 			continue
 		}
-		seg := segment{span: span{lo: b, open: true}, deadline: dl}
+		seg := segment{span: span{lo: b, open: true}, deadline: reached[0].deadline}
 		if i+1 < len(bounds) {
 			seg.hi, seg.open = bounds[i+1], false
 		}
-		if n := len(out); n > 0 && !out[n-1].open && out[n-1].hi == seg.lo && out[n-1].deadline.Equal(dl) {
+		if n := len(out); n > 0 && !out[n-1].open && out[n-1].hi == seg.lo && out[n-1].deadline.Equal(seg.deadline) {
 			out[n-1].hi, out[n-1].open = seg.hi, seg.open
 			continue
 		}
@@ -215,19 +247,55 @@ func (rs recordSet) segments(now time.Time) []segment {
 	return out
 }
 
+// covered reports whether segs, as returned by segments, block all of sp.
+func covered(segs []segment, sp span) bool {
+	i, _ := slices.BinarySearchFunc(segs, sp.lo, func(s segment, a netip.Addr) int {
+		if s.covers(a) {
+			return 0
+		}
+		return s.lo.Compare(a)
+	})
+	for ; i < len(segs) && segs[i].covers(sp.lo); i++ {
+		if segs[i].contains(sp) {
+			return true
+		}
+		sp.lo = segs[i].hi // the rest must be in the segments right after it
+	}
+	return false
+}
+
+// entries returns the live records as prefixes for k.
+func (rs recordSet) entries(k Kind, now time.Time) []Entry {
+	out := make([]Entry, 0, len(rs))
+	for sp, deadline := range rs {
+		if !live(deadline, now) {
+			continue
+		}
+		for _, p := range sp.prefixes() {
+			if np, err := normalize(p); err == nil {
+				p = np // an IPv4-mapped address means the IPv4 one
+			}
+			out = append(out, Entry{Kind: k, Prefix: p, Deadline: deadline})
+		}
+	}
+	return out
+}
+
 // elements renders the live records for the kernel: disjoint intervals, or one
 // key per record for a set of single addresses.
 func (rs recordSet) elements(interval bool, now time.Time) []nftables.SetElement {
-	var el []nftables.SetElement
 	if interval {
-		for _, seg := range rs.segments(now) {
+		segs := rs.segments(now)
+		el := make([]nftables.SetElement, 0, 2*len(segs))
+		for _, seg := range segs {
 			el = append(el, seg.elems(timeoutFor(seg.deadline, now))...)
 		}
 		return el
 	}
-	for i := range rs {
-		if rs[i].live(now) {
-			el = append(el, nftables.SetElement{Key: rs[i].lo.AsSlice(), Timeout: timeoutFor(rs[i].deadline, now)})
+	el := make([]nftables.SetElement, 0, len(rs))
+	for sp, deadline := range rs {
+		if live(deadline, now) {
+			el = append(el, nftables.SetElement{Key: sp.lo.AsSlice(), Timeout: timeoutFor(deadline, now)})
 		}
 	}
 	return el
