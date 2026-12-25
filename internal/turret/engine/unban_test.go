@@ -127,7 +127,9 @@ func (f *tightFirewall) Replace(es []nft.Entry) error {
 	return fmt.Errorf("%w: %d of %d bans are not enforced", nft.ErrTooLarge, len(es)-1, len(es))
 }
 
-func (f *tightFirewall) Unenforced() int         { return int(f.left.Load()) }
+func (f *tightFirewall) Unenforced() (n int, reason error) {
+	return int(f.left.Load()), nft.ErrTooLarge
+}
 func (f *tightFirewall) OnExpiry(fn func(error)) { f.onExpiry = fn }
 
 // keptTable restarts on the merged kernel state of two bans, .4 and .5, with

@@ -139,6 +139,11 @@ func LimitTransactions(t *testing.T, size int) (undo func()) {
 	return undo
 }
 
+func unenforced(fw Firewall) int {
+	n, _ := fw.Unenforced()
+	return n
+}
+
 // mustHoldWhatFits checks that the kernel holds bans of want only, the ones that
 // last longest, that they fill most of a transaction of limit bytes, and that
 // the firewall knows the number of the others.
@@ -151,7 +156,7 @@ func mustHoldWhatFits(t *testing.T, fw Firewall, set string, want []Entry, limit
 		t.Fatalf("%s holds %d of %d bans, want most of what fits into %d bytes", set, n, len(want), limit)
 	}
 	mustHoldExactly(t, set, want[:n])
-	if u := fw.Unenforced(); u != len(want)-n {
+	if u := unenforced(fw); u != len(want)-n {
 		t.Fatalf("Unenforced = %d, want %d", u, len(want)-n)
 	}
 }
@@ -257,7 +262,7 @@ func TestReplaceFallsBackToOneTransactionPerSet(t *testing.T) {
 	}
 	mustHoldExactly(t, "ban4", ban4[1:])
 	mustHoldExactly(t, "ban6", ban6)
-	if !hasStart(t, "perm4", perm.Prefix.Addr()) || fw.Unenforced() != 0 {
+	if !hasStart(t, "perm4", perm.Prefix.Addr()) || unenforced(fw) != 0 {
 		t.Fatal("not everything is enforced")
 	}
 	if o, err := fw.Overlap(ban4[1].Prefix); err != nil || o.Merged || len(o.Covering) != 1 {
@@ -289,8 +294,8 @@ func TestBansHiddenUnderWiderOne(t *testing.T) {
 		if err := fw.Remove(wide.Prefix); err != nil {
 			t.Fatal(err)
 		}
-		if n := len(setElems(t, "ban4")) / 2; n != 1200+added || fw.Unenforced() != 0 {
-			t.Fatalf("%d bans in the kernel, %d unenforced, want all %d", n, fw.Unenforced(), 1200+added)
+		if n := len(setElems(t, "ban4")) / 2; n != 1200+added || unenforced(fw) != 0 {
+			t.Fatalf("%d bans in the kernel, %d unenforced, want all %d", n, unenforced(fw), 1200+added)
 		}
 	})
 	hidden := separateBans("20.0.0.0", 2000)
@@ -415,7 +420,7 @@ func TestRebuildThatDoesNotFit(t *testing.T) {
 				return
 			}
 			mustHoldWhatFits(t, fw, "ban4", bans, limit)
-			if want := fmt.Sprintf("%d of %d ", fw.Unenforced(), tc.n); !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), want) {
+			if want := fmt.Sprintf("%d of %d ", unenforced(fw), tc.n); !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v, want ErrTooLarge and %q", err, want)
 			}
 		})
@@ -443,7 +448,7 @@ func TestTooLargeReplaceOnKeptTable(t *testing.T) {
 	perm := Entry{Kind: KindPerm, Prefix: mp("203.0.113.9/32")}
 	err = fw.Replace(append(slices.Clone(bans), perm))
 	mustHoldWhatFits(t, fw, "ban4", bans, limit)
-	if want := fmt.Sprintf("%d of 2001 ", fw.Unenforced()); !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), want) {
+	if want := fmt.Sprintf("%d of 2001 ", unenforced(fw)); !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), want) {
 		t.Fatalf("err = %v, want ErrTooLarge and %q", err, want)
 	}
 	if !hasStart(t, "perm4", perm.Prefix.Addr()) {

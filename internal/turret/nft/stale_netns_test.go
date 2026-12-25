@@ -55,7 +55,7 @@ func TestLeftOutBansStayOutWhileAllowListIsStale(t *testing.T) {
 			}
 		}
 		mustHoldExactly(t, "ban4", in[20:])
-		if n := fw.Unenforced(); n != len(out) {
+		if n := unenforced(fw); n != len(out) {
 			t.Fatalf("Unenforced = %d, want %d", n, len(out))
 		}
 		// One that is left out can be lifted too, and does not come back.
@@ -71,7 +71,7 @@ func TestLeftOutBansStayOutWhileAllowListIsStale(t *testing.T) {
 		before := rulesetGen(t)
 		eventually(t, 30*time.Second, "the expiry rewrite", func() bool { return rulesetGen(t) != before })
 		mustHoldExactly(t, "ban4", in)
-		if n := fw.Unenforced(); n != len(out)-1 {
+		if n := unenforced(fw); n != len(out)-1 {
 			t.Fatalf("Unenforced = %d, want %d", n, len(out)-1)
 		}
 	})
@@ -149,7 +149,7 @@ func TestLeftOutBanUnderWiderBanStaysOut(t *testing.T) {
 	released := func(t *testing.T, fw Firewall, in, out []Entry) {
 		t.Helper()
 		mustHoldExactly(t, "ban4", in)
-		if n := fw.Unenforced(); n != len(out) {
+		if n := unenforced(fw); n != len(out) {
 			t.Fatalf("Unenforced = %d, want %d", n, len(out))
 		}
 		if err := fw.SetAllow([]netip.Prefix{mp("192.0.2.1/32")}); err != nil {
@@ -223,7 +223,7 @@ func TestAddAgainInFullSet(t *testing.T) {
 		t.Fatalf("err = %v for a ban that is not enforced, want ErrTooLarge", err)
 	}
 	mustHoldExactly(t, "ban4", bans[:n])
-	if u := fw.Unenforced(); u != len(bans)-n {
+	if u := unenforced(fw); u != len(bans)-n {
 		t.Fatalf("Unenforced = %d, want %d", u, len(bans)-n)
 	}
 	// The number in the message is what the set holds.

@@ -146,8 +146,8 @@ type Firewall interface {
 	Remove(p netip.Prefix) error
 	// Unenforced returns how many entries are left out, because they do not fit
 	// or wait for the allow list, and are not in the kernel or not for as long
-	// as they should be.
-	Unenforced() int
+	// as they should be. reason is ErrTooLarge or ErrAllowStale.
+	Unenforced() (n int, reason error)
 	// OnExpiry sets the function that is called, without any lock, when an
 	// expiry left entries unenforced or could not be carried out.
 	OnExpiry(fn func(error))
@@ -537,10 +537,14 @@ func (f *Fake) LoseRecords() {
 
 // Unenforced returns the number of entries that are left out and not covered by
 // others for as long as they should be.
-func (f *Fake) Unenforced() int {
+func (f *Fake) Unenforced() (n int, reason error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.unenforced()
+	reason = ErrTooLarge
+	if f.stale {
+		reason = ErrAllowStale
+	}
+	return f.unenforced(), reason
 }
 
 func (f *Fake) unenforced() (n int) {

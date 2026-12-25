@@ -126,7 +126,9 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 |------|-----------------|
 | Linux 5.3+ with nf_tables (Debian 11+, Ubuntu 20.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
 | Linux 4.18–5.2 (Debian 10, RHEL/Rocky 8) | ban, but not kill processes |
-| Containers without `CAP_NET_ADMIN` in their own network namespace (OpenVZ, unprivileged LXC) | only observe: it enforces nothing |
+| Containers without `CAP_NET_ADMIN` in their own network namespace | only observe: it enforces nothing |
+
+An unprivileged LXC container normally has `CAP_NET_ADMIN` in its own network namespace, so `wt-turret` can enforce there, but fewer bans fit (with the usual kernel settings about 8 000 IPv4 or 5 500 IPv6 bans). Run `wt-turret doctor` inside the container to see what works.
 
 These are expectations; CI tests only the kernel of its Ubuntu runner. The binary is static and does not need the `nft` tool. The Flood Guard enables connection tracking on the host, also in `audit`.
 

@@ -56,17 +56,37 @@ type nftFW struct {
 	// or expiry, never fails for lack of room. Together with Add, which accepts
 	// only what fits even when nothing hides it, this is what lets the engine
 	// promise that every ban can be lifted.
+	//
+	// What is known about the sets is spread over these fields:
+	//
+	//	field     meaning                                  set by                         cleared by
+	//	recs      the entries as requested, enforced or    Add, Remove, Replace,          (nil) a lost answer, a failed Ensure, Flush
+	//	          not; nil: read them from the kernel      Reinstall, or read back
+	//	left      the part of recs that was not written    every rewrite of a set, for    a rewrite that writes all of the set;
+	//	          to the kernel                            lack of room or while stale    unknown (nil) after a lost answer
+	//	stale     the kernel's allow list may be old, so   a failed SetAllow, a lost      a successful SetAllow or Reinstall
+	//	          what is in left must stay out            answer of Reinstall
+	//	merged    per set: recs was read back, and the     reading the kernel, if it      Replace, Reinstall
+	//	          kernel had merged and cut the entries    held anything
+	//	unknown   recs is nil because an answer was lost:  a lost answer                  reading the kernel, Reinstall, Flush
+	//	          the expiry timer reads it again
+	//	imported  what Ensure found, for the engine to     Ensure                         Replace, Reinstall, Flush
+	//	          take over if it has no bans.json
+	//
+	// left means "not written by us", not "not blocked": a wider entry can cover
+	// such an address, and unenforced does not count it then. It is still in
+	// left, because it must not get an element of its own when the wider one ends.
 	mu        sync.Mutex           // serializes read-modify-write sequences; guards the fields below
-	recs      map[string]recordSet // set name -> requested entries; nil until loaded
-	left      map[string]recordSet // the part of recs that is not in the kernel
-	stale     bool                 // the last SetAllow failed: left stays out, see fitting
-	merged    map[string]bool      // sets whose recs came from the kernel, see Overlap
-	unknown   bool                 // recs was dropped by a change with an unknown outcome
-	imported  map[string]recordSet // what Ensure found, for Imported
-	handle    uint64               // of the table that Ensure or Reinstall left in place; 0 if unknown
-	timer     *time.Timer          // fires at the earliest record deadline; nil if none
-	notBefore time.Time            // of the next expiry rewrite
-	failures  int                  // expiry rewrites that failed in a row
+	recs      map[string]recordSet // by set name, like the other maps
+	left      map[string]recordSet
+	stale     bool
+	merged    map[string]bool
+	unknown   bool
+	imported  map[string]recordSet
+	handle    uint64      // of the table that Ensure or Reinstall left in place; 0 if unknown
+	timer     *time.Timer // fires at the earliest record deadline; nil if none
+	notBefore time.Time   // of the next expiry rewrite
+	failures  int         // expiry rewrites that failed in a row
 	onExpiry  func(error)
 	closed    bool
 }
@@ -898,10 +918,10 @@ func (f *nftFW) missing(name string, wanted recordSet) int {
 }
 
 // Unenforced implements Firewall.
-func (f *nftFW) Unenforced() int {
+func (f *nftFW) Unenforced() (n int, reason error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.unenforced()
+	return f.unenforced(), f.leftOutReason()
 }
 
 func (f *nftFW) unenforced() (n int) {

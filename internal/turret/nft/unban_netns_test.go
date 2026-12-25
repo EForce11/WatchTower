@@ -393,7 +393,7 @@ func TestProtectedAddressStaysReachableWithStaleAllowList(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.lift(others[60].Prefix.String())
-	if n := fw.Unenforced(); n != 0 || !reaches(unbanFirst) {
+	if n, _ := fw.Unenforced(); n != 0 || !reaches(unbanFirst) {
 		t.Fatalf("%d bans unenforced with room for all, protected address reachable: %v", n, reaches(unbanFirst))
 	}
 }
