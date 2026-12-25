@@ -32,7 +32,7 @@ flood_guard:
   syn_rate: 100
   # Burst allowed for new connections; at least syn_rate.
   syn_burst: 200
-  # Packets per second from one source.
+  # Packets per second from one source, outside established connections.
   pkt_rate: 5000
   # Burst allowed for packets; at least pkt_rate.
   pkt_burst: 10000

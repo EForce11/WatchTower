@@ -9,8 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Phase 1.5 (Core-only decisions and the kernel Flood Guard).
+
+**Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
+
+### Added
+- Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered
+- Offender events (`offender_started`, `offender_ended`) in the log and in `<state_dir>/flood-events.jsonl`, which is rotated at 10 MiB with one previous file kept
+- `wt-turret doctor` checks what the kernel and the current privileges allow. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce)
+- Degraded modes, each named in the log: observe-only without nf_tables or `CAP_NET_ADMIN`; no Flood Guard and no `RATE_LIMIT` without the needed kernel expressions; no process kill without pidfd
+- 50 000 separate bans per address family are tested; without root in the initial user namespace (for example in a container) the limit is lower. A ban that does not fit is answered with `FAILED`, and recorded bans that do not fit are logged, kept in `bans.json` and enforced as room appears
+
 ### Changed
+- **Breaking:** Turret accepts only signed commands. Every unsigned request is refused
+- Bans, rate limits and the Flood Guard now also cover forwarded traffic, such as connections to published container ports. Before, a banned address could still reach containers
+- `RATE_LIMIT` is per source: each address has its own 2 packets per second. Before, all limited addresses shared one budget
+- `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it
+- Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace
+- Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
 - Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
+
+### Removed
+- The Reflex path: unsigned requests from Sentry, their budget and the per-prefix limiter, with the settings `reflex_budget` and `prefix_limiter`
+- `TURRET_RESULT_REFUSED_BUDGET` and the `reflex` field of `TurretRequest` from the protobuf contract; their numbers and names are reserved
+
+### Fixed
+These bugs were in v0.4.0:
+- Large ban sets were silently cut in the kernel while Turret reported success: of 2000 bans, only 740 were enforced
+- A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced
+- Bans were lost when the firewall table had to be rebuilt without a `bans.json`, and bans found in the kernel without a `bans.json` were not recorded, so they disappeared later
+- Bans kept across a restart could end early, by about the time it takes to list the set (up to about 2 seconds with 50 000 bans)
 
 ---
 
