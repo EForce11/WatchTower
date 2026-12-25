@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -34,7 +35,7 @@ import (
 var Version = "dev"
 
 const (
-	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | version"
+	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | doctor | version"
 	protectedRefresh = 60 * time.Second
 )
 
@@ -48,6 +49,12 @@ var flush = func() error {
 	}
 	return fw.Flush()
 }
+
+// newProber returns the capability checks; replaced in tests.
+var newProber = capability.DefaultProber
+
+// newFirewall opens the firewall for serve; replaced in tests.
+var newFirewall = nft.NewNFT
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -63,11 +70,39 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serve(args[1:], stderr)
 	case "panic-flush":
 		return panicFlush(args[1:], stdout, stderr)
+	case "doctor":
+		return doctor(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "wt-turret %s\n", Version)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n%s\n", args[0], usage)
+		return 2
+	}
+}
+
+// doctor runs every capability check and prints one line per check. It needs
+// no config, takes no lock and leaves the Turret table alone, so it can run
+// beside the daemon and as any user (who then sees what is missing).
+func doctor(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintf(stderr, "doctor: unexpected argument %q\n%s\n", args[0], usage)
+		return 2
+	}
+	caps := newProber().Run()
+	for _, c := range caps.Checks() {
+		if c.OK() {
+			fmt.Fprintf(stdout, "✔ %s\n", c.Name)
+		} else {
+			fmt.Fprintf(stdout, "✖ %s: %s\n", c.Name, c.Reason)
+		}
+	}
+	switch caps.Level() {
+	case capability.StatusOK:
+		return 0
+	case capability.StatusDegraded:
+		return 1
+	default:
 		return 2
 	}
 }
@@ -246,7 +281,28 @@ func serve(args []string, stderr io.Writer) int {
 	return 0
 }
 
+// applyCapabilities logs every check and turns off in cfg what the kernel
+// cannot do. It must run before anything consumes cfg.
+func applyCapabilities(cfg *config.Config, caps *capability.Report, log *slog.Logger) {
+	for _, c := range caps.Checks() {
+		if c.OK() {
+			log.Info("capability", "check", c.Name, "status", c.Status)
+		} else {
+			log.Warn("capability", "check", c.Name, "status", c.Status, "reason", c.Reason)
+		}
+	}
+	if !caps.NFTables.OK() {
+		log.Warn("observe-only: no firewall table is installed and every network action fails", "reason", caps.NFTables.Reason)
+	}
+	if !caps.FloodExprs.OK() && cfg.FloodGuard.Mode != config.FloodOff {
+		log.Warn("flood guard forced off", "configured", cfg.FloodGuard.Mode, "reason", caps.FloodExprs.Reason)
+		cfg.FloodGuard.Mode = config.FloodOff
+	}
+}
+
 func runDaemon(cfg *config.Config, log *slog.Logger) error {
+	caps := newProber().Run()
+	applyCapabilities(cfg, &caps, log)
 	keys, err := verify.LoadKeyring(cfg.AutomationKey, cfg.AdminKeysDir)
 	if err != nil {
 		return fmt.Errorf("keyring: %w", err)
@@ -260,9 +316,11 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("discover protected set: %w", err)
 	}
-	fw, err := nft.NewNFT()
-	if err != nil {
-		return fmt.Errorf("firewall: %w", err)
+	var fw nft.Firewall // stays nil when observe-only
+	if caps.NFTables.OK() {
+		if fw, err = newFirewall(); err != nil {
+			return fmt.Errorf("firewall: %w", err)
+		}
 	}
 	eng, err := engine.New(engine.Deps{
 		Cfg:       *cfg,
@@ -270,6 +328,7 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 		Replay:    rc,
 		Protected: prot,
 		FW:        fw,
+		Caps:      caps,
 		Now:       time.Now,
 		Log:       log,
 	})
@@ -293,10 +352,19 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
-	go refreshProtected(ctx.Done(), protectedRefresh, prot, discover, eng, log)
+	refreshCtx, stopRefresh := context.WithCancel(ctx)
+	defer stopRefresh()
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		refreshProtected(refreshCtx.Done(), protectedRefresh, prot, discover, eng, log)
+	}()
 
 	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version)
 	serveErr := srv.Serve(ctx)
+	// The refresher uses the engine: it must be gone before Close.
+	stopRefresh()
+	<-refreshDone
 	// Shutdown never flushes the firewall: bans persist across restarts.
 	if err := eng.Close(); err != nil {
 		log.Error("persisting ban state", "err", err)

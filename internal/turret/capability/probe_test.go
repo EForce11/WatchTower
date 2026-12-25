@@ -1,0 +1,113 @@
+package capability
+
+import (
+	"errors"
+	"testing"
+)
+
+func pass() error { return nil }
+
+func fail(msg string) func() error {
+	return func() error { return errors.New(msg) }
+}
+
+func TestRunMapsChecks(t *testing.T) {
+	tests := []struct {
+		name string
+		p    Prober
+		want Report
+		lvl  Status
+	}{
+		{
+			name: "all pass",
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass},
+			want: Report{
+				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
+				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
+				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
+			},
+			lvl: StatusOK,
+		},
+		{
+			name: "flood fails",
+			p:    Prober{NFT: pass, Flood: fail("no connlimit"), Pidfd: pass},
+			want: Report{
+				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
+				FloodExprs: Check{Name: "flood_exprs", Status: StatusDegraded, Reason: "no connlimit"},
+				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
+			},
+			lvl: StatusDegraded,
+		},
+		{
+			name: "pidfd fails",
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: fail("not implemented")},
+			want: Report{
+				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
+				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
+				Pidfd:      Check{Name: "pidfd", Status: StatusDegraded, Reason: "not implemented"},
+			},
+			lvl: StatusDegraded,
+		},
+		{
+			name: "nf_tables fails",
+			p: Prober{
+				NFT:   fail("no permission"),
+				Flood: func() error { t.Error("flood probe ran without nf_tables"); return nil },
+				Pidfd: pass,
+			},
+			want: Report{
+				NFTables:   Check{Name: "nf_tables", Status: StatusUnavailable, Reason: "no permission"},
+				FloodExprs: Check{Name: "flood_exprs", Status: StatusDegraded, Reason: "not checked: nf_tables unavailable: no permission"},
+				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
+			},
+			lvl: StatusUnavailable,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.p.Run()
+			if got != tt.want {
+				t.Fatalf("report = %+v\nwant     %+v", got, tt.want)
+			}
+			if got.Level() != tt.lvl {
+				t.Fatalf("level = %q, want %q", got.Level(), tt.lvl)
+			}
+			if !got.Complete() {
+				t.Fatal("a report from Run must be complete")
+			}
+		})
+	}
+}
+
+// netlink joins one error per message with newlines; doctor and the daemon's
+// responses promise a single line.
+func TestRunReasonIsOneLine(t *testing.T) {
+	r := Prober{
+		NFT:   pass,
+		Flood: func() error { return errors.Join(errors.New("first"), errors.New("second")) },
+		Pidfd: pass,
+	}.Run()
+	if r.FloodExprs.Reason != "first; second" {
+		t.Fatalf("reason = %q", r.FloodExprs.Reason)
+	}
+}
+
+func TestZeroReport(t *testing.T) {
+	var r Report
+	if r.Complete() {
+		t.Fatal("zero report must not be complete")
+	}
+	if r.Level() != StatusUnavailable {
+		t.Fatalf("level = %q, want unavailable", r.Level())
+	}
+	partial := Report{NFTables: Check{Status: StatusOK}, FloodExprs: Check{Status: StatusOK}}
+	if partial.Complete() || partial.Level() != StatusDegraded {
+		t.Fatalf("partial: complete=%v level=%q", partial.Complete(), partial.Level())
+	}
+}
+
+func TestDefaultProberPidfd(t *testing.T) {
+	if err := DefaultProber().Pidfd(); err != nil {
+		t.Fatalf("pidfd probe: %v", err)
+	}
+}

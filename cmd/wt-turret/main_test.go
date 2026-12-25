@@ -75,7 +75,7 @@ func TestServeNoAllowedPeers(t *testing.T) {
 func TestUnknownSubcommandAndUsage(t *testing.T) {
 	for _, args := range [][]string{{"bogus"}, {}} {
 		code, _, stderr := runCmd(t, args...)
-		if code != 2 || !strings.Contains(stderr, "usage:") {
+		if code != 2 || !strings.Contains(stderr, "usage:") || !strings.Contains(stderr, "| doctor |") {
 			t.Fatalf("args=%v code=%d stderr=%q", args, code, stderr)
 		}
 	}
@@ -130,7 +130,9 @@ func TestServeSecondInstanceExits2(t *testing.T) {
 
 func itoa(i int) string { return strconv.Itoa(i) }
 
-func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+func textLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewTextHandler(w, nil)) }
+
+func discardLogger() *slog.Logger { return textLogger(io.Discard) }
 
 func testCfg() config.Config {
 	return config.Config{CoreEndpoint: "10.0.0.1:50051", WireGuardCIDR: "10.8.0.0/24"}
