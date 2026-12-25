@@ -118,11 +118,25 @@ func (s *JSONLSink) prepare(n int64) error {
 // discard removes the written bytes of a failed write. If it cannot, they stay
 // and the next line starts after a newline.
 func (s *JSONLSink) discard(written []byte) {
-	if len(written) == 0 || s.f.Truncate(s.size) == nil {
+	n := int64(len(written))
+	if n == 0 {
 		return
 	}
-	s.size += int64(len(written))
-	s.dirty = written[len(written)-1] != '\n'
+	// The bytes are the last ones in the file (O_APPEND). The tracked size says
+	// where they begin only if nobody else changed the file, and truncating to
+	// more than its real size would fill the difference with NUL bytes.
+	if fi, err := s.f.Stat(); err == nil && fi.Size() >= n {
+		start := fi.Size() - n
+		if s.f.Truncate(start) == nil {
+			s.size = start
+			s.dirty, err = unterminated(s.f, start)
+			s.dirty = s.dirty || err != nil // an extra newline does no harm
+			return
+		}
+		s.size = start
+	}
+	s.size += n
+	s.dirty = written[n-1] != '\n'
 }
 
 // rotate moves the file to path.1 and closes it. If the move fails the file
