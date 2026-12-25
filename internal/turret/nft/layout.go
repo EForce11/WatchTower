@@ -19,15 +19,16 @@ import (
 const chainPriority = -10
 
 type chainSpec struct {
-	name          string
-	hook          *nftables.ChainHook
-	publishedOnly bool // the Flood Guard rules apply only to DNAT-ed connections
+	name    string
+	hook    *nftables.ChainHook
+	forward bool // see ruleSpec.forwarded
 }
 
 // chainSpecs are the two base chains. DNAT-ed container traffic never reaches
 // input, so forward has the same rules. What containers send out passes through
 // forward too: bans apply to it, but the Flood Guard does not, or a container
-// that opens many connections would be cut off from the network.
+// that opens many connections would be cut off from the network. Nor does it
+// drop what a listed container answers on its published ports.
 var chainSpecs = []chainSpec{
 	{"input", nftables.ChainHookInput, false},
 	{"forward", nftables.ChainHookForward, true},
@@ -35,8 +36,8 @@ var chainSpecs = []chainSpec{
 
 // exprs returns the rule r as it is in this chain.
 func (cs *chainSpec) exprs(r *ruleSpec) []expr.Any {
-	if cs.publishedOnly && r.floodGuard {
-		return slices.Concat(ctStatusDNAT(), r.exprs)
+	if cs.forward {
+		return slices.Concat(r.forwarded, r.exprs)
 	}
 	return r.exprs
 }
@@ -125,13 +126,13 @@ const (
 	featureSYN       = "flood guard SYN meter (dynamic set with limit, ct state, ct status)"
 	featurePkt       = "flood guard packet meter (dynamic set with limit, ct state, ct status)"
 	featureConn      = "flood guard connection meter (limit, dynamic set with ct count, ct state, ct status)"
-	featureDrop      = "flood guard drops (ct status)"
+	featureDrop      = "flood guard drops (ct status, ct direction)"
 )
 
 type ruleSpec struct {
-	feature    string // "" for rules every nf_tables kernel accepts
-	floodGuard bool   // see chainSpec.publishedOnly
-	exprs      []expr.Any
+	feature   string     // "" for rules every nf_tables kernel accepts
+	forwarded []expr.Any // comes before exprs in the forward chain
+	exprs     []expr.Any
 }
 
 // layout is the complete content of the table except set elements.
@@ -171,10 +172,12 @@ func newLayout(p FloodPolicy) layout {
 }
 
 // addFloodGuard adds the meters and, in enforce mode only, the drops for one
-// address family. The meters come first and carry no verdict, so they also see
-// the packets of a blocked source: its block lasts as long as the flood plus
-// BlockFor, and no longer. The connection meter is the exception: it lists a
-// source for BlockFor and judges it again on its next new connection.
+// address family. The SYN and packet meters come first and carry no verdict, so
+// they also see the packets of a blocked source: its block lasts as long as the
+// flood plus BlockFor, and no longer. The connection meter lists a source for
+// BlockFor and judges it again on its next new connection. It comes after the
+// drops of the other two, so that a source they block does not use up
+// connCountRate.
 func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	l.sets = append(l.sets,
 		dynamicSet("fgsyn", v6, meterTimeout),
@@ -187,25 +190,27 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	isNew := ctState(expr.CtStateBitNEW, expr.CmpOpNeq)
 	unestablished := ctState(expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED, expr.CmpOpEq)
 	// A meter breaks off the rule unless the source is over its limit.
-	l.addFlood(featureSYN, tcpSYN(), isNew, saddr(v6),
+	l.addMeter(featureSYN, tcpSYN(), isNew, saddr(v6),
 		update("fgsyn", v6, limitOver(p.SynRate, p.SynBurst)), update("offsyn", v6))
-	l.addFlood(featurePkt, unestablished, saddr(v6),
+	l.addMeter(featurePkt, unestablished, saddr(v6),
 		update("fgpkt", v6, limitOver(p.PktRate, p.PktBurst)), update("offpkt", v6))
+	enforce := p.Mode == config.FloodEnforce
+	if enforce {
+		l.addDrop("offsyn", v6)
+		l.addDrop("offpkt", v6)
+	}
 	// ct count walks the source's list of connections for every new one. In audit
 	// nothing is dropped, so the list would grow to the size of the conntrack
 	// table and one source could keep a CPU core busy. A listed source is
 	// therefore not counted until its entry expires, and all other sources
 	// together only up to a limit. The limit breaks off the rule before the
 	// address is added to the set, so an uncounted connection leaves no trace.
-	l.addFlood(featureConn, isNew, saddr(v6), notIn("offconn", v6), []expr.Any{limitTo(connCountRate, connCountBurst)},
+	l.addMeter(featureConn, isNew, saddr(v6), notIn("offconn", v6), []expr.Any{limitTo(connCountRate, connCountBurst)},
 		dynset(unix.NFT_DYNSET_OP_ADD, "fgconn", v6, &expr.Connlimit{Count: p.ConnLimit, Flags: expr.NFT_CONNLIMIT_F_INV}),
 		update("offconn", v6))
 
-	if p.Mode != config.FloodEnforce {
-		return
-	}
-	for _, m := range offenderSets {
-		l.addFlood(featureDrop, saddr(v6), lookup(m.set, v6), verdict(expr.VerdictDrop))
+	if enforce {
+		l.addDrop("offconn", v6)
 	}
 }
 
@@ -249,10 +254,18 @@ func (l *layout) add(feature string, parts ...[]expr.Any) {
 	l.rules = append(l.rules, r)
 }
 
-// addFlood is add for a rule of the Flood Guard.
-func (l *layout) addFlood(feature string, parts ...[]expr.Any) {
+// addMeter adds a Flood Guard meter. In the forward chain it sees only
+// connections to published ports.
+func (l *layout) addMeter(feature string, parts ...[]expr.Any) {
 	l.add(feature, parts...)
-	l.rules[len(l.rules)-1].floodGuard = true
+	l.rules[len(l.rules)-1].forwarded = ctStatusDNAT()
+}
+
+// addDrop drops the sources in an offenders set. In the forward chain it drops
+// only what they send to published ports, not what they answer on their own.
+func (l *layout) addDrop(set string, v6 bool) {
+	l.add(featureDrop, saddr(v6), lookup(set, v6), verdict(expr.VerdictDrop))
+	l.rules[len(l.rules)-1].forwarded = slices.Concat(ctStatusDNAT(), ctOriginal())
 }
 
 // saddr matches the address family and loads the source address, which stays
@@ -328,6 +341,16 @@ func ctStatusDNAT() []expr.Any {
 		&expr.Ct{Key: expr.CtKeySTATUS, Register: 1},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(ipsDstNAT), Xor: make([]byte, 4)},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+	}
+}
+
+// ctOriginal is "ct direction original": the packet comes from the side that
+// opened the connection.
+func ctOriginal() []expr.Any {
+	const ipCtDirOriginal = 0 // IP_CT_DIR_ORIGINAL, linux/netfilter/nf_conntrack_tuple_common.h
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{ipCtDirOriginal}},
 	}
 }
 

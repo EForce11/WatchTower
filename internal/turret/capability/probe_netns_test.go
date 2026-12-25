@@ -144,11 +144,13 @@ func assertCtMatches(t *testing.T, exprs []expr.Any) {
 	if ct, ok := exprs[0].(*expr.Ct); !ok || ct.Key != expr.CtKeySTATE {
 		t.Errorf("rule does not begin with a ct state match, like the real ones: %+v", exprs)
 	}
-	if !slices.ContainsFunc(exprs, func(e expr.Any) bool {
-		ct, ok := e.(*expr.Ct)
-		return ok && ct.Key == expr.CtKeySTATUS
-	}) {
-		t.Errorf("rule has no ct status match, like those of the forward chain: %+v", exprs)
+	for name, key := range map[string]expr.CtKey{"status": expr.CtKeySTATUS, "direction": expr.CtKeyDIRECTION} {
+		if !slices.ContainsFunc(exprs, func(e expr.Any) bool {
+			ct, ok := e.(*expr.Ct)
+			return ok && ct.Key == key
+		}) {
+			t.Errorf("rule has no ct %s match, like those of the forward chain: %+v", name, exprs)
+		}
 	}
 }
 

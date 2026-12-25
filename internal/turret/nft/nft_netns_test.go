@@ -374,23 +374,31 @@ func wantRules(p FloodPolicy, chain string) []string {
 	if p.Mode == config.FloodOff {
 		return out
 	}
-	published := "" // the forward chain meters and blocks only DNAT-ed connections
+	// The forward chain meters only DNAT-ed connections, and blocks only their
+	// original direction.
+	published, original := "", ""
 	if chain == "forward" {
 		published = "ct status&32!=0 "
+		original = published + "ct direction==0 "
 	}
 	for _, f := range []struct{ a, n string }{{"ip saddr", "4"}, {"ip6 saddr", "6"}} {
 		over := func(rate, burst uint32) string {
 			return fmt.Sprintf("{ %s limit rate over %d/1s burst %d }", f.a, rate, burst)
 		}
-		out = append(out,
-			published+"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
-			published+"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }",
-			published+fmt.Sprintf("ct state&8!=0 %s @offconn%s inverted limit rate 250/1s burst 250 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.a, f.n, f.n, f.a, p.ConnLimit, f.n, f.a))
-		if p.Mode == config.FloodEnforce {
-			for _, set := range []string{"offsyn", "offpkt", "offconn"} {
-				out = append(out, published+f.a+" @"+set+f.n+" drop")
+		drop := func(sets ...string) {
+			for _, set := range sets {
+				if p.Mode == config.FloodEnforce {
+					out = append(out, original+f.a+" @"+set+f.n+" drop")
+				}
 			}
 		}
+		out = append(out,
+			published+"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
+			published+"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }")
+		drop("offsyn", "offpkt") // before the connection meter
+		out = append(out,
+			published+fmt.Sprintf("ct state&8!=0 %s @offconn%s inverted limit rate 250/1s burst 250 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.a, f.n, f.n, f.a, p.ConnLimit, f.n, f.a))
+		drop("offconn")
 	}
 	return out
 }
@@ -440,6 +448,8 @@ func describeLoad(e expr.Any, reg string, family byte) string {
 			return "ct state"
 		case expr.CtKeySTATUS:
 			return "ct status"
+		case expr.CtKeyDIRECTION:
+			return "ct direction"
 		}
 	case *expr.Payload:
 		switch loc := [3]uint32{uint32(x.Base), x.Offset, x.Len}; {
