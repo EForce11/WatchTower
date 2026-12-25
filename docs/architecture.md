@@ -15,7 +15,7 @@ Previous revisions live in [`docs/archive/`](archive/).
 
 ### v3.3 → v3.4 (Homelab, IoT and Small Cloud) ⭐ CURRENT
 
-The trust model and the enforcement design of v3.3 are unchanged. v3.4 widens what WatchTower can protect and makes installation part of the design.
+The trust model of v3.3 is unchanged. v3.4 widens what WatchTower can protect and makes installation part of the design.
 
 1. **Agentless devices** (§3.7). Cameras, plugs, TVs and other devices that cannot run an agent become first-class entities. An optional network sensor role in Sentry discovers them; DNS, DHCP, router and Home Assistant data describe what they do.
 2. **Device response** (§3.7.4). WatchTower first blocks the device's DNS through Pi-hole or AdGuard Home. If that is not enough, it cuts the device's access to every host with an agent.
@@ -24,7 +24,8 @@ The trust model and the enforcement design of v3.3 are unchanged. v3.4 widens wh
 5. **Installation and connectivity** (§6.1–§6.3). Core ships as a Docker Compose stack for a dedicated machine or VM; agents ship as signed packages. Tailscale or WireGuard is optional, and `doctor` explains connection and permission problems.
 6. **Console access corrected** (§3.6.3). Passkeys need a domain name and a trusted certificate, so they could not have worked on `https://10.8.0.1:8443` as v3.3 described.
 7. **Resilience** (§3.1.7, §3.3.6, §5.6). Protection against banning your own home, a bounded event spool while Core is unreachable, and encrypted backup and restore.
-8. **Roadmap** (§7). A usable single-server release comes at v0.7.0. eBPF, baselines, CTI feeds, decoys and the AI analyst move after v1.0.
+8. **Flood Guard corrected** (§3.4.2, §3.4.3). The packet meter ignores established connections, and a block is extended only while the flood continues, not by every dropped packet.
+9. **Roadmap** (§7). A usable single-server release comes at v0.7.0. eBPF, baselines, CTI feeds, decoys and the AI analyst move after v1.0.
 
 ### v3.2 → v3.3 (Core Decides, Kernel Flood Guard, Audit by Default)
 
@@ -503,13 +504,14 @@ table inet watchtower {
     ip6 saddr @ban6  drop
     ip  saddr @ratelim4 update @rlmeter4 { ip  saddr limit rate over 2/second burst 4 packets } drop
     ip6 saddr @ratelim6 update @rlmeter6 { ip6 saddr limit rate over 2/second burst 4 packets } drop
-    # Flood Guard (§3.4.3); "drop" only in enforce mode
-    ip saddr @offsyn4  update @offsyn4  { ip saddr } drop                # enforce only
-    ip saddr @offpkt4  update @offpkt4  { ip saddr } drop                # enforce only
-    ip saddr @offconn4 update @offconn4 { ip saddr } drop                # enforce only
-    tcp flags syn ct state new update @fgsyn4 { ip saddr limit rate over <syn_rate>/second burst <syn_burst> packets } update @offsyn4 { ip saddr } [drop]
-    update @fgpkt4 { ip saddr limit rate over <pkt_rate>/second burst <pkt_burst> packets } update @offpkt4 { ip saddr } [drop]
-    ct state new add @fgconn4 { ip saddr ct count over <conn_limit> } update @offconn4 { ip saddr } [drop]
+    # Flood Guard meters (§3.4.3): record offenders, never drop by themselves
+    tcp flags syn ct state new update @fgsyn4 { ip saddr limit rate over <syn_rate>/second burst <syn_burst> packets } update @offsyn4 { ip saddr }
+    ct state != { established, related } update @fgpkt4 { ip saddr limit rate over <pkt_rate>/second burst <pkt_burst> packets } update @offpkt4 { ip saddr }
+    ct state new add @fgconn4 { ip saddr ct count over <conn_limit> } update @offconn4 { ip saddr }
+    # enforce mode only
+    ip saddr @offsyn4  drop
+    ip saddr @offpkt4  drop
+    ip saddr @offconn4 drop
     …the same six rules for ip6
   }
 }
@@ -530,10 +532,11 @@ The one automatic local response. It exists because waiting for Core during a fl
 
 - **Kernel only, rate only.** It counts per-source rates in nftables meters. Turret's userspace never inspects packets and payload is never compared. Three meters, each per source address:
   - new TCP connections per second (`syn_rate`/`syn_burst`)
-  - packets per second (`pkt_rate`/`pkt_burst`)
+  - packets per second outside established connections (`pkt_rate`/`pkt_burst`). Packets of established and related connections are not counted: 5000 full-size packets per second is only about 60 Mbit/s, so a large download or a fast copy to a NAS would otherwise look like a flood
   - concurrent connections (`conn_limit`)
 - **Allow set first.** Protected addresses (§3.4.1) are accepted before any meter, so self-preservation still holds.
-- **Self-expiring.** A source over a threshold enters that meter's offenders set (`offsyn`, `offpkt`, `offconn`; IPv4 and IPv6) with timeout `block_for` (default 60 s). In `enforce` mode its packets are dropped, and each dropped packet refreshes the entry, so the block lasts while the flood lasts plus `block_for`. Nothing is permanent and nothing is written to `bans.json`.
+- **Self-expiring.** A source over a threshold enters that meter's offenders set (`offsyn`, `offpkt`, `offconn`; IPv4 and IPv6) with timeout `block_for` (default 60 s). In `enforce` mode its packets are dropped. The meters keep running for a blocked source, and only exceeding a threshold refreshes the entry, so the block lasts while the flood lasts plus `block_for`. A wrongly blocked client that merely retries is released after `block_for`. Nothing is permanent and nothing is written to `bans.json`.
+- **Bounded memory.** Every dynamic set holds at most 65535 addresses. When a set is full, further sources are not metered and their packets are accepted.
 - **Modes:** `off` (meters not installed), `audit` (**default**: offenders are recorded and reported, nothing is dropped), `enforce`.
 - **Reporting.** Turret polls the offenders sets (every 1 s). It emits an `offender_started` event when a source appears and an `offender_ended` event when its entry expires. Both carry the source, the meter, the mode and the first and last time seen. Until Phase 3 these go to the log and a bounded `<state_dir>/flood-events.jsonl`; from Phase 3 they are forwarded to Core as `detection_finding` events. Core may then decide a longer ban.
 - **Policy, not judgement.** Thresholds and mode are configuration today. In Phase 3, Core pushes them as a signed policy. Defaults are deliberately high:
@@ -565,7 +568,7 @@ Turret checks what it can actually do itself, at startup and on demand. It does 
 
 | Check | How | If it fails |
 |---|---|---|
-| nf_tables usable, with permission | create and delete a probe table in one transaction | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
+| nf_tables usable, with permission | create a probe table without hooks, read it back, then delete it | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
 | Flood Guard expressions (dynamic set, `limit`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; bans still work |
 | `pidfd_open` / `pidfd_send_signal` (Linux ≥ 5.3) | `pidfd_open(getpid())` | `KILL_PROCESS` / `KILL_TEMP_MALWARE` return `REFUSED_SAFETY "unsupported on this kernel"`. There is no fallback to `kill(2)`, because that would reintroduce PID reuse. |
 
@@ -1285,6 +1288,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Stale allow list after a failed nftables update:** if the kernel rejects an allow-list update, an address newly added to the protected set can still match an existing ban until a retry succeeds. Turret retries after 1 s with backoff up to 60 s, and it applies the new set to every new ban in the meantime. `panic-flush` is the manual override.
 - **Volumetric DDoS** that saturates the uplink cannot be stopped on the host; it must be handled upstream (provider scrubbing, a CDN/DDoS service). The Flood Guard targets SYN, packet and connection floods that reach the host, and brute-force style repetition.
 - **Flood Guard collateral:** one source address can be shared by many real users (NAT, CGNAT, corporate proxies). The defaults are high to avoid throttling them, and `audit` mode shows what `enforce` would do before it is switched on.
+- **Flood Guard blind spots:** packets sent inside an established connection are not counted by the packet meter. Source addresses can be forged, so in `enforce` mode an attacker can get an innocent address blocked for `block_for`, or fill the meters with forged addresses.
 - **No Core, no new response:** while Core is unreachable, existing bans stay until they expire and the Flood Guard keeps working, but no new action is taken. Core high availability is a later-phase concern.
 - **Agentless devices:** WatchTower sees their DNS queries and their contact with protected hosts, not their other traffic. Device response is limited as described in §3.7.4.
 - **DNS blocks outlive Core:** the rule lives in Pi-hole or AdGuard Home. If Core stops, the rule stays until Core returns and removes expired rules; it can also be deleted there by hand.
