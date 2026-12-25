@@ -112,6 +112,91 @@ func TestLeftOutBansStayOutWhileAllowListIsStale(t *testing.T) {
 	})
 }
 
+// A left-out ban does not count as enforced because a wider one covers it: it
+// would get an element of its own once the wider one is gone.
+func TestLeftOutBanUnderWiderBanStaysOut(t *testing.T) {
+	narrow := Entry{Kind: KindBan, Prefix: mp("203.0.113.9/32"), Deadline: time.Now().Add(30 * time.Minute)} // ends first
+	wide := func(ttl time.Duration) Entry {
+		return Entry{Kind: KindBan, Prefix: mp("203.0.113.0/24"), Deadline: time.Now().Add(ttl)}
+	}
+	// under returns a firewall with room for all bans, narrow left out under w.
+	under := func(t *testing.T, w Entry) (fw Firewall, in, out []Entry) {
+		t.Helper()
+		fw, in, out = overfull(t, narrow)
+		if !slices.Contains(out, narrow) {
+			t.Fatal("the test needs the narrow ban left out")
+		}
+		LimitTransactions(t, 1<<17)
+		if err := fw.Add(KindBan, w.Prefix, time.Until(w.Deadline)); err != nil {
+			t.Fatal(err)
+		}
+		return fw, in, out
+	}
+	sync := func(t *testing.T, fw Firewall, w Entry, in, out []Entry) {
+		t.Helper()
+		if err := fw.Replace(slices.Concat(in, out, []Entry{w})); !errors.Is(err, ErrAllowStale) {
+			t.Fatalf("err = %v, want ErrAllowStale", err)
+		}
+		mustHoldExactly(t, "ban4", append(slices.Clone(in), w))
+	}
+	lift := func(t *testing.T, fw Firewall, w Entry) {
+		t.Helper()
+		if err := fw.Remove(w.Prefix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// released checks that narrow waits for the allow list, and only for that.
+	released := func(t *testing.T, fw Firewall, in, out []Entry) {
+		t.Helper()
+		mustHoldExactly(t, "ban4", in)
+		if n := fw.Unenforced(); n != len(out) {
+			t.Fatalf("Unenforced = %d, want %d", n, len(out))
+		}
+		if err := fw.SetAllow([]netip.Prefix{mp("192.0.2.1/32")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fw.Replace(slices.Concat(in, out)); err != nil {
+			t.Fatal(err)
+		}
+		mustHoldExactly(t, "ban4", slices.Concat(in, out))
+	}
+	t.Run("wider one removed", func(t *testing.T) {
+		w := wide(time.Hour)
+		fw, in, out := under(t, w)
+		sync(t, fw, w, in, out)
+		sync(t, fw, w, in, out) // it is still known to be left out
+		lift(t, fw, w)
+		released(t, fw, in, out)
+	})
+	t.Run("wider one expires", func(t *testing.T) {
+		w := wide(8 * time.Second)
+		fw, in, out := under(t, w)
+		sync(t, fw, w, in, out)
+		eventually(t, 30*time.Second, "the expiry", func() bool { return !hasStart(t, "ban4", w.Prefix.Addr()) })
+		released(t, fw, in, out)
+	})
+	t.Run("outlives the wider one", func(t *testing.T) {
+		w := wide(20 * time.Minute)
+		fw, in, out := under(t, w)
+		sync(t, fw, w, in, out)
+		lift(t, fw, w)
+		released(t, fw, in, out)
+	})
+	// Which bans are left out is unknown then; the deadline tells.
+	t.Run("outlives the wider one, lost answer", func(t *testing.T) {
+		w := wide(20 * time.Minute)
+		fw, in, out := under(t, w)
+		undo := loseAnswers(t)
+		if err := fw.Remove(in[0].Prefix); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+		}
+		undo()
+		sync(t, fw, w, in[1:], out)
+		lift(t, fw, w)
+		released(t, fw, in[1:], out)
+	})
+}
+
 // A repeated ban needs no new room.
 func TestAddAgainInFullSet(t *testing.T) {
 	fw := ensured(t)

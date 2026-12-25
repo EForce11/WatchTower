@@ -121,8 +121,9 @@ type Firewall interface {
 	// per set if that is too large. If a set does not fit by itself, the entries
 	// that last longest are enforced and the error wraps ErrTooLarge and says how
 	// many entries are not. All entries are kept, and enforced as others end.
-	// While the allow list is out of date it leaves out what the kernel does not
-	// block yet, and the error wraps ErrAllowStale.
+	// While the allow list is out of date it leaves out what was left out before
+	// and what the kernel does not block yet for as long as wanted. If other
+	// entries do not cover all of that, the error wraps ErrAllowStale.
 	// After any other error a set has either its old or its new content.
 	Replace(entries []Entry) error
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
@@ -214,9 +215,9 @@ type Fake struct {
 	mu        sync.Mutex
 	now       func() time.Time
 	state     map[Kind]recordSet
-	merged    bool // state came from a kernel table
-	stale     bool // the last SetAllow failed
-	left      int  // entries the last Replace left out because of that
+	merged    bool               // state came from a kernel table
+	stale     bool               // the last SetAllow failed
+	left      map[Kind]recordSet // entries that are recorded, but not in state
 	allow     []netip.Prefix
 	offenders []Offender
 	calls     []Call
@@ -390,7 +391,12 @@ func (f *Fake) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 	}
 	rs := f.records(k)
 	rs.prune(f.now())
-	rs.add(prefixSpan(np), deadline)
+	sp := prefixSpan(np)
+	if old, ok := f.left[k][sp]; ok {
+		deadline = later(old, deadline)
+		delete(f.left[k], sp)
+	}
+	rs.add(sp, deadline)
 	return nil
 }
 
@@ -405,39 +411,73 @@ func (f *Fake) Replace(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	held := map[Kind][]segment{}
+	held, wasLeft := map[Kind][]segment{}, f.left
 	for k, rs := range f.state {
 		held[k] = rs.segments(f.now())
 	}
-	f.state, f.merged, f.left = map[Kind]recordSet{}, false, 0
+	f.state, f.merged, f.left = map[Kind]recordSet{}, false, nil
 	for _, e := range es {
 		sp := prefixSpan(e.Prefix)
-		if f.stale && !covered(held[e.Kind], sp, f.now()) {
-			f.left++
+		if _, was := wasLeft[e.Kind][sp]; f.stale && (was || !covered(held[e.Kind], sp, e.Deadline)) {
+			f.leaveOut(e.Kind, sp, e.Deadline)
 			continue
 		}
 		f.records(e.Kind).add(sp, e.Deadline)
 	}
-	if f.left > 0 {
-		return fmt.Errorf("%w: %d entries are not enforced", ErrAllowStale, f.left)
+	if n := f.unenforced(); n > 0 {
+		return fmt.Errorf("%w: %d entries are not enforced", ErrAllowStale, n)
 	}
 	return nil
 }
 
+func (f *Fake) leaveOut(k Kind, sp span, deadline time.Time) {
+	if f.left == nil {
+		f.left = map[Kind]recordSet{}
+	}
+	if f.left[k] == nil {
+		f.left[k] = recordSet{}
+	}
+	f.left[k].add(sp, deadline)
+}
+
+// LeaveOut makes the Fake hold entries as recorded, but left out for lack of
+// room, until the next Replace. It must not enforce them already.
+func (f *Fake) LeaveOut(entries []Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range entries {
+		f.leaveOut(e.Kind, prefixSpan(e.Prefix), e.Deadline)
+	}
+}
+
 // LoseRecords makes the Fake behave as after a change with an unknown outcome:
-// its state is what the kernel holds, see Overlap.Merged.
+// its state is what the kernel holds, see Overlap.Merged, and what was left out
+// is unknown.
 func (f *Fake) LoseRecords() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.merged = true
+	f.merged, f.left = true, nil
 }
 
-// Unenforced returns the number of entries that wait for the allow list. The
-// Fake has no other limit.
+// Unenforced returns the number of entries that are left out and not covered by
+// others for as long as they should be.
 func (f *Fake) Unenforced() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.left
+	return f.unenforced()
+}
+
+func (f *Fake) unenforced() (n int) {
+	now := f.now()
+	for k, left := range f.left {
+		segs := f.records(k).segments(now)
+		for sp, deadline := range left {
+			if live(deadline, now) && !covered(segs, sp, deadline) {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // OnExpiry does nothing: the Fake needs no expiry timer.
@@ -473,6 +513,9 @@ func (f *Fake) Remove(p netip.Prefix) error {
 	for _, rs := range f.state {
 		delete(rs, sp)
 	}
+	for _, rs := range f.left {
+		delete(rs, sp)
+	}
 	return nil
 }
 
@@ -504,7 +547,7 @@ func (f *Fake) Flush() error {
 	if err := f.begin(Call{Op: "Flush"}); err != nil {
 		return err
 	}
-	f.state = map[Kind]recordSet{}
+	f.state, f.left = map[Kind]recordSet{}, nil
 	f.allow = nil
 	f.offenders = nil
 	return nil
