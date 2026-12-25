@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -35,6 +37,10 @@ const maxTTL = 100 * 365 * 24 * time.Hour
 
 const stateFile = "bans.json"
 
+// syncRetry is how often the engine tries to enforce all recorded bans while
+// the firewall does not hold them. A variable for tests.
+var syncRetry = time.Minute
+
 // Deps are the engine's collaborators. Keys, Replay, Protected and Caps are
 // required, and FW is too unless Caps says nf_tables is unavailable: then the
 // engine is observe-only and never uses FW. The rest default to the production
@@ -58,8 +64,13 @@ type Engine struct {
 	d    Deps
 	prot atomic.Pointer[safety.Protected]
 
-	mu    sync.Mutex // guards store and orders firewall + persist
-	store *banStore  // nil when observe-only
+	mu         sync.Mutex // guards the fields below and orders firewall + persist
+	store      *banStore  // nil when observe-only
+	unsaved    bool       // the last save failed
+	retry      *time.Timer
+	retryEvery time.Duration
+	syncErr    string // why the firewall does not hold exactly the store; "" if it does
+	closed     bool
 
 	iocMu    sync.Mutex // guards the verified IOC set cache
 	iocSet   *ioc.Set
@@ -131,7 +142,7 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	e := &Engine{d: d}
+	e := &Engine{d: d, retryEvery: syncRetry}
 	e.prot.Store(d.Protected)
 	if e.observeOnly() {
 		return e, nil
@@ -171,13 +182,68 @@ func (e *Engine) initFirewall() error {
 	if !haveState && !e.importKernel() {
 		return nil
 	}
-	err = e.replaceFromStore(now)
-	if errors.Is(err, nft.ErrTooLarge) {
-		// The records stay in bans.json. Not starting would protect even less.
-		e.d.Log.Error("not all bans are enforced", "err", err)
-		return nil
+	e.mu.Lock() // sync starts a timer
+	defer e.mu.Unlock()
+	if err = e.sync(); errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
+		return nil // sync logged it and tries again; not starting would protect even less
+	}
+	if err != nil {
+		e.stopSync()
 	}
 	return err
+}
+
+// sync makes the firewall hold exactly the recorded bans. If that fails it is
+// logged, once per reason, and tried again later; e.mu is held.
+func (e *Engine) sync() error {
+	err := e.replaceFromStore(e.d.Now())
+	if err != nil {
+		if err.Error() != e.syncErr {
+			e.d.Log.Error("not all bans are enforced; trying again", "err", err, "every", e.retryEvery, "saved_in_bans_json", !e.unsaved)
+		}
+		e.syncLater(err)
+		return err
+	}
+	if e.syncErr != "" {
+		e.d.Log.Info("all bans are enforced again")
+	}
+	e.stopSync()
+	return nil
+}
+
+// syncLater arranges for a sync because of err; e.mu is held.
+func (e *Engine) syncLater(err error) {
+	e.syncErr = err.Error()
+	if e.closed {
+		return
+	}
+	if e.retry == nil {
+		e.retry = time.AfterFunc(e.retryEvery, e.syncAgain)
+		return
+	}
+	e.retry.Reset(e.retryEvery)
+}
+
+func (e *Engine) stopSync() {
+	e.syncErr = ""
+	if e.retry != nil {
+		e.retry.Stop()
+		e.retry = nil
+	}
+}
+
+func (e *Engine) syncAgain() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.syncErr == "" {
+		return
+	}
+	if e.unsaved {
+		if err := e.save(); err != nil {
+			e.d.Log.Error("persist ban state", "err", err)
+		}
+	}
+	_ = e.sync() // logged there
 }
 
 // importKernel records and saves the bans and rate limits Ensure found in the
@@ -199,8 +265,10 @@ func (e *Engine) importKernel() bool {
 	}
 	e.d.Log.Warn("no bans.json: imported the bans and rate limits found in the kernel", "found", len(found), "records", len(e.store.recs))
 	if err := e.save(); err != nil {
-		// Without bans.json the next start imports them again.
-		e.d.Log.Error("persist ban state", "err", err)
+		// The next start imports them again, but only what the kernel holds then.
+		// If the sync after this fails too, some may exist only in this process
+		// until a save succeeds.
+		e.d.Log.Error("persist ban state: bans that are not enforced are lost if Turret stops before a save succeeds", "err", err)
 	}
 	return true
 }
@@ -320,13 +388,17 @@ func (e *Engine) Close() error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.closed = true
+	e.stopSync()
 	return errors.Join(e.save(), e.d.FW.Close())
 }
 
 // save persists the store (pruning expired records); e.mu is held. Every
 // save writes the full state, so a failed one is repaired by the next.
 func (e *Engine) save() error {
-	return e.store.persist(e.d.Now())
+	err := e.store.persist(e.d.Now())
+	e.unsaved = err != nil
+	return err
 }
 
 func originName(o safety.Origin) string {
@@ -518,14 +590,11 @@ func (e *Engine) netAction(c *cmd) outcome {
 			return refused("target %s overlaps protected range %s", prefix, hit)
 		}
 	}
-	if c.action == synapsev1.Action_ACTION_UNBAN && e.store.onlyPerm(prefix) && c.origin != safety.OriginAdmin {
-		return refused("permanent ban requires admin to lift")
+	if c.action == synapsev1.Action_ACTION_UNBAN {
+		return e.unbanAction(c, prefix)
 	}
 	if o, ok := e.commit(c); !ok {
 		return o
-	}
-	if c.action == synapsev1.Action_ACTION_UNBAN {
-		return e.unban(prefix)
 	}
 	return e.ban(c, prefix)
 }
@@ -559,6 +628,9 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 	}
 	now := e.d.Now()
 	if err := e.d.FW.Add(kind, p, ttl); err != nil {
+		if errors.Is(err, nft.ErrOutcomeUnknown) {
+			e.syncLater(err)
+		}
 		return failed("firewall: %v", err)
 	}
 	var exp int64
@@ -577,11 +649,84 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 	return applied("%s %s%s", kind, p, note)
 }
 
+// unbanAction lifts the ban on p unless another one would go on blocking it;
+// e.mu is held.
+func (e *Engine) unbanAction(c *cmd, p netip.Prefix) outcome {
+	blocking, reason, err := e.blocking(p)
+	if c.origin != safety.OriginAdmin && slices.ContainsFunc(blocking, func(b nft.Covering) bool { return b.Kind == nft.KindPerm }) {
+		return refused("permanent ban requires admin to lift")
+	}
+	if o, ok := e.commit(c); !ok {
+		return o
+	}
+	switch {
+	case err != nil:
+		return failed("firewall: %v", err)
+	case reason != "":
+		return failed("%s not lifted: %s", p, reason)
+	}
+	return e.unban(p)
+}
+
+// blocking returns every ban that covers p, recorded or only in the firewall,
+// one for exactly p included. The reason is not empty if removing the one for
+// exactly p would leave p blocked.
+func (e *Engine) blocking(p netip.Prefix) (all []nft.Covering, reason string, err error) {
+	recorded := e.store.overlap(p, e.d.Now())
+	fw, err := e.d.FW.Overlap(p)
+	if err == nil && fw.Merged && (len(fw.Covering) > 0 || fw.Inside > 0) {
+		_ = e.sync() // gives the firewall the recorded prefixes; if it fails, fw stays merged
+		fw, err = e.d.FW.Overlap(p)
+	}
+	all = slices.Concat(recorded.Covering, fw.Covering)
+	if err != nil {
+		return all, "", err
+	}
+	last := lastOther(all, p)
+	switch {
+	case last != nil && len(last.Prefixes) == 1:
+		return all, fmt.Sprintf("still blocked by %s; unban %s instead", describe(last), last.Prefixes[0]), nil
+	case last != nil:
+		return all, fmt.Sprintf("still blocked by %s, a range the kernel merged; try again when all bans are enforced", describe(last)), nil
+	case fw.Merged && fw.Inside > 0:
+		return all, "the kernel blocks parts of it through ranges it merged; try again when all bans are enforced", nil
+	}
+	return all, "", nil
+}
+
+// lastOther returns the ban that lasts longest of those not for exactly p.
+func lastOther(all []nft.Covering, p netip.Prefix) *nft.Covering {
+	var last *nft.Covering
+	for i := range all {
+		b := &all[i]
+		if len(b.Prefixes) == 1 && b.Prefixes[0] == p {
+			continue
+		}
+		if last == nil || b.Deadline.IsZero() || (!last.Deadline.IsZero() && b.Deadline.After(last.Deadline)) {
+			last = b
+		}
+	}
+	return last
+}
+
+func describe(b *nft.Covering) string {
+	names := make([]string, len(b.Prefixes))
+	for i, p := range b.Prefixes {
+		names[i] = p.String()
+	}
+	end := "never expires"
+	if !b.Deadline.IsZero() {
+		end = "expires " + b.Deadline.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("%s %s (%s)", b.Kind, strings.Join(names, "+"), end)
+}
+
 // unban removes p from the firewall and the state; e.mu is held.
 // unban persists the removal before touching the firewall. bans.json is
 // authoritative on restart, so lifting a ban the state file still holds would
 // let the next start re-apply it after the caller was told it was removed.
-// Either step failing leaves state and kernel as they were.
+// Either step failing leaves state and kernel as they were; if the firewall
+// cannot tell, a sync restores the ban.
 func (e *Engine) unban(p netip.Prefix) outcome {
 	prev := maps.Clone(e.store.recs)
 	e.store.deletePrefix(p)
@@ -595,7 +740,13 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 		if perr := e.save(); perr != nil {
 			e.d.Log.Error("restore ban state after failed unban", "err", perr)
 		}
+		if errors.Is(err, nft.ErrOutcomeUnknown) {
+			e.syncLater(err)
+		}
 		return failed("firewall: %v", err)
+	}
+	if n := e.store.overlap(p, e.d.Now()).Inside; n > 0 {
+		return applied("unban %s; %d narrower ban(s) inside it remain", p, n)
 	}
 	return applied("unban %s", p)
 }

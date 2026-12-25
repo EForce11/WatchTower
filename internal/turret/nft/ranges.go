@@ -40,6 +40,8 @@ func (s span) contains(o span) bool {
 	return s.lo.Compare(o.lo) <= 0 && (s.open || (!o.open && o.hi.Compare(s.hi) <= 0))
 }
 
+func (s span) overlaps(o span) bool { return s.covers(o.lo) || o.covers(s.lo) }
+
 // prefixes returns the fewest prefixes that cover exactly s.
 func (s span) prefixes() []netip.Prefix {
 	var out []netip.Prefix
@@ -247,8 +249,14 @@ func (rs recordSet) segments(now time.Time) []segment {
 	return out
 }
 
-// covered reports whether segs, as returned by segments, block all of sp.
-func covered(segs []segment, sp span) bool {
+// deadlineSlack is how much earlier than wanted an enforced deadline may be to
+// count as the same: bans.json rounds up to a second, the kernel's timers round
+// down a little.
+const deadlineSlack = time.Second + 20*time.Millisecond
+
+// covered reports whether segs, as returned by segments, block all of sp until
+// the given deadline (zero = forever).
+func covered(segs []segment, sp span, until time.Time) bool {
 	i, _ := slices.BinarySearchFunc(segs, sp.lo, func(s segment, a netip.Addr) int {
 		if s.covers(a) {
 			return 0
@@ -256,12 +264,39 @@ func covered(segs []segment, sp span) bool {
 		return s.lo.Compare(a)
 	})
 	for ; i < len(segs) && segs[i].covers(sp.lo); i++ {
+		if end := segs[i].deadline; !end.IsZero() && (until.IsZero() || end.Add(deadlineSlack).Before(until)) {
+			return false
+		}
 		if segs[i].contains(sp) {
 			return true
 		}
 		sp.lo = segs[i].hi // the rest must be in the segments right after it
 	}
 	return false
+}
+
+// expiredOver reports whether a record that is over, but not pruned yet,
+// overlaps sp.
+func (rs recordSet) expiredOver(sp span, now time.Time) bool {
+	for s, deadline := range rs {
+		if !live(deadline, now) && s.overlaps(sp) {
+			return true
+		}
+	}
+	return false
+}
+
+// overlap adds the live records that affect sp to o.
+func (rs recordSet) overlap(o *Overlap, k Kind, sp span, now time.Time) {
+	for s, deadline := range rs {
+		switch {
+		case !live(deadline, now) || !s.overlaps(sp):
+		case s.contains(sp):
+			o.Covering = append(o.Covering, Covering{Kind: k, Prefixes: s.prefixes(), Deadline: deadline})
+		default:
+			o.Inside++
+		}
+	}
 }
 
 // entries returns the live records as prefixes for k.

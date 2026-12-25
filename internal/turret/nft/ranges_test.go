@@ -91,12 +91,19 @@ func TestSegmentsMatchReference(t *testing.T) {
 		for range 8 {
 			a := addrs[rnd.IntN(refSize)]
 			p := netip.PrefixFrom(a, a.BitLen()-rnd.IntN(7)).Masked()
+			var until time.Time
+			if m := rnd.IntN(8); m > 0 {
+				until = now.Add(time.Duration(m) * time.Minute)
+			}
+			longEnough := func(s segment) bool {
+				return s.deadline.IsZero() || (!until.IsZero() && !s.deadline.Before(until))
+			}
 			all := true
 			for _, a := range addrs {
-				all = all && (!p.Contains(a) || slices.ContainsFunc(want, func(s segment) bool { return s.covers(a) }))
+				all = all && (!p.Contains(a) || slices.ContainsFunc(want, func(s segment) bool { return s.covers(a) && longEnough(s) }))
 			}
-			if c := covered(got, prefixSpan(p)); c != all {
-				t.Fatalf("seed %d round %d: covered(%v, %s) = %v", seed, round, got, p, c)
+			if c := covered(got, prefixSpan(p), until); c != all {
+				t.Fatalf("seed %d round %d: covered(%v, %s, %v) = %v", seed, round, got, p, until, c)
 			}
 		}
 		assertPrefixes(t, addrs, got)

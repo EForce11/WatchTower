@@ -41,6 +41,10 @@ var ErrStateLost = errors.New("nft: table replaced, but not all of its entries c
 // transaction than the kernel accepts from this process. Nothing was changed.
 var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
+// ErrOutcomeUnknown is wrapped by an error that means the kernel got a change,
+// but its answer was lost: the change may or may not be in effect.
+var ErrOutcomeUnknown = errors.New("nft: the kernel's answer was lost, the change may be in effect")
+
 // FloodPolicy is the metering part of the table layout. Thresholds are per
 // source address and are ignored when Mode is off.
 type FloodPolicy struct {
