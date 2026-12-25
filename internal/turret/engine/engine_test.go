@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -92,6 +93,11 @@ func testProtected(t *testing.T, cfg *config.Config) *safety.Protected {
 	return p
 }
 
+func fullCaps() capability.Report {
+	ok := capability.Check{Status: capability.StatusOK}
+	return capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok}
+}
+
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	dir := t.TempDir()
@@ -126,6 +132,7 @@ func newEnv(t *testing.T) *env {
 		Keys:      keys,
 		Protected: testProtected(t, &cfg),
 		FW:        e.fw,
+		Caps:      fullCaps(),
 		IOC:       func() (*ioc.Set, error) { return &ioc.Set{}, nil },
 		Kill: func(pid int, exe string, start uint64) error {
 			e.mu.Lock()

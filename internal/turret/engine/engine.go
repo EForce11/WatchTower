@@ -18,6 +18,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -34,14 +35,17 @@ const maxTTL = 100 * 365 * 24 * time.Hour
 
 const stateFile = "bans.json"
 
-// Deps are the engine's collaborators. Keys, Replay, Protected and FW are
-// required; the rest default to the production implementations.
+// Deps are the engine's collaborators. Keys, Replay, Protected and Caps are
+// required, and FW is too unless Caps says nf_tables is unavailable: then the
+// engine is observe-only and never uses FW. The rest default to the production
+// implementations.
 type Deps struct {
 	Cfg       config.Config
 	Keys      *verify.Keyring
 	Replay    *replay.Cache // opened with the same clock as Now
 	Protected *safety.Protected
 	FW        nft.Firewall
+	Caps      capability.Report
 	IOC       func() (*ioc.Set, error)
 	Kill      func(pid int, exe string, start uint64) error
 	KillTemp  func(pid int, s *ioc.Set) (string, error)
@@ -55,7 +59,7 @@ type Engine struct {
 	prot atomic.Pointer[safety.Protected]
 
 	mu    sync.Mutex // guards store and orders firewall + persist
-	store *banStore
+	store *banStore  // nil when observe-only
 
 	iocMu    sync.Mutex // guards the verified IOC set cache
 	iocSet   *ioc.Set
@@ -105,12 +109,20 @@ func (e *Engine) iocSetCached() (*ioc.Set, error) {
 }
 
 // New validates deps, loads persisted bans, prepares the firewall, installs
-// the allow list and re-applies unexpired bans.
+// the allow list and re-applies unexpired bans. When observe-only it only
+// validates deps: bans.json is neither read nor written, so it is intact for
+// the next start with a working firewall.
 //
 //nolint:gocritic // signature fixed by the Task 6 contract; called once
 func New(d Deps) (*Engine, error) {
-	if d.Keys == nil || d.Replay == nil || d.Protected == nil || d.FW == nil {
-		return nil, errors.New("engine: Keys, Replay, Protected and FW are required")
+	if d.Keys == nil || d.Replay == nil || d.Protected == nil {
+		return nil, errors.New("engine: Keys, Replay and Protected are required")
+	}
+	if !d.Caps.Complete() {
+		return nil, errors.New("engine: Caps is required: run the capability checks first")
+	}
+	if d.Caps.NFTables.OK() && d.FW == nil {
+		return nil, errors.New("engine: FW is required when nf_tables is available")
 	}
 	if d.Cfg.StateDir == "" {
 		return nil, errors.New("engine: state_dir is required")
@@ -119,30 +131,44 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	now := d.Now()
-	statePath := filepath.Join(d.Cfg.StateDir, stateFile)
+	e := &Engine{d: d}
+	e.prot.Store(d.Protected)
+	if e.observeOnly() {
+		return e, nil
+	}
+	if err := e.initFirewall(); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// observeOnly reports whether network enforcement is unavailable. Neither the
+// firewall nor the ban store may be used then.
+func (e *Engine) observeOnly() bool { return !e.d.Caps.NFTables.OK() }
+
+// initFirewall loads the ban state and brings the firewall in line with it.
+func (e *Engine) initFirewall() error {
+	now := e.d.Now()
+	statePath := filepath.Join(e.d.Cfg.StateDir, stateFile)
 	_, statErr := os.Stat(statePath)
 	haveState := statErr == nil
 	store, err := loadStore(statePath, now)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	e := &Engine{d: d, store: store}
-	e.prot.Store(d.Protected)
-	if err := d.FW.Ensure(); err != nil {
-		return nil, fmt.Errorf("engine: firewall ensure: %w", err)
+	e.store = store
+	if err := e.d.FW.Ensure(); err != nil {
+		return fmt.Errorf("engine: firewall ensure: %w", err)
 	}
-	if err := d.FW.SetAllow(d.Protected.Prefixes()); err != nil {
-		return nil, fmt.Errorf("engine: set allow list: %w", err)
+	if err := e.d.FW.SetAllow(e.d.Protected.Prefixes()); err != nil {
+		return fmt.Errorf("engine: set allow list: %w", err)
 	}
 	// bans.json is authoritative once it exists; without it (first run or
 	// lost state) whatever Ensure imported from the kernel is kept.
 	if haveState {
-		if err := e.replaceFromStore(now); err != nil {
-			return nil, err
-		}
+		return e.replaceFromStore(now)
 	}
-	return e, nil
+	return nil
 }
 
 // fillDefaults installs production implementations for unset optional deps.
@@ -202,6 +228,9 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.prot.Store(p)
+	if e.observeOnly() {
+		return nil
+	}
 	return e.d.FW.SetAllow(p.Prefixes())
 }
 
@@ -230,8 +259,12 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 }
 
 // Close flushes ban state that could not be persisted earlier and stops the
-// firewall's background work (its kernel contents stay in place).
+// firewall's background work (its kernel contents stay in place). When
+// observe-only there is nothing to flush or stop.
 func (e *Engine) Close() error {
+	if e.observeOnly() {
+		return nil
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return errors.Join(e.save(), e.d.FW.Close())
@@ -329,6 +362,10 @@ func failed(format string, args ...any) outcome {
 	return outcome{synapsev1.TurretResult_TURRET_RESULT_FAILED, fmt.Sprintf(format, args...)}
 }
 
+func replayed() outcome {
+	return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY, "command already processed"}
+}
+
 func applied(format string, args ...any) outcome {
 	return outcome{synapsev1.TurretResult_TURRET_RESULT_APPLIED, fmt.Sprintf(format, args...)}
 }
@@ -352,7 +389,7 @@ func (e *Engine) commit(c *cmd) (outcome, bool) {
 	case err == nil:
 		return outcome{}, true
 	case errors.Is(err, replay.ErrSeen):
-		return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY, "command already processed"}, false
+		return replayed(), false
 	default:
 		return failed("replay cache: %v", err), false
 	}
@@ -361,6 +398,9 @@ func (e *Engine) commit(c *cmd) (outcome, bool) {
 func (e *Engine) dispatch(c *cmd) outcome {
 	if d := safety.Check(c.origin, c.action, c.ttl); !d.Allowed {
 		return outcome{d.Result, d.Reason}
+	}
+	if o, ok := e.checkCapability(c); !ok {
+		return o
 	}
 	switch c.action {
 	case synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM,
@@ -371,6 +411,33 @@ func (e *Engine) dispatch(c *cmd) outcome {
 	default:
 		return failed("not implemented in v0.4.0")
 	}
+}
+
+// checkCapability refuses actions this host cannot carry out. Like a safety
+// refusal it has no side effect, so the command_id is not recorded; a command
+// that was already processed is still reported as a replay.
+func (e *Engine) checkCapability(c *cmd) (outcome, bool) {
+	var o outcome
+	switch c.action {
+	case synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM,
+		synapsev1.Action_ACTION_RATE_LIMIT, synapsev1.Action_ACTION_UNBAN:
+		if !e.observeOnly() {
+			return outcome{}, true
+		}
+		o = failed("enforcement unavailable: %s", e.d.Caps.NFTables.Reason)
+	case synapsev1.Action_ACTION_KILL_PROCESS, synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
+		if e.d.Caps.Pidfd.OK() {
+			return outcome{}, true
+		}
+		// No fallback to kill(2): it would reintroduce PID reuse.
+		o = refused("unsupported on this kernel")
+	default:
+		return outcome{}, true
+	}
+	if e.d.Replay.Seen(c.id) {
+		return replayed(), false
+	}
+	return o, false
 }
 
 func isSingle(p netip.Prefix) bool { return p.Bits() == p.Addr().BitLen() }

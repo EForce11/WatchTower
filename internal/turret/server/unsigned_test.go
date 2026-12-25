@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -67,7 +68,9 @@ func realEngine(t *testing.T) (*engine.Engine, *nft.Fake, ed25519.PrivateKey) {
 		t.Fatal(err)
 	}
 	fw := nft.NewFake()
-	eng, err := engine.New(engine.Deps{Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, FW: fw})
+	ok := capability.Check{Status: capability.StatusOK}
+	caps := capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok}
+	eng, err := engine.New(engine.Deps{Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, FW: fw, Caps: caps})
 	if err != nil {
 		t.Fatal(err)
 	}

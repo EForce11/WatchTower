@@ -3,23 +3,16 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/nftables"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/EForce11/WatchTower/internal/turret/verify"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -31,7 +24,7 @@ func TestServeSmoke(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	cfgPath, sock, key := writeSmokeConfig(t, dir)
+	cfgPath, sock, key := writeServeConfig(t, dir)
 
 	cmd := exec.Command(bin, "serve", "--config", cfgPath)
 	cmd.Stderr = os.Stderr
@@ -60,6 +53,7 @@ func TestServeSmoke(t *testing.T) {
 	if !hasTable(t) {
 		t.Fatal("table inet watchtower missing after APPLIED")
 	}
+	doctorBesideDaemon(t)
 	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
 		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
 	}
@@ -81,67 +75,31 @@ func TestServeSmoke(t *testing.T) {
 	}
 }
 
-// signedBan is a short automation-signed BAN_TEMP for the smoke agent.
-func signedBan(t *testing.T, key ed25519.PrivateKey) *synapsev1.TurretRequest {
+// doctorBesideDaemon runs the real checks while the daemon holds its lock and
+// its table, and expects neither to be disturbed.
+func doctorBesideDaemon(t *testing.T) {
 	t.Helper()
-	now := time.Now().Unix()
-	payload, err := proto.Marshal(&synapsev1.CommandPayload{
-		CommandId: "smoke-1", AgentId: "smoke", IssuedAt: now, ExpiresAt: now + 60,
-		Action: synapsev1.Action_ACTION_BAN_TEMP, Target: "203.0.113.9", TtlSeconds: 60,
-	})
+	code, stdout, stderr := runCmd(t, "doctor")
+	if code != 0 || strings.Count(stdout, "✔") != 3 {
+		t.Fatalf("doctor code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	c, err := nftables.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, ok := key.Public().(ed25519.PublicKey)
-	if !ok {
-		t.Fatal("not an ed25519 key")
-	}
-	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{
-		Payload: payload, Signature: ed25519.Sign(key, payload), KeyId: verify.KeyID(pub),
-		Scheme: synapsev1.SignatureScheme_SIGNATURE_SCHEME_ED25519,
-	}}}
-}
-
-func writeSmokeConfig(t *testing.T, dir string) (cfgPath, sock string, key ed25519.PrivateKey) {
-	t.Helper()
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	tabs, err := c.ListTables()
 	if err != nil {
 		t.Fatal(err)
 	}
-	der, err := x509.MarshalPKIXPublicKey(pub)
+	if len(tabs) != 1 || tabs[0].Name != "watchtower" {
+		t.Fatalf("tables after doctor = %v, want only watchtower", tabs)
+	}
+	set, err := c.GetSetByName(tabs[0], "ban4")
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyPath := filepath.Join(dir, "automation.pub")
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sock = filepath.Join(dir, "run", "turret.sock")
-	cfg := "agent_id: smoke\ncore_endpoint: 10.0.0.1:50051\n" +
-		"state_dir: " + filepath.Join(dir, "state") + "\n" +
-		"socket_path: " + sock + "\nsocket_group: root\n" +
-		"automation_key: " + keyPath + "\n" +
-		"admin_keys_dir: " + filepath.Join(dir, "admin") + "\n" +
-		"whitelist_file: " + filepath.Join(dir, "none") + "\n" +
-		"allowed_uids: [" + strconv.Itoa(os.Getuid()) + "]\n"
-	cfgPath = filepath.Join(dir, "turret.yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return cfgPath, sock, key
-}
-
-func dialRetry(t *testing.T, sock string) net.Conn {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		c, err := net.Dial("unix", sock)
-		if err == nil {
-			return c
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dial %s: %v", sock, err)
-		}
-		time.Sleep(50 * time.Millisecond)
+	if elems, err := c.GetSetElements(set); err != nil || len(elems) == 0 {
+		t.Fatalf("ban lost after doctor: %v %v", elems, err)
 	}
 }
 
