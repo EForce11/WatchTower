@@ -222,6 +222,16 @@ func udpBurst(t *testing.T, p *peer, n int, local, addr string) {
 	}
 }
 
+// mustLast fails if a block that began at or after since is already over
+// clearly before blockFor has passed.
+func mustLast(t *testing.T, since time.Time, blockFor time.Duration) {
+	t.Helper()
+	const margin = 500 * time.Millisecond
+	if d := time.Since(since); d < blockFor-margin {
+		t.Fatalf("block ended %v after the last flood packets, want about %v", d, blockFor)
+	}
+}
+
 // mustReleaseWithin keeps connecting every 500 ms until it succeeds.
 func mustReleaseWithin(t *testing.T, p *peer, local, addr string, d time.Duration) {
 	t.Helper()
@@ -243,13 +253,18 @@ func TestSynFloodAudit(t *testing.T) {
 	p := newPeer(t)
 	addr := listenA(t)
 	fw := floodFW(t, lowPolicy(config.FloodAudit))
-	for i := range 60 {
+	eventually(t, 10*time.Second, "the flood to be recorded", func() bool {
+		mustSynBurst(t, p, bHost, addr)
+		return isOffender(t, fw, MeterSYN, bHost)
+	})
+	// Still flooding, and nothing is dropped.
+	for i := range 20 {
+		mustSynBurst(t, p, bHost, addr)
 		if err := p.dialFrom(bHost, addr); err != nil {
 			t.Fatalf("connection %d: %v", i, err)
 		}
 	}
 	mustOffend(t, fw, MeterSYN, bHost)
-	mustReachFrom(t, p, bHost, addr)
 }
 
 // The SYN rate is judged per source, and a block ends block_for after the
@@ -263,6 +278,7 @@ func TestSynFloodEnforceAndRetryDoesNotExtendBlock(t *testing.T) {
 		mustReachFrom(t, p, fam.host, addr)
 		mustHaveNoOffenders(t, fw)
 
+		flood := time.Now()
 		mustSynBurst(t, p, fam.host, addr)
 		mustOffend(t, fw, MeterSYN, fam.host)
 		mustBeBlockedFrom(t, p, fam.host, addr)
@@ -270,6 +286,7 @@ func TestSynFloodEnforceAndRetryDoesNotExtendBlock(t *testing.T) {
 		// The failed dial above is part of the retrying; the block started
 		// before it, so this bound is generous only by that dial.
 		mustReleaseWithin(t, p, fam.host, addr, pol.BlockFor+releaseSlack)
+		mustLast(t, flood, pol.BlockFor)
 	})
 }
 
@@ -282,7 +299,9 @@ func TestSustainedFloodStaysBlocked(t *testing.T) {
 	fw := floodFW(t, pol)
 	mustSynBurst(t, p, bHost, addr)
 	mustOffend(t, fw, MeterSYN, bHost)
+	var last time.Time
 	for end := time.Now().Add(2*pol.BlockFor + pol.BlockFor/2); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		last = time.Now()
 		// 200 SYN/s unless the machine is ten times too slow.
 		if err := p.synBurst(10, bHost, addr); err != nil {
 			t.Fatal(err)
@@ -291,6 +310,7 @@ func TestSustainedFloodStaysBlocked(t *testing.T) {
 	}
 	mustBeBlockedFrom(t, p, bHost, addr)
 	mustReleaseWithin(t, p, bHost, addr, pol.BlockFor+releaseSlack)
+	mustLast(t, last, pol.BlockFor)
 }
 
 func TestPacketFloodEnforce(t *testing.T) {
@@ -326,8 +346,10 @@ func TestConnLimitEnforce(t *testing.T) {
 
 		// The dropped attempts do not count for good: once a held connection
 		// is gone there is room for one more.
+		flood := time.Now()
 		_ = p.synBurst(5, fam.host, addr)
 		eventually(t, pol.BlockFor+releaseSlack, "conn block to end", func() bool { return len(offenders(t, fw)) == 0 })
+		mustLast(t, flood, pol.BlockFor)
 		pingPong(t, held[0], 1) // the held connections survived the block
 		_ = held[0].Close()
 		mustReleaseWithin(t, p, fam.host, addr, 2*pol.BlockFor+releaseSlack)

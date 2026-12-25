@@ -157,7 +157,10 @@ func (e *Engine) initFirewall() error {
 		return err
 	}
 	e.store = store
-	if err := e.d.FW.Ensure(); err != nil {
+	if err := e.d.FW.Ensure(); errors.Is(err, nft.ErrStateLost) {
+		// The firewall works; refusing to start would protect less.
+		e.d.Log.Error("firewall table was replaced and lost entries", "err", err, "restored_from_bans_json", haveState)
+	} else if err != nil {
 		return fmt.Errorf("engine: firewall ensure: %w", err)
 	}
 	if err := e.d.FW.SetAllow(e.d.Protected.Prefixes()); err != nil {
@@ -421,10 +424,14 @@ func (e *Engine) checkCapability(c *cmd) (outcome, bool) {
 	switch c.action {
 	case synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM,
 		synapsev1.Action_ACTION_RATE_LIMIT, synapsev1.Action_ACTION_UNBAN:
-		if !e.observeOnly() {
+		switch {
+		case e.observeOnly():
+			o = failed("enforcement unavailable: %s", e.d.Caps.NFTables.Reason)
+		case c.action == synapsev1.Action_ACTION_RATE_LIMIT && !e.d.Caps.FloodExprs.OK():
+			o = failed("rate limiting unavailable: %s", e.d.Caps.FloodExprs.Reason)
+		default:
 			return outcome{}, true
 		}
-		o = failed("enforcement unavailable: %s", e.d.Caps.NFTables.Reason)
 	case synapsev1.Action_ACTION_KILL_PROCESS, synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
 		if e.d.Caps.Pidfd.OK() {
 			return outcome{}, true

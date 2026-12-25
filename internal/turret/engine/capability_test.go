@@ -2,8 +2,12 @@ package engine
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,6 +154,81 @@ func TestObserveOnlyIgnoresTypedNilFirewall(t *testing.T) {
 	}
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+const noFlood = "probing dynamic set, limit and ct count rules: no such file"
+
+// setFloodExprs restarts e with a given flood expression check and a firewall
+// that starts empty, as after a reboot.
+func (e *env) setFloodExprs(c capability.Check) {
+	e.t.Helper()
+	if err := e.eng.Close(); err != nil {
+		e.t.Fatal(err)
+	}
+	e.fw = nft.NewFakeAt(e.clk.Now)
+	e.deps.FW, e.deps.Caps.FloodExprs = e.fw, c
+	e.start()
+}
+
+func TestRateLimitUnavailable(t *testing.T) {
+	const reply = "rate limiting unavailable: " + noFlood
+	const limited = "203.0.113.5"
+	e := newEnv(t)
+	done := e.auto("done", synapsev1.Action_ACTION_RATE_LIMIT, limited, 600)
+	e.expect(done, okRes)
+	e.setFloodExprs(capability.Check{Status: capability.StatusDegraded, Reason: noFlood})
+
+	req := e.auto("rl", synapsev1.Action_ACTION_RATE_LIMIT, "203.0.113.6", 60)
+	e.expectDetail(req, failedRes, reply)
+	if e.deps.Replay.Seen("rl") {
+		t.Error("refused command burned its id")
+	}
+	e.expect(done, replayRef)
+	forged := e.sign(e.admKey, e.autoPub, e.payload("f", synapsev1.Action_ACTION_RATE_LIMIT, "203.0.113.6", 60, 60))
+	if r := e.expect(forged, sigRef); r.GetDetail() == reply {
+		t.Error("badly signed command learned about capabilities")
+	}
+	// Everything else on the network still works and saves the state.
+	e.expect(e.auto("ban", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.7", 600), okRes)
+	e.expect(e.admin("perm", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.8", 0), okRes)
+	e.expect(e.admin("unban", synapsev1.Action_ACTION_UNBAN, "203.0.113.8", 0), okRes)
+
+	e.setFloodExprs(capability.Check{Status: capability.StatusOK})
+	if !e.fw.Has(nft.KindRateLimit, pfx(limited+"/32")) || !e.fw.Has(nft.KindBan, pfx("203.0.113.7/32")) {
+		t.Fatal("rate limit or ban lost during the run without rate limiting")
+	}
+	e.expect(req, okRes)
+}
+
+// Without nf_tables the more fundamental reason is reported.
+func TestRateLimitObserveOnlyReason(t *testing.T) {
+	e := newEnv(t)
+	e.deps.Caps.FloodExprs = capability.Check{Status: capability.StatusDegraded, Reason: noFlood}
+	e.observeOnly()
+	e.expectDetail(e.auto("a", synapsev1.Action_ACTION_RATE_LIMIT, "203.0.113.9", 60), failedRes, noNFTReply)
+}
+
+func TestLostKernelStateIsLoggedNotFatal(t *testing.T) {
+	e := newEnv(t)
+	e.expect(e.auto("ban", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.7", 600), okRes)
+	var logs bytes.Buffer
+	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	e.fw = nft.NewFakeAt(e.clk.Now)
+	e.deps.FW = e.fw
+	e.fw.FailNext(fmt.Errorf("%w: ban4: unexpected set type", nft.ErrStateLost))
+	e.start()
+	if l := logs.String(); !strings.Contains(l, "level=ERROR") || !strings.Contains(l, "ban4") || !strings.Contains(l, "restored_from_bans_json=true") {
+		t.Fatalf("log = %s", l)
+	}
+	if !e.fw.Has(nft.KindBan, pfx("203.0.113.7/32")) || len(e.fw.Allow()) == 0 {
+		t.Fatal("bans.json and the allow list must be applied after a lossy rebuild")
+	}
+	// Any other failure still stops the start.
+	d := e.deps
+	e.fw.FailNext(errors.New("boom"))
+	if _, err := New(d); err == nil {
+		t.Fatal("New ignored a failed Ensure")
 	}
 }
 

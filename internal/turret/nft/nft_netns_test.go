@@ -344,8 +344,10 @@ func wantSets(p FloodPolicy) []wantSet {
 			wantSet{name: "ban" + f.suffix, key: f.key, interval: true, timeout: true},
 			wantSet{name: "perm" + f.suffix, key: f.key, interval: true},
 			wantSet{name: "ratelim" + f.suffix, key: f.key, timeout: true},
-			wantSet{name: "allow" + f.suffix, key: f.key, interval: true},
-			meter("rlmeter", time.Minute))
+			wantSet{name: "allow" + f.suffix, key: f.key, interval: true})
+		if !p.NoRateLimit {
+			out = append(out, meter("rlmeter", time.Minute))
+		}
 		if p.Mode != config.FloodOff {
 			out = append(out, meter("fgsyn", time.Minute), meter("fgpkt", time.Minute), meter("fgconn", 0),
 				meter("offsyn", p.BlockFor), meter("offpkt", p.BlockFor), meter("offconn", p.BlockFor))
@@ -361,9 +363,13 @@ func wantRules(p FloodPolicy) []string {
 		"ip saddr @allow4 accept", "ip6 saddr @allow6 accept",
 		"ip saddr @perm4 drop", "ip6 saddr @perm6 drop",
 		"ip saddr @ban4 drop", "ip6 saddr @ban6 drop",
-		"ip saddr @ratelim4 update @rlmeter4 { ip saddr limit rate over 2/1s burst 4 } drop",
-		"ip6 saddr @ratelim6 update @rlmeter6 { ip6 saddr limit rate over 2/1s burst 4 } drop",
 	}
+	if p.NoRateLimit {
+		return out
+	}
+	out = append(out,
+		"ip saddr @ratelim4 update @rlmeter4 { ip saddr limit rate over 2/1s burst 4 } drop",
+		"ip6 saddr @ratelim6 update @rlmeter6 { ip6 saddr limit rate over 2/1s burst 4 } drop")
 	if p.Mode == config.FloodOff {
 		return out
 	}
@@ -659,23 +665,31 @@ func installV040(t *testing.T) {
 func TestEnsureReplacesV040TableAtomically(t *testing.T) {
 	for _, mode := range []config.FloodMode{config.FloodOff, config.FloodAudit, config.FloodEnforce} {
 		t.Run(string(mode), func(t *testing.T) {
+			peer := newPeer(t)
+			addr, addr6 := listenA(t), echoIn(t, nil, "fd99::1")
 			p := auditPolicy()
 			p.Mode = mode
 			installV040(t)
-			fw := newFWWith(t, p)
-			gen := rulesetGen(t)
-			if err := fw.Ensure(); err != nil {
-				t.Fatal(err)
+			before := newFW(t) // only used to fill the sets, which v0.4.0 has too
+			old := seedOldTable(t, before)
+			_ = before.Close()
+			if len(kernelRules(t, "input")) != 8 {
+				t.Fatal("setup: not a v0.4.0 table any more")
 			}
-			// One transaction: at no point was there no table.
+			gen := rulesetGen(t)
+			fw := restartedWith(t, p)
+			// One transaction: at no point was there no table, or one without
+			// the bans.
 			if got := rulesetGen(t) - gen; got != 1 {
 				t.Errorf("Ensure took %d transactions, want 1", got)
 			}
 			assertLayout(t, p)
-			// The new instance can work with it right away.
-			if err := fw.Add(KindBan, netip.MustParsePrefix("203.0.113.7/32"), time.Hour); err != nil {
+			old.mustBeEnforced(t, peer, addr, addr6)
+			// The imported records are what later changes build on.
+			if err := fw.Add(KindBan, mp("203.0.113.7/32"), time.Hour); err != nil {
 				t.Fatal(err)
 			}
+			old.mustBeListed(t)
 		})
 	}
 }
@@ -701,10 +715,9 @@ func TestEnsureKeepsTableWhenPolicyUnchanged(t *testing.T) {
 	}
 }
 
-// A changed policy rebuilds the table empty: restoring the bans is the
-// caller's job (engine.initFirewall does it with Replace).
+// A changed policy rebuilds the table in one transaction, entries included.
+// What Replace then says wins.
 func TestEnsureRecreatesOnPolicyChange(t *testing.T) {
-	ban := Entry{Kind: KindBan, Prefix: netip.MustParsePrefix("203.0.113.9/32"), Deadline: time.Now().Add(time.Hour)}
 	for name, change := range map[string]func(*FloodPolicy){
 		"enforce":    func(p *FloodPolicy) { p.Mode = config.FloodEnforce },
 		"off":        func(p *FloodPolicy) { p.Mode = config.FloodOff },
@@ -716,25 +729,33 @@ func TestEnsureRecreatesOnPolicyChange(t *testing.T) {
 		"block_for":  func(p *FloodPolicy) { p.BlockFor += time.Second },
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := newFW(t).Ensure(); err != nil {
-				t.Fatal(err)
-			}
+			peer := newPeer(t)
+			addr, addr6 := listenA(t), echoIn(t, nil, "fd99::1")
+			first := ensured(t)
+			old := seedOldTable(t, first)
+			_ = first.Close()
 			p := auditPolicy()
 			change(&p)
 			// There and back, so both directions are covered.
 			for _, to := range []FloodPolicy{p, auditPolicy()} {
+				gen := rulesetGen(t)
 				fw := restartedWith(t, to)
-				if hasStart(t, "ban4", ban.Prefix.Addr()) {
-					t.Fatal("table was not rebuilt")
+				if got := rulesetGen(t) - gen; got != 1 {
+					t.Fatalf("Ensure took %d transactions, want one rebuild", got)
 				}
 				assertLayout(t, to)
-				if err := fw.Replace([]Entry{ban}); err != nil {
-					t.Fatal(err)
-				}
-				if !hasStart(t, "ban4", ban.Prefix.Addr()) {
-					t.Fatal("ban not restored by Replace")
+				old.mustBeListed(t)
+				if to.Mode != config.FloodAudit {
+					old.mustBeEnforced(t, peer, addr, addr6)
 				}
 				_ = fw.Close()
+			}
+			ban := Entry{Kind: KindBan, Prefix: mp("203.0.113.9/32"), Deadline: time.Now().Add(time.Hour)}
+			if err := restarted(t).Replace([]Entry{ban}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasStart(t, "ban4", ban.Prefix.Addr()) || hasStart(t, "ban4", netip.MustParseAddr(bHost)) || len(setElems(t, "perm6")) != 0 {
+				t.Fatal("Replace must win over the carried-over entries")
 			}
 		})
 	}
@@ -801,11 +822,7 @@ func TestEnsureOtherFailureIsNotUnsupported(t *testing.T) {
 	if !ok {
 		t.Fatal("NewNFT returned another type")
 	}
-	for i := range fw.layout.sets {
-		if fw.layout.sets[i].name == "ban4" {
-			fw.layout.sets[i].name = "ban6" // EEXIST-like conflict and a missing set
-		}
-	}
+	fw.layout.add("", saddr(false), lookup("missing", false), verdict(expr.VerdictDrop))
 	if err := fw.Ensure(); err == nil || errors.Is(err, ErrUnsupported) {
 		t.Fatalf("err = %v, want a plain error", err)
 	}
@@ -833,37 +850,78 @@ func TestEnsureCreatesLayout(t *testing.T) {
 	}
 }
 
+// setTableFlags sends one NEWTABLE transaction for our table, which the library
+// can only send without flags. The socket stays open until the test ends.
+func setTableFlags(t *testing.T, flags uint32) {
+	t.Helper()
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	ne := binary.NativeEndian
+	msg := func(typ, hdrFlags uint16, seq uint32, body []byte) []byte {
+		m := ne.AppendUint32(nil, uint32(16+len(body)))
+		m = ne.AppendUint16(m, typ)
+		m = ne.AppendUint16(m, unix.NLM_F_REQUEST|hdrFlags)
+		m = ne.AppendUint32(m, seq)
+		return append(append(m, 0, 0, 0, 0), body...)
+	}
+	attr := func(typ uint16, data []byte) []byte {
+		a := ne.AppendUint16(nil, uint16(4+len(data)))
+		a = append(ne.AppendUint16(a, typ), data...)
+		return append(a, make([]byte, (4-len(a)%4)%4)...)
+	}
+	batch := []byte{0, 0, 0, unix.NFNL_SUBSYS_NFTABLES}
+	table := slices.Concat([]byte{unix.NFPROTO_INET, 0, 0, 0},
+		attr(unix.NFTA_TABLE_NAME, []byte(TableName+"\x00")),
+		attr(unix.NFTA_TABLE_FLAGS, binary.BigEndian.AppendUint32(nil, flags)))
+	req := slices.Concat(msg(unix.NFNL_MSG_BATCH_BEGIN, 0, 1, batch),
+		msg(unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_NEWTABLE, unix.NLM_F_ACK|unix.NLM_F_CREATE, 2, table),
+		msg(unix.NFNL_MSG_BATCH_END, 0, 3, batch))
+	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, _, err := unix.Recvfrom(fd, buf, 0)
+	if err != nil || n < 20 || int32(ne.Uint32(buf[16:])) != 0 {
+		t.Fatalf("NEWTABLE flags %d: err=%v reply %x", flags, err, buf[:n])
+	}
+	if tab, err := findTable(newConn(t)); err != nil || tab == nil || tab.Flags == 0 {
+		t.Fatalf("setup: table %+v err=%v, want flags %d (in any byte order)", tab, err, flags)
+	}
+}
+
 func TestEnsureRecreatesOnMismatch(t *testing.T) {
-	t.Run("different chain priority", func(t *testing.T) {
-		c := newConn(t)
-		tab := c.AddTable(inetTable(TableName))
-		pol := nftables.ChainPolicyAccept
-		c.AddChain(&nftables.Chain{Name: "input", Table: tab, Type: nftables.ChainTypeFilter,
-			Hooknum: nftables.ChainHookInput, Priority: nftables.ChainPriorityRef(5), Policy: &pol})
-		if err := c.Flush(); err != nil {
+	t.Run("dormant table", func(t *testing.T) {
+		p, addr, fw := neverShortenSetup(t)
+		if err := fw.Add(KindBan, mp("10.99.0.2/32"), time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		fw := newFW(t)
-		if err := fw.Ensure(); err != nil {
-			t.Fatal(err)
-		}
+		mustBeBlockedFrom(t, p, bHost, addr)
+		setTableFlags(t, unix.NFT_TABLE_F_DORMANT)
+		mustReachFrom(t, p, bHost, addr) // nothing is enforced
+		restarted(t)
 		assertLayout(t, auditPolicy())
+		mustBeBlockedFrom(t, p, bHost, addr)
+		mustReachFrom(t, p, bOther, addr)
 	})
-	t.Run("missing rule drops contents", func(t *testing.T) {
-		fw := newFW(t)
-		if err := fw.Ensure(); err != nil {
-			t.Fatal(err)
-		}
-		if err := fw.Add(KindBan, netip.MustParsePrefix("203.0.113.9/32"), time.Hour); err != nil {
-			t.Fatal(err)
-		}
-		c := newConn(t)
-		tab := inetTable(TableName)
-		ch, err := c.ListChain(tab, "input")
+	// Another process owns the table: the kernel lets nobody else replace it.
+	t.Run("owned table is an error", func(t *testing.T) {
+		const owner = 0x2 // NFT_TABLE_F_OWNER
+		setTableFlags(t, owner)
+		fw, err := NewNFT(auditPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}
-		rules, err := c.GetRules(tab, ch)
+		if err := fw.Ensure(); !errors.Is(err, unix.EPERM) {
+			t.Fatalf("err = %v, want EPERM", err)
+		}
+	})
+	t.Run("missing rule", func(t *testing.T) {
+		fw := ensured(t)
+		c := newConn(t)
+		rules, err := c.GetRules(inetTable(TableName), &nftables.Chain{Name: "input"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -877,10 +935,235 @@ func TestEnsureRecreatesOnMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertLayout(t, auditPolicy())
-		if hasStart(t, "ban4", netip.MustParseAddr("203.0.113.9")) {
-			t.Fatal("recreated table should be empty")
-		}
 	})
+}
+
+// Each case differs from the wanted table in a single property.
+func TestEnsureRecreatesOnSingleTamperedProperty(t *testing.T) {
+	set := func(name string, change func(*setSpec)) func(*nftables.Conn, *layout) {
+		return func(_ *nftables.Conn, l *layout) {
+			i := slices.IndexFunc(l.sets, func(s setSpec) bool { return s.name == name })
+			change(&l.sets[i])
+		}
+	}
+	chain := func(ch *nftables.Chain) func(*nftables.Conn, *layout) {
+		return func(c *nftables.Conn, l *layout) {
+			l.build(c)
+			ch.Table = inetTable(TableName)
+			c.AddChain(ch)
+		}
+	}
+	accept, drop := nftables.ChainPolicyAccept, nftables.ChainPolicyDrop
+	for _, tc := range []struct {
+		name   string
+		tamper func(*nftables.Conn, *layout) // changes l, or queues more on c
+		lost   string                        // the set Ensure must report
+	}{
+		{"set size", set("fgsyn4", func(s *setSpec) { s.size = 100 }), ""},
+		{"set timeout", set("offpkt6", func(s *setSpec) { s.defaultTimeout += time.Second }), ""},
+		{"set flags", set("perm4", func(s *setSpec) { s.timeout = true }), "perm4"},
+		{"extra set", func(_ *nftables.Conn, l *layout) { l.sets = append(l.sets, setSpec{name: "extra"}) }, ""},
+		{"extra chain", chain(&nftables.Chain{Name: "extra"}), ""},
+		{"extra base chain", chain(&nftables.Chain{Name: "extra", Type: nftables.ChainTypeFilter,
+			Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityRef(0), Policy: &accept}), ""},
+		{"chain policy", chain(&nftables.Chain{Name: "forward", Type: nftables.ChainTypeFilter,
+			Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityRef(-10), Policy: &drop}), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := newFW(t)
+			l := newLayout(auditPolicy())
+			c := newConn(t)
+			tc.tamper(c, &l)
+			l.build(c) // adding what is already queued changes nothing
+			if err := c.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			gen := rulesetGen(t)
+			err := fw.Ensure()
+			if tc.lost == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.lost != "" && (!errors.Is(err, ErrStateLost) || !strings.Contains(err.Error(), tc.lost)) {
+				t.Fatalf("err = %v, want ErrStateLost naming %s", err, tc.lost)
+			}
+			if got := rulesetGen(t) - gen; got != 1 {
+				t.Errorf("Ensure took %d transactions, want 1", got)
+			}
+			assertLayout(t, auditPolicy())
+		})
+	}
+}
+
+// oldEntries are put into a table that Ensure then has to replace. The timed
+// ban, the permanent ban and the allow entry inside it are each visible in the
+// traffic of newPeer's addresses.
+type oldEntries struct{ banExpires, limitExpires time.Duration }
+
+func seedOldTable(t *testing.T, fw Firewall) oldEntries {
+	t.Helper()
+	for _, err := range []error{
+		fw.Add(KindBan, mp("10.99.0.2/32"), time.Hour),
+		fw.Add(KindPerm, mp("fd99::/64"), 0),
+		fw.Add(KindRateLimit, mp("10.99.0.3/32"), time.Hour),
+		fw.SetAllow([]netip.Prefix{mp("fd99::2/128")}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return oldEntries{
+		expiresOf(t, "ban4", netip.MustParseAddr("10.99.0.2")),
+		expiresOf(t, "ratelim4", netip.MustParseAddr("10.99.0.3")),
+	}
+}
+
+func (o oldEntries) mustBeListed(t *testing.T) {
+	t.Helper()
+	for _, w := range []struct{ set, addr string }{
+		{"ban4", "10.99.0.2"}, {"perm6", "fd99::"}, {"ratelim4", "10.99.0.3"}, {"allow6", "fd99::2"},
+	} {
+		if !hasStart(t, w.set, netip.MustParseAddr(w.addr)) {
+			t.Errorf("%s lost %s", w.set, w.addr)
+		}
+	}
+	for _, w := range []struct {
+		set, addr string
+		before    time.Duration
+	}{{"ban4", "10.99.0.2", o.banExpires}, {"ratelim4", "10.99.0.3", o.limitExpires}} {
+		if now := expiresOf(t, w.set, netip.MustParseAddr(w.addr)); now > w.before || now < w.before-30*time.Second {
+			t.Errorf("%s expires in %v, was %v before", w.set, now, w.before)
+		}
+	}
+}
+
+func (o oldEntries) mustBeEnforced(t *testing.T, p *peer, addr, addr6 string) {
+	t.Helper()
+	o.mustBeListed(t)
+	mustBeBlockedFrom(t, p, bHost, addr)
+	mustReachFrom(t, p, bOther, addr)
+	mustBeBlockedFrom(t, p, "fd99::3", addr6)
+	mustReachFrom(t, p, "fd99::2", addr6) // allowed inside the banned /64
+}
+
+// A record set that cannot be read must not stop the rebuild or cost the other
+// sets their entries, and the caller must hear about it.
+func TestEnsureReportsLostSets(t *testing.T) {
+	c := newConn(t)
+	l := newLayout(FloodPolicy{Mode: config.FloodOff, NoRateLimit: true})
+	l.sets = slices.DeleteFunc(l.sets, func(s setSpec) bool { return s.name == "ban4" || s.name == "ratelim6" })
+	l.rules = nil
+	l.build(c)
+	wrong := &nftables.Set{Table: inetTable(TableName), Name: "ban4", KeyType: nftables.TypeInetService}
+	if err := c.AddSet(wrong, []nftables.SetElement{{Key: []byte{0, 22}}}); err != nil {
+		t.Fatal(err)
+	}
+	perm := &nftables.Set{Table: inetTable(TableName), Name: "perm4", Interval: true, KeyType: nftables.TypeIPAddr}
+	if err := c.SetAddElements(perm, prefixSpan(mp("203.0.113.9/32")).elems(0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	fw := newFW(t)
+	err := fw.Ensure()
+	if !errors.Is(err, ErrStateLost) || !strings.Contains(err.Error(), "ban4") || !strings.Contains(err.Error(), "ratelim6") ||
+		strings.Contains(err.Error(), "perm4") {
+		t.Fatalf("err = %v, want ErrStateLost naming ban4 and ratelim6 only", err)
+	}
+	t.Log(err)
+	assertLayout(t, auditPolicy())
+	if !hasStart(t, "perm4", netip.MustParseAddr("203.0.113.9")) {
+		t.Fatal("readable perm4 was not kept")
+	}
+	if err := fw.Add(KindBan, mp("203.0.113.10/32"), time.Hour); err != nil {
+		t.Fatalf("firewall unusable after a lossy rebuild: %v", err)
+	}
+	if err := fw.Ensure(); err != nil {
+		t.Fatalf("second Ensure: %v", err)
+	}
+}
+
+// Turret's own timer, not only the kernel backstop, ends a carried-over ban.
+func TestRebuildKeepsExpiryTimer(t *testing.T) {
+	old := ensured(t)
+	a := netip.MustParseAddr("198.51.100.20")
+	start := time.Now()
+	if err := old.Add(KindBan, netip.PrefixFrom(a, 32), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Close()
+	p := auditPolicy()
+	p.Mode = config.FloodEnforce
+	restartedWith(t, p)
+	eventually(t, 6*time.Second, "the ban to end", func() bool { return !hasStart(t, "ban4", a) })
+	if d := time.Since(start); d < 2900*time.Millisecond || d > 3*time.Second+expiryMargin-time.Second {
+		t.Fatalf("ban lasted %v, want 3s; the kernel alone would take %v", d, 3*time.Second+expiryMargin)
+	}
+}
+
+// The library cuts an element list over 64 KiB without an error, so a big set
+// needs several messages.
+func TestManyBansSurviveReplaceAndRebuild(t *testing.T) {
+	const n = 2000
+	entries := make([]Entry, 0, n)
+	a := netip.MustParseAddr("2001:db8::")
+	for range n {
+		a = a.Next().Next() // not adjacent, so nothing is merged
+		entries = append(entries, Entry{Kind: KindBan, Prefix: netip.PrefixFrom(a, 128), Deadline: time.Now().Add(time.Hour)})
+	}
+	count := func() (starts int) {
+		for _, e := range setElems(t, "ban6") {
+			if !e.IntervalEnd {
+				starts++
+			}
+		}
+		return starts
+	}
+	if err := ensured(t).Replace(entries); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(); got != n {
+		t.Fatalf("%d bans in the kernel after Replace, want %d", got, n)
+	}
+	restartedWith(t, FloodPolicy{Mode: config.FloodOff})
+	if got := count(); got != n {
+		t.Fatalf("%d bans in the kernel after a rebuild, want %d", got, n)
+	}
+}
+
+// Without the metering expressions (§3.4.6) bans work and rate limit entries
+// are kept for a kernel that has them.
+func TestLayoutWithoutRateLimit(t *testing.T) {
+	p := newPeer(t)
+	addr, addr6 := listenA(t), echoIn(t, nil, "fd99::1")
+	pol := FloodPolicy{Mode: config.FloodOff, NoRateLimit: true}
+	fw := newFWWith(t, pol)
+	if err := fw.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	for _, chain := range []string{"input", "forward"} {
+		for _, r := range kernelRules(t, chain) {
+			if strings.Contains(r, "limit") || strings.Contains(r, "update") || strings.Contains(r, "ct ") {
+				t.Errorf("%s has a metering rule: %s", chain, r)
+			}
+		}
+	}
+	assertLayout(t, pol)
+	seedOldTable(t, fw).mustBeEnforced(t, p, addr, addr6)
+	entry := Entry{Kind: KindRateLimit, Prefix: mp("10.99.0.3/32"), Deadline: time.Now().Add(time.Hour)}
+	if err := fw.Replace([]Entry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	gen := rulesetGen(t)
+	restartedWith(t, pol)
+	if rulesetGen(t) != gen {
+		t.Fatal("restart rebuilt the table")
+	}
+	restartedWith(t, FloodPolicy{Mode: config.FloodOff}) // the kernel can do it now
+	assertLayout(t, FloodPolicy{Mode: config.FloodOff})
+	if !hasStart(t, "ratelim4", netip.MustParseAddr("10.99.0.3")) {
+		t.Fatal("rate limit entry lost")
+	}
 }
 
 func TestEnsureRecreatesOnTamperedRule(t *testing.T) {

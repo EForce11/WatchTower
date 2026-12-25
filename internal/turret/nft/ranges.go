@@ -215,6 +215,24 @@ func (rs recordSet) segments(now time.Time) []segment {
 	return out
 }
 
+// elements renders the live records for the kernel: disjoint intervals, or one
+// key per record for a set of single addresses.
+func (rs recordSet) elements(interval bool, now time.Time) []nftables.SetElement {
+	var el []nftables.SetElement
+	if interval {
+		for _, seg := range rs.segments(now) {
+			el = append(el, seg.elems(timeoutFor(seg.deadline, now))...)
+		}
+		return el
+	}
+	for i := range rs {
+		if rs[i].live(now) {
+			el = append(el, nftables.SetElement{Key: rs[i].lo.AsSlice(), Timeout: timeoutFor(rs[i].deadline, now)})
+		}
+	}
+	return el
+}
+
 // timeoutFor converts a deadline to a kernel element timeout (0 = none),
 // including expiryMargin: Turret's expiry rewrite removes the element first.
 func timeoutFor(deadline, now time.Time) time.Duration {
