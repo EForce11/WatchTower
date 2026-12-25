@@ -105,17 +105,30 @@ func (s *banStore) put(k recKey, exp int64) {
 	s.recs[k] = exp
 }
 
-func (s *banStore) hasPerm(p netip.Prefix) bool {
-	_, ok := s.recs[recKey{p, nft.KindPerm}]
-	return ok
+// onlyPerm reports whether lifting p would mean lifting a permanent ban: there
+// is one for exactly p, or a wider one and nothing else is recorded for p. The
+// second case matters for bans imported from the kernel, which merges neighbors.
+func (s *banStore) onlyPerm(p netip.Prefix) bool {
+	if _, ok := s.recs[recKey{p, nft.KindPerm}]; ok {
+		return true
+	}
+	for _, k := range kindByName {
+		if _, ok := s.recs[recKey{p, k}]; ok {
+			return false
+		}
+	}
+	for bits := p.Bits() - 1; bits >= 0; bits-- {
+		if _, ok := s.recs[recKey{netip.PrefixFrom(p.Addr(), bits).Masked(), nft.KindPerm}]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // deletePrefix removes every record with exactly this prefix.
 func (s *banStore) deletePrefix(p netip.Prefix) {
-	for k := range s.recs {
-		if k.prefix == p {
-			delete(s.recs, k)
-		}
+	for _, k := range kindByName {
+		delete(s.recs, recKey{p, k})
 	}
 }
 

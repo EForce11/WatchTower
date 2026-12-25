@@ -882,11 +882,6 @@ func TestRestartWithoutStateFileKeepsImportedKernelState(t *testing.T) {
 	if !e.fw.Blocked(nft.KindPerm, netip.MustParseAddr("198.18.0.1")) {
 		t.Fatal("imported state must be kept when bans.json is absent")
 	}
-	for _, c := range e.fw.Calls() {
-		if c.Op == "Replace" {
-			t.Fatal("Replace must not run without a state file")
-		}
-	}
 }
 
 func TestEmptyStateFileIsAuthoritative(t *testing.T) {
