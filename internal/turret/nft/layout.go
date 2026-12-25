@@ -144,7 +144,8 @@ func newLayout(p FloodPolicy) layout {
 // addFloodGuard adds the meters and, in enforce mode only, the drops for one
 // address family. The meters come first and carry no verdict, so they also see
 // the packets of a blocked source: its block lasts as long as the flood plus
-// BlockFor, and no longer.
+// BlockFor, and no longer. The connection meter is the exception: it lists a
+// source for BlockFor and judges it again on its next new connection.
 func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 	l.sets = append(l.sets,
 		dynamicSet("fgsyn", v6, meterTimeout),
@@ -161,7 +162,11 @@ func (l *layout) addFloodGuard(p FloodPolicy, v6 bool) {
 		update("fgsyn", v6, limitOver(p.SynRate, p.SynBurst)), update("offsyn", v6))
 	l.add(featurePkt, unestablished, saddr(v6),
 		update("fgpkt", v6, limitOver(p.PktRate, p.PktBurst)), update("offpkt", v6))
-	l.add(featureConn, isNew, saddr(v6),
+	// ct count walks the source's list of connections for every new one. In audit
+	// nothing is dropped, so the list would grow to the size of the conntrack
+	// table and one source could keep a CPU core busy. A listed source is
+	// therefore not counted until its entry expires.
+	l.add(featureConn, isNew, saddr(v6), notIn("offconn", v6),
 		dynset(unix.NFT_DYNSET_OP_ADD, "fgconn", v6, &expr.Connlimit{Count: p.ConnLimit, Flags: expr.NFT_CONNLIMIT_F_INV}),
 		update("offconn", v6))
 
@@ -229,6 +234,11 @@ func saddr(v6 bool) []expr.Any {
 
 func lookup(base string, v6 bool) []expr.Any {
 	return []expr.Any{&expr.Lookup{SourceRegister: 1, SetName: setName(base, v6)}}
+}
+
+// notIn matches when the loaded address is not in the set.
+func notIn(base string, v6 bool) []expr.Any {
+	return []expr.Any{&expr.Lookup{SourceRegister: 1, SetName: setName(base, v6), Invert: true}}
 }
 
 func verdict(k expr.VerdictKind) []expr.Any { return []expr.Any{&expr.Verdict{Kind: k}} }

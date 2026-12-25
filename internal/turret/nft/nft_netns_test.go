@@ -381,7 +381,7 @@ func wantRules(p FloodPolicy) []string {
 		out = append(out,
 			"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
 			"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }",
-			fmt.Sprintf("ct state&8!=0 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.n, f.a, p.ConnLimit, f.n, f.a))
+			fmt.Sprintf("ct state&8!=0 %s @offconn%s inverted add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.a, f.n, f.n, f.a, p.ConnLimit, f.n, f.a))
 		if p.Mode == config.FloodEnforce {
 			out = append(out, f.a+" @offsyn"+f.n+" drop", f.a+" @offpkt"+f.n+" drop", f.a+" @offconn"+f.n+" drop")
 		}
