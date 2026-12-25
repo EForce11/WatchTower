@@ -36,13 +36,13 @@ verify: proto-check
 	fi
 	@echo "Verify complete"
 
-# Build all binaries
+# Build all binaries, static like the released ones
 build: proto
 	@echo "🔨 Building binaries..."
 	@for dir in cmd/*/; do \
 		name=$$(basename $$dir); \
-		echo "go build -o $$name ./$$dir"; \
-		go build -o $$name ./$$dir || exit 1; \
+		echo "CGO_ENABLED=0 go build -o $$name ./$$dir"; \
+		CGO_ENABLED=0 go build -o $$name ./$$dir || exit 1; \
 	done
 	@echo "✅ Build complete"
 
