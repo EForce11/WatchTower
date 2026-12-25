@@ -4,11 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 )
@@ -226,6 +234,174 @@ func TestJSONLSinkSurvivesRemovedFile(t *testing.T) {
 	}
 }
 
+// limitFileSize makes writes past n bytes fail after a partial write, like a
+// full disk. The limit is process-wide, so call the returned func right after
+// the write under test.
+func limitFileSize(t *testing.T, n int64) (restore func()) {
+	t.Helper()
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+		t.Fatal(err)
+	}
+	signal.Ignore(syscall.SIGXFSZ)
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: uint64(n), Max: old.Max}); err != nil {
+		t.Fatal(err)
+	}
+	restore = func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Fatal(err)
+		}
+		signal.Reset(syscall.SIGXFSZ)
+	}
+	return restore
+}
+
+func TestJSONLSinkShortWriteLeavesNoFragment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	s := newSink(t, path, DefaultMaxEventFile)
+	write(t, s, 0)
+	restore := limitFileSize(t, lineLen(t)+10)
+	err := s.Write(testEvent(1))
+	restore()
+	if err == nil {
+		t.Fatal("want a write error")
+	}
+	write(t, s, 2)
+	if got := readEvents(t, path); len(got) != 2 || got[0] != testEvent(0) || got[1] != testEvent(2) {
+		t.Fatalf("got %+v", got)
+	}
+	if s.size != size(t, path) {
+		t.Fatalf("tracked size %d, file %d", s.size, size(t, path))
+	}
+}
+
+// A sealed memfd cannot be truncated, so the fragment has to stay.
+func TestJSONLSinkTerminatesFragmentItCannotRemove(t *testing.T) {
+	s := newSink(t, filepath.Join(t.TempDir(), "ev.jsonl"), DefaultMaxEventFile)
+	fd, err := unix.MemfdCreate("ev", unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		testenv.Skip(t, "memfd_create: "+err.Error())
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, unix.F_SEAL_SHRINK); err != nil {
+		t.Fatal(err)
+	}
+	mem := os.NewFile(uintptr(fd), "memfd")
+	defer func() { _ = mem.Close() }()
+	s.f = mem
+
+	restore := limitFileSize(t, 10)
+	err = s.Write(testEvent(0))
+	restore()
+	if err == nil {
+		t.Fatal("want a write error")
+	}
+	write(t, s, 1)
+	write(t, s, 2)
+
+	raw := make([]byte, 4096)
+	n, err := mem.ReadAt(raw, 0)
+	if !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw[:n]), "\n"), "\n")
+	if len(lines) != 3 || len(lines[0]) != 10 || !json.Valid([]byte(lines[1])) || !json.Valid([]byte(lines[2])) {
+		t.Fatalf("lines %q", lines)
+	}
+	if s.size != int64(n) {
+		t.Fatalf("tracked size %d, file %d", s.size, n)
+	}
+}
+
+func TestJSONLSinkReopenUnterminatedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	const fragment = `{"time":"20`
+	if err := os.WriteFile(path, []byte(fragment), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newSink(t, path, DefaultMaxEventFile)
+	write(t, s, 0)
+	write(t, s, 1)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 3 || lines[0] != fragment || !json.Valid([]byte(lines[1])) || !json.Valid([]byte(lines[2])) {
+		t.Fatalf("lines %q", lines)
+	}
+	if s.size != int64(len(raw)) {
+		t.Fatalf("tracked size %d, file %d", s.size, len(raw))
+	}
+}
+
+// The newline that terminates a fragment counts toward the limit.
+func TestJSONLSinkFragmentNewlineCountsTowardLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	limit := lineLen(t) + 1
+	s := newSink(t, path, limit)
+	write(t, s, 0)
+	if size(t, path) > limit || size(t, path+".1") != 1 {
+		t.Fatal("newline not counted")
+	}
+}
+
+// rotate without the following open leaves the sink where a failed reopen does.
+func TestJSONLSinkReopenFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	s := newSink(t, path, DefaultMaxEventFile)
+	write(t, s, 0)
+	if err := s.rotate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Write(testEvent(1)); err == nil {
+		t.Fatal("want an open error")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	write(t, s, 2)
+	if got := readEvents(t, path); len(got) != 1 || got[0] != testEvent(2) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestJSONLSinkChecksLimitAfterReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	limit := 2 * lineLen(t)
+	s := newSink(t, path, limit)
+	write(t, s, 0)
+	if err := s.rotate(); err != nil {
+		t.Fatal(err)
+	}
+	// A full file is waiting at the path when the sink reopens it.
+	other := newSink(t, path, limit)
+	write(t, other, 1)
+	write(t, other, 2)
+	write(t, s, 3)
+	if size(t, path) > limit {
+		t.Fatal("limit exceeded after reopen")
+	}
+}
+
+func TestJSONLSinkCloseErrorKeepsEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ev.jsonl")
+	s := newSink(t, path, lineLen(t))
+	write(t, s, 0)
+	if err := s.f.Close(); err != nil { // the rotation's own Close now fails
+		t.Fatal(err)
+	}
+	write(t, s, 1)
+	if got := readEvents(t, path); len(got) != 1 || got[0] != testEvent(1) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestFloodOfSources(t *testing.T) {
 	const n = 10000
 	dir := t.TempDir()
@@ -256,5 +432,8 @@ func TestFloodOfSources(t *testing.T) {
 	}
 	if got := f.poll(t); len(got) != n || len(f.w.seen) != 0 {
 		t.Fatalf("%d ended, %d still tracked", len(got), len(f.w.seen))
+	}
+	if size(t, smallPath) > limit || size(t, smallPath+".1") > limit {
+		t.Fatal("rotation bound exceeded after expiry")
 	}
 }

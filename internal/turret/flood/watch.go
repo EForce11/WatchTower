@@ -141,14 +141,32 @@ func (w *Watcher) emit(events []Event) {
 	if len(events) == 0 {
 		return
 	}
-	for i := range events[:min(len(events), maxLoggedPerPoll)] {
-		w.logEvent(&events[i])
-	}
-	if n := len(events) - maxLoggedPerPoll; n > 0 {
-		w.log.Warn("flood guard: more offender events not logged individually", "suppressed", n)
-	}
+	w.logEvents(events)
 	for i := range w.sinks {
 		w.write(i, events)
+	}
+}
+
+// logEvents logs up to maxLoggedPerPoll events. New offenders go first, so a
+// batch of expiries cannot hide them.
+func (w *Watcher) logEvents(events []Event) {
+	logged := 0
+	suppressed := map[Kind]int{}
+	for _, k := range [...]Kind{KindStarted, KindEnded} {
+		for i := range events {
+			switch {
+			case events[i].Kind != k:
+			case logged < maxLoggedPerPoll:
+				w.logEvent(&events[i])
+				logged++
+			default:
+				suppressed[k]++
+			}
+		}
+	}
+	if len(suppressed) > 0 {
+		w.log.Warn("flood guard: more offender events not logged individually",
+			"suppressed_started", suppressed[KindStarted], "suppressed_ended", suppressed[KindEnded])
 	}
 }
 
