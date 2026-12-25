@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,10 +23,11 @@ type Cache struct {
 	now  func() time.Time
 }
 
-// Open loads the cache at path using clock (nil means time.Now), dropping expired entries. A missing file is
-// an empty cache; a corrupt file is an error (fail closed). If entries were
-// dropped the file is rewritten.
-func Open(path string, clock func() time.Time) (*Cache, error) {
+// Open loads the cache at path using clock (nil means time.Now), dropping expired
+// entries. A missing file is an empty cache; a corrupt file is an error (fail
+// closed). If entries were dropped the file is rewritten; a failure of that is
+// only logged.
+func Open(path string, clock func() time.Time, log *slog.Logger) (*Cache, error) {
 	if clock == nil {
 		clock = time.Now
 	}
@@ -52,7 +54,9 @@ func Open(path string, clock func() time.Time) (*Cache, error) {
 	}
 	if pruned {
 		if err := c.persist(); err != nil {
-			return nil, err
+			// Not fatal: the file still holds every id that counts, and Record
+			// refuses commands until it can write again.
+			log.Error("rewriting the replay cache without its expired ids failed; going on", "file", path, "err", err)
 		}
 	}
 	return c, nil

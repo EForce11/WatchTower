@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func realEngine(t *testing.T) (*engine.Engine, *nft.Fake, ed25519.PrivateKey) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := replay.Open(filepath.Join(dir, "replay.json"), time.Now)
+	rc, err := replay.Open(filepath.Join(dir, "replay.json"), time.Now, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

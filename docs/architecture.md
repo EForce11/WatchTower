@@ -1293,7 +1293,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 **Out of scope / known limitations:**
 - **Root on a protected host** can stop Sentry and Turret, edit their config and remove the nftables table. WatchTower turns this into a signal (heartbeat loss, FIM on `/etc/watchtower`, `DEAD` agent alert) but cannot prevent it.
 - **Clock jumps:** a backward wall-clock jump past a command's `expires_at` can revive already-pruned replay ids, so an old signed command could be accepted again if it is still within its (clock-relative) validity window.
-- **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover.
+- **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover. A start with a full disk works the same way: the recorded bans are enforced, and commands fail until there is room.
 - **Kernel rootkits** and eBPF-aware evasion.
 - **Tier C visibility** misses short-lived processes and cannot attribute other users' connections to processes; operators should be told this, which is why the tier is shown everywhere.
 - **Encrypted application traffic** is visible only through application logs; there is no TLS interception or packet capture.

@@ -353,7 +353,7 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("keyring: %w", err)
 	}
-	rc, err := replay.Open(filepath.Join(cfg.StateDir, "replay.json"), time.Now)
+	rc, err := replay.Open(filepath.Join(cfg.StateDir, "replay.json"), time.Now, log)
 	if err != nil {
 		return fmt.Errorf("replay cache: %w", err)
 	}

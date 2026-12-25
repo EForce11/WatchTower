@@ -140,7 +140,7 @@ func newAdmin(t *testing.T) *admin {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := replay.Open(filepath.Join(dir, "replay.json"), time.Now)
+	rc, err := replay.Open(filepath.Join(dir, "replay.json"), time.Now, discard)
 	if err != nil {
 		t.Fatal(err)
 	}

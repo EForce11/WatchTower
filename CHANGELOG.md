@@ -40,6 +40,7 @@ These bugs were in v0.4.0:
 - A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced
 - Bans were lost when the firewall table had to be rebuilt without a `bans.json`, and bans found in the kernel without a `bans.json` were not recorded, so they disappeared later
 - Bans kept across a restart could end early, by about the time it takes to list the set (up to about 2 seconds with 50 000 bans)
+- `wt-turret serve` did not start on a full disk if a recorded ban or command id had expired. It now logs the failed write and enforces the recorded bans; commands fail until there is room
 
 ---
 

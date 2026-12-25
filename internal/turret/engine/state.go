@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -42,8 +43,8 @@ var kindByName = map[string]nft.Kind{
 
 // loadStore reads the state file, dropping records that expired before now.
 // A missing file is an empty store; a corrupt one is an error (fail closed).
-// If records were dropped the file is rewritten.
-func loadStore(path string, now time.Time) (*banStore, error) {
+// If records were dropped the file is rewritten; a failure of that is only logged.
+func loadStore(path string, now time.Time, log *slog.Logger) (*banStore, error) {
 	s := &banStore{path: path, recs: map[recKey]int64{}}
 	b, err := os.ReadFile(path) //nolint:gosec // operator-configured state path
 	if errors.Is(err, os.ErrNotExist) {
@@ -70,7 +71,9 @@ func loadStore(path string, now time.Time) (*banStore, error) {
 	}
 	if pruned {
 		if err := s.persist(now); err != nil {
-			return nil, err
+			// A full disk must not keep the recorded bans from being enforced. The
+			// file still holds all of them.
+			log.Error("rewriting the ban state without its expired records failed; going on", "file", path, "err", err)
 		}
 	}
 	return s, nil

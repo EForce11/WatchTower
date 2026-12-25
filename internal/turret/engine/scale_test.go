@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"log/slog"
 	"net/netip"
 	"path/filepath"
 	"testing"
@@ -29,7 +30,7 @@ func TestStateWith50000Bans(t *testing.T) {
 	if err := s.persist(now); err != nil {
 		t.Fatal(err)
 	}
-	got, err := loadStore(s.path, now)
+	got, err := loadStore(s.path, now, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestStateWith50000Bans(t *testing.T) {
 			t.Fatalf("%v expires at %d, want %d", k.prefix, got.recs[k], exp)
 		}
 	}
-	if got, err = loadStore(s.path, now.Add(20_000*time.Second)); err != nil || len(got.recs) != n-20_000 {
+	if got, err = loadStore(s.path, now.Add(20_000*time.Second), slog.Default()); err != nil || len(got.recs) != n-20_000 {
 		t.Fatalf("%d bans left after 20000 expired (err %v), want %d", len(got.recs), err, n-20_000)
 	}
 }
@@ -58,7 +59,7 @@ func BenchmarkStateWith50000Bans(b *testing.B) {
 	})
 	b.Run("load", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := loadStore(s.path, now); err != nil {
+			if _, err := loadStore(s.path, now, slog.Default()); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -68,7 +69,7 @@ func BenchmarkStateWith50000Bans(b *testing.B) {
 			if err := s.persist(now); err != nil {
 				b.Fatal(err)
 			}
-			if _, err := loadStore(s.path, now.Add(49_999*time.Second)); err != nil {
+			if _, err := loadStore(s.path, now.Add(49_999*time.Second), slog.Default()); err != nil {
 				b.Fatal(err)
 			}
 		}

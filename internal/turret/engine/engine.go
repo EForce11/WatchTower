@@ -163,7 +163,7 @@ func (e *Engine) initFirewall() error {
 	statePath := filepath.Join(e.d.Cfg.StateDir, stateFile)
 	_, statErr := os.Stat(statePath)
 	haveState := statErr == nil
-	store, err := loadStore(statePath, now)
+	store, err := loadStore(statePath, now, e.d.Log)
 	if err != nil {
 		return err
 	}

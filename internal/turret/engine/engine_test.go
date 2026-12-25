@@ -156,7 +156,7 @@ func newEnv(t *testing.T) *env {
 // start (re)creates the replay cache and the engine on the same state.
 func (e *env) start() {
 	e.t.Helper()
-	rc, err := replay.Open(e.replayP, e.clk.Now)
+	rc, err := replay.Open(e.replayP, e.clk.Now, e.deps.Log)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -964,5 +964,41 @@ func TestIOCSetCachedUntilBundleChanges(t *testing.T) {
 	e.expect(e.auto("k3", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:890", 0), okRes)
 	if loads != 2 {
 		t.Fatalf("modified bundle loaded %d times, want 2", loads)
+	}
+}
+
+// On a full disk Turret still starts and enforces what it has recorded.
+// Commands fail until there is room.
+func TestStartWithUnwritableState(t *testing.T) {
+	if os.Geteuid() == 0 {
+		testenv.Skip(t, "root ignores directory permissions")
+	}
+	e := newEnv(t)
+	e.expect(e.auto("short", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 60), okRes)
+	e.expect(e.auto("long", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 3600), okRes)
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.Advance(20 * time.Minute) // past the short ban and both command ids
+	for _, dir := range []string{e.state, filepath.Dir(e.replayP)} {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(dir, 0o700) }()
+	}
+	logs := e.restartFresh(nft.NewFakeAt(e.clk.Now))
+	if !strings.Contains(logs, "level=ERROR") || !strings.Contains(logs, stateFile) {
+		t.Fatalf("log = %s", logs)
+	}
+	if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
+		t.Fatal("want only the unexpired ban")
+	}
+	e.expect(e.auto("new", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.6", 60), failedRes)
+	if e.blocked("203.0.113.6") {
+		t.Fatal("acted without recording")
+	}
+	e.expect(e.auto("u", unbanAction, "203.0.113.5", 0), failedRes)
+	if !e.blocked("203.0.113.5") {
+		t.Fatal("lifted without recording")
 	}
 }
