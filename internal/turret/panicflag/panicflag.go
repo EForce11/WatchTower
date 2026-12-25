@@ -10,7 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,18 +26,43 @@ const (
 	text = "wt-turret panic-flush removed the firewall table. A running wt-turret does not restore it; the next start does.\n"
 	// madeDir is added if Set created the directory, so that Clear removes it.
 	madeDir = "directory created\n"
+	// writtenAt comes before the time of Now at which the marker was written.
+	writtenAt = "written at uptime (ns): "
 )
 
-// Set creates the marker. It follows no symbolic link in the last two elements
-// of path, and replaces anything there that is not a marker.
+// Now is the time since the machine started, including suspend. Unlike the time
+// of day it is never set, so it tells what was first.
+func Now() time.Duration {
+	var ts unix.Timespec
+	_ = unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts) // cannot fail with these arguments
+	return time.Duration(ts.Nano())
+}
+
+// Set creates the marker, or renews the one that is there: a daemon that starts
+// right now removes only markers from before its start. It follows no symbolic
+// link in the last two elements of path, and replaces anything there that is not
+// a marker. At no time is an existing marker missing.
 func Set(path string) error {
-	if ok, _ := Present(path); ok {
-		return nil
+	var err error
+	for range 3 {
+		// A daemon that starts can remove the directory in between.
+		if err = set(path); !errors.Is(err, unix.ENOENT) {
+			break
+		}
 	}
-	body := text
+	if err != nil {
+		if ok, _ := Present(path); ok {
+			return nil // it could not be renewed, but a running daemon heeds it
+		}
+	}
+	return err
+}
+
+func set(path string) error {
+	made := false
 	switch err := os.Mkdir(filepath.Dir(path), 0o750); {
 	case err == nil:
-		body += madeDir
+		made = true
 	case !errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("panic-flush marker: %w", err)
 	}
@@ -44,10 +72,19 @@ func Set(path string) error {
 	}
 	defer func() { _ = unix.Close(dir) }()
 	name := filepath.Base(path)
-	if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("panic-flush marker: remove what is at %s: %w", path, err)
+	if ok, _ := Present(path); ok {
+		made = made || read(dir, name).madeDir
 	}
-	fd, err := unix.Openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	body := text
+	if made {
+		body += madeDir
+	}
+	body += fmt.Sprintf(writtenAt+"%d\n", Now())
+	tmp := fmt.Sprintf("%s.%d", name, os.Getpid())
+	if err := unix.Unlinkat(dir, tmp, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("panic-flush marker: remove %s: %w", tmp, err)
+	}
+	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return fmt.Errorf("panic-flush marker: create %s: %w", path, err)
 	}
@@ -55,7 +92,41 @@ func Set(path string) error {
 	// The file counts, not its content: a full disk is no reason to fail.
 	_, _ = f.WriteString(body)
 	_ = f.Close()
+	if err := unix.Renameat(dir, tmp, dir, name); err != nil {
+		_ = unix.Unlinkat(dir, tmp, 0)
+		return fmt.Errorf("panic-flush marker: replace what is at %s: %w", path, err)
+	}
 	return nil
+}
+
+// content is what a marker says.
+type content struct {
+	madeDir bool          // Set created the directory
+	written time.Duration // see Now
+}
+
+// read returns the content of the marker name in dir. If it says nothing, on a
+// full disk for example, the time is the one of the file.
+func read(dir int, name string) (c content) {
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return content{}
+	}
+	f := os.NewFile(uintptr(fd), name) //nolint:gosec // a valid descriptor
+	defer func() { _ = f.Close() }()
+	if fi, err := f.Stat(); err == nil {
+		c.written = Now() - time.Since(fi.ModTime())
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, 1024))
+	rest, ok := strings.CutPrefix(string(b), text)
+	if !ok {
+		return c
+	}
+	rest, c.madeDir = strings.CutPrefix(rest, madeDir)
+	if ns, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(rest, writtenAt), "\n"), 10, 64); err == nil {
+		c.written = time.Duration(ns)
+	}
+	return c
 }
 
 // Present reports whether there is a marker: a regular file that belongs to root
@@ -75,9 +146,10 @@ func Present(path string) (bool, error) {
 	return true, nil
 }
 
-// Clear removes the marker, if there is one, and the directory if Set created it
-// and nothing else is in it.
-func Clear(path string) error {
+// Clear removes the marker if it is from before started, a time of Now, and the
+// directory if Set created it and nothing else is in it. A newer marker stays:
+// it was meant for the caller.
+func Clear(path string, started time.Duration) error {
 	dir, err := openDir(path)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
@@ -87,19 +159,34 @@ func Clear(path string) error {
 	}
 	defer func() { _ = unix.Close(dir) }()
 	name := filepath.Base(path)
-	made := false
-	if ok, _ := Present(path); ok {
-		if fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
-			f := os.NewFile(uintptr(fd), path) //nolint:gosec // a valid descriptor
-			b, _ := io.ReadAll(io.LimitReader(f, 1024))
-			_ = f.Close()
-			made = string(b) == text+madeDir
-		}
+	valid, err := Present(path)
+	if err == nil && !valid {
+		return nil
 	}
-	if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return fmt.Errorf("panic-flush marker: %s is a directory", path)
+	}
+	// Moved away before it is read, so that what is removed is what was read:
+	// panic-flush can put a new one there at any time.
+	old := name + ".old"
+	if err := unix.Renameat(dir, name, dir, old); err != nil {
 		return fmt.Errorf("panic-flush marker: remove %s: %w", path, err)
 	}
-	if made {
+	var c content
+	if valid {
+		c = read(dir, old)
+	}
+	if c.written > started {
+		if err := unix.Renameat(dir, old, dir, name); err != nil {
+			return fmt.Errorf("panic-flush marker: keep %s: %w", path, err)
+		}
+		return nil
+	}
+	if err := unix.Unlinkat(dir, old, 0); err != nil {
+		return fmt.Errorf("panic-flush marker: remove %s: %w", path, err)
+	}
+	if c.madeDir {
 		_ = os.Remove(filepath.Dir(path)) // fails if it is in use
 	}
 	return nil

@@ -1,9 +1,11 @@
 package panicflag
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,7 +22,7 @@ func TestSetAndClear(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
 	path := filepath.Join(dir, "panic-flush")
 	mustPresent(t, path, false)
-	if err := Clear(path); err != nil {
+	if err := Clear(path, Now()); err != nil {
 		t.Fatalf("Clear without a marker: %v", err)
 	}
 	for range 2 { // a second panic-flush finds the first one's marker
@@ -32,7 +34,7 @@ func TestSetAndClear(t *testing.T) {
 	if fi, err := os.Lstat(path); err != nil || fi.Mode() != 0o600 {
 		t.Fatalf("marker: %v %v", fi, err)
 	}
-	if err := Clear(path); err != nil {
+	if err := Clear(path, Now()); err != nil {
 		t.Fatal(err)
 	}
 	mustPresent(t, path, false)
@@ -49,7 +51,7 @@ func TestExistingDirectoryStays(t *testing.T) {
 	if err := Set(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := Clear(path); err != nil {
+	if err := Clear(path, Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dir); err != nil {
@@ -75,7 +77,7 @@ func TestSymlinkIsNotFollowed(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustPresent(t, path, true)
-		if err := Clear(path); err != nil {
+		if err := Clear(path, Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,7 +121,102 @@ func TestUnusablePaths(t *testing.T) {
 	if got, err := Present(fifo); got || err == nil {
 		t.Fatalf("Present = %v, %v for a FIFO", got, err)
 	}
-	if err := Clear(fifo); err != nil {
+	if err := Clear(fifo, Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A daemon that starts must not take away a marker that was written after its
+// start began: panic-flush would report success, and the daemon would enforce.
+func TestClearKeepsNewerMarker(t *testing.T) {
+	for name, older := range map[string]bool{"first panic-flush": false, "there was an older marker": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "run")
+			path := filepath.Join(dir, "panic-flush")
+			if older {
+				if err := Set(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			started := Now()
+			if err := Set(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := Clear(path, started); err != nil {
+				t.Fatal(err)
+			}
+			mustPresent(t, path, true)
+			// The next start removes it, and the directory that Set created.
+			if err := Clear(path, Now()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("directory: %v, want it gone", err)
+			}
+		})
+	}
+}
+
+// On a full disk the marker is empty. Its age then counts by the clock.
+func TestEmptyMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, true)
+	if err := Clear(path, Now()-time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, true)
+	if err := Clear(path, Now()+time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, false)
+}
+
+// The time of day does not count: it can have been set back since panic-flush.
+func TestMarkerAgeIgnoresTheTimeOfDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	if err := Set(path); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear(path, Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, false)
+}
+
+// Meant to show gaps: a running daemon that finds no marker in one of them
+// restores the table.
+func TestRepeatedSetLeavesNoGap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	if err := Set(path); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		for range 500 {
+			err = errors.Join(err, Set(path))
+		}
+		done <- err
+	}()
+	for {
+		mustPresent(t, path, true)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if es, err := os.ReadDir(filepath.Dir(path)); err != nil || len(es) != 1 {
+				t.Fatalf("left behind: %v %v", es, err)
+			}
+			return
+		default:
+		}
 	}
 }

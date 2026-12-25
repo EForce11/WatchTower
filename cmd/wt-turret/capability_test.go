@@ -156,6 +156,36 @@ func TestServeRemovesMarker(t *testing.T) {
 	}
 }
 
+// A panic-flush that comes after the start began is not an old one.
+func TestServeHeedsPanicFlushDuringStart(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: func() error { return panicflag.Set(panicMarker) }, Flood: pass, Pidfd: pass})
+	fw := nft.NewFake()
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
+	resp, logs := serveOnce(t)
+	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_FAILED || !strings.Contains(resp.GetDetail(), "panic-flush") {
+		t.Fatalf("resp = %v\n%s", resp, logs)
+	}
+	if err := fw.Verify(); !errors.Is(err, nft.ErrNoTable) {
+		t.Fatalf("there is a table: %v\n%s", err, logs)
+	}
+	assertWarns(t, logs, "enforcement is off because of panic-flush", "")
+}
+
+// The same between the beginning of serve and the removal of an old marker.
+func TestServeKeepsMarkerNewerThanItsStart(t *testing.T) {
+	cfg := testCfg()
+	stubMarker(t)
+	started := panicflag.Now()
+	if err := panicflag.Set(panicMarker); err != nil {
+		t.Fatal(err)
+	}
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	_ = runDaemon(&cfg, started, discardLogger()) // fails: there are no keys
+	if !markerPresent(t) {
+		t.Fatal("the start took the marker away")
+	}
+}
+
 func TestDoctorRejectsArguments(t *testing.T) {
 	bad := func() error { t.Error("probe ran"); return nil }
 	stubProber(t, capability.Prober{NFT: bad, Flood: bad, Pidfd: bad})

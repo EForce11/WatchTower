@@ -22,6 +22,7 @@ import (
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/flood"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
@@ -49,6 +50,7 @@ const (
 func TestServeSmoke(t *testing.T) {
 	dir := t.TempDir()
 	stubMarker(t)
+	removeTableAfter(t)
 	bin := filepath.Join(dir, "wt-turret")
 	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
@@ -117,6 +119,57 @@ func TestServeSmoke(t *testing.T) {
 	stop = startDaemon(t, bin, cfgPath, sock)
 	p.mustBeDropped(t, banned, addr)
 	stop()
+}
+
+// TestPanicFlushWhileDaemonStarts runs the real panic-flush at different moments
+// of the real daemon's start.
+func TestPanicFlushWhileDaemonStarts(t *testing.T) {
+	dir := t.TempDir()
+	stubMarker(t)
+	bin := filepath.Join(dir, "wt-turret")
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	cfgPath, sock, _ := writeServeConfig(t, dir)
+	removeTableAfter(t)
+	for i := range 40 {
+		delay := time.Duration(i) * 2 * time.Millisecond
+		cmd := exec.Command(bin, "serve", "--config", cfgPath)
+		var logs testenv.LogBuffer
+		cmd.Stderr = &logs
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		time.Sleep(delay)
+		if out, err := exec.Command(bin, "panic-flush").CombinedOutput(); err != nil {
+			t.Fatalf("panic-flush: %v\n%s", err, out)
+		}
+		_ = dialRetry(t, sock).Close() // it serves all the same
+		if hasTable(t) || !markerPresent(t) {
+			t.Fatalf("panic-flush %v after the start: table %v, marker %v\n%s", delay, hasTable(t), markerPresent(t), logs.String())
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("panic-flush %v after the start: serve ended with %v\n%s", delay, err, logs.String())
+		}
+	}
+}
+
+// removeTableAfter deletes the table at the end of the test. The daemon leaves it
+// in place when it stops.
+func removeTableAfter(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		if c, err := nftables.New(); err == nil {
+			c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: nft.TableName})
+			_ = c.Flush() // there may be none
+		}
+	})
 }
 
 // deleteTableAndWait deletes the table and returns when the daemon has restored it.

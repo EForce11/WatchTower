@@ -66,6 +66,24 @@ func TestPanicFlushLeavesMarkerFirst(t *testing.T) {
 	}
 }
 
+// A daemon that started just before panic-flush can take the marker for an old one.
+func TestPanicFlushRepeatsIfMarkerDisappears(t *testing.T) {
+	flushes := 0
+	stubFlush(t, func() error {
+		if flushes++; flushes == 1 {
+			return panicflag.Clear(panicMarker, panicflag.Now())
+		}
+		return nil
+	})
+	code, stdout, stderr := runCmd(t, "panic-flush")
+	if code != 0 || flushes != 2 || !markerPresent(t) {
+		t.Fatalf("code %d, %d flushes, marker %v\n%s%s", code, flushes, markerPresent(t), stdout, stderr)
+	}
+	if strings.Count(stdout, "removed") != 1 {
+		t.Fatalf("stdout = %q", stdout)
+	}
+}
+
 func TestPanicFlushWithoutMarkerStillFlushes(t *testing.T) {
 	called := false
 	stubFlush(t, func() error { called = true; return nil })

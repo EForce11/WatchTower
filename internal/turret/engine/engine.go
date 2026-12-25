@@ -178,6 +178,38 @@ func (e *Engine) initFirewall() error {
 		return err
 	}
 	e.store = store
+	e.mu.Lock() // the firewall may report trouble once OnExpiry is set
+	defer e.mu.Unlock()
+	e.d.FW.OnExpiry(e.expiryTrouble)
+	if e.flushedDuringStart() {
+		return nil
+	}
+	err = e.installFirewall(haveState)
+	// panic-flush writes its marker before it deletes the table. If it did both
+	// before the last step above, the table is there again, or that step failed.
+	// Ending with an error would not help: a supervisor would start the daemon
+	// again, which would enforce again.
+	if e.flushedDuringStart() {
+		if err != nil && !errors.Is(err, errPanicFlushed) {
+			e.d.Log.Warn("setting up the firewall ended early because of panic-flush", "err", err)
+		}
+		e.stopSync()
+		return nil
+	}
+	return err
+}
+
+// flushedDuringStart reports whether panic-flush was used since the start began,
+// which is when the caller of New removed older markers, and removes the table
+// then. If that fails CheckTable tries again.
+func (e *Engine) flushedDuringStart() bool {
+	e.mustFlush = true // until panicFlushed finds no marker or removes the table
+	return e.panicFlushed()
+}
+
+// installFirewall puts the table with the allow list and the recorded bans in
+// place; e.mu is held.
+func (e *Engine) installFirewall(haveState bool) error {
 	if err := e.d.FW.Ensure(); errors.Is(err, nft.ErrStateLost) {
 		// The firewall works; refusing to start would protect less.
 		e.d.Log.Error("firewall table was replaced and lost entries", "err", err, "restored_from_bans_json", haveState)
@@ -187,15 +219,13 @@ func (e *Engine) initFirewall() error {
 	if err := e.d.FW.SetAllow(e.d.Protected.Prefixes()); err != nil {
 		return fmt.Errorf("engine: set allow list: %w", err)
 	}
-	e.mu.Lock() // the firewall may report trouble from now on
-	defer e.mu.Unlock()
-	e.d.FW.OnExpiry(e.expiryTrouble)
 	// bans.json is authoritative once it exists; without it (first run or
 	// lost state) what Ensure found in the kernel becomes the state.
 	if !haveState && !e.importKernel() {
 		return nil
 	}
-	if err = e.sync(); errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
+	err := e.sync()
+	if errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
 		return nil // sync logged it and tries again; not starting would protect even less
 	}
 	if err != nil {
@@ -779,8 +809,12 @@ func (e *Engine) blocking(p netip.Prefix) (all []nft.Covering, reason string, er
 	recorded := e.store.overlap(p, e.d.Now())
 	fw, err := e.d.FW.Overlap(p)
 	if err == nil && fw.Merged {
-		_ = e.sync() // gives the firewall the recorded prefixes; logged there if it fails
-		fw, err = e.d.FW.Overlap(p)
+		// Gives the firewall the recorded prefixes. If it fails that is logged there.
+		if e.sync() != nil && errors.Is(e.d.FW.Verify(), nft.ErrNoTable) {
+			err = nft.ErrNoTable // what the firewall read from it is history
+		} else {
+			fw, err = e.d.FW.Overlap(p)
+		}
 	}
 	if errors.Is(err, nft.ErrNoTable) {
 		fw, err = nft.Overlap{}, nil // the kernel blocks nothing; the records count
