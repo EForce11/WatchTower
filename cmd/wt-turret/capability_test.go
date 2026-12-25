@@ -36,7 +36,7 @@ func stubProber(t *testing.T, p capability.Prober) {
 	t.Cleanup(func() { newProber = old })
 }
 
-func stubFirewall(t *testing.T, fn func() (nft.Firewall, error)) {
+func stubFirewall(t *testing.T, fn func(nft.FloodPolicy) (nft.Firewall, error)) {
 	t.Helper()
 	old := newFirewall
 	newFirewall = fn
@@ -84,7 +84,7 @@ func TestDoctorRejectsArguments(t *testing.T) {
 func TestServeObserveOnly(t *testing.T) {
 	const reason = "needs CAP_NET_ADMIN: operation not permitted"
 	stubProber(t, capability.Prober{NFT: func() error { return errors.New(reason) }, Flood: pass, Pidfd: pass})
-	stubFirewall(t, func() (nft.Firewall, error) {
+	stubFirewall(t, func(nft.FloodPolicy) (nft.Firewall, error) {
 		t.Error("firewall created in observe-only mode")
 		return nil, errors.New("must not be called")
 	})
@@ -100,12 +100,30 @@ func TestServeObserveOnly(t *testing.T) {
 func TestServeWithoutFloodExprs(t *testing.T) {
 	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass})
 	fw := nft.NewFake()
-	stubFirewall(t, func() (nft.Firewall, error) { return fw, nil })
+	var policy nft.FloodPolicy
+	stubFirewall(t, func(p nft.FloodPolicy) (nft.Firewall, error) { policy = p; return fw, nil })
 	resp, logs := serveOnce(t)
+	if policy.Mode != config.FloodOff {
+		t.Fatalf("firewall opened with mode %q, want off", policy.Mode)
+	}
 	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
 		t.Fatalf("bans must still work: %v\n%s", resp, logs)
 	}
 	assertWarns(t, logs, "flood guard forced off", "no connlimit")
+}
+
+func TestServePassesFloodPolicy(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	var policy nft.FloodPolicy
+	stubFirewall(t, func(p nft.FloodPolicy) (nft.Firewall, error) { policy = p; return nft.NewFake(), nil })
+	serveOnce(t)
+	want := nft.FloodPolicy{
+		Mode: config.FloodAudit, SynRate: 100, SynBurst: 200, PktRate: 5000, PktBurst: 10000,
+		ConnLimit: 512, BlockFor: time.Minute,
+	}
+	if policy != want {
+		t.Fatalf("policy = %+v, want the config defaults %+v", policy, want)
+	}
 }
 
 func TestApplyCapabilitiesFloodMode(t *testing.T) {

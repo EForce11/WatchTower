@@ -3,10 +3,13 @@ package nft
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/nftables"
+
+	"github.com/EForce11/WatchTower/internal/turret/config"
 )
 
 func mp(s string) netip.Prefix { return netip.MustParsePrefix(s) }
@@ -264,5 +267,81 @@ func TestParseSpansOrphanEnds(t *testing.T) {
 	want := prefixSpan(netip.MustParsePrefix("10.99.0.2/32"))
 	if len(got) != 1 || !got[0].equal(want) || got[0].expires != time.Minute {
 		t.Fatalf("spans = %+v, want [%+v]", got, want)
+	}
+}
+
+func TestFakeOffenders(t *testing.T) {
+	c := newClock()
+	f := NewFakeAt(c.now)
+	if os, err := f.Offenders(); err != nil || len(os) != 0 {
+		t.Fatalf("new fake: %v %v", os, err)
+	}
+	in := []Offender{
+		{Meter: MeterSYN, Addr: netip.MustParseAddr("192.0.2.1"), Expires: c.now().Add(time.Minute)},
+		{Meter: MeterConn, Addr: netip.MustParseAddr("::ffff:192.0.2.2"), Expires: c.now().Add(time.Second)},
+	}
+	f.SetOffenders(in)
+	os, err := f.Offenders()
+	if err != nil || len(os) != 2 || os[0] != in[0] || os[1].Addr != netip.MustParseAddr("192.0.2.2") {
+		t.Fatalf("offenders = %+v, %v", os, err)
+	}
+	os[0].Meter = MeterPkt // callers get a copy
+	c.advance(time.Second)
+	if os, _ := f.Offenders(); len(os) != 1 || os[0] != in[0] {
+		t.Fatalf("after expiry: %+v", os)
+	}
+	boom := errors.New("boom")
+	f.FailNext(boom)
+	if _, err := f.Offenders(); !errors.Is(err, boom) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := f.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if os, _ := f.Offenders(); len(os) != 0 {
+		t.Fatalf("after Flush: %+v", os)
+	}
+}
+
+func TestPolicyFrom(t *testing.T) {
+	got := PolicyFrom(config.FloodGuard{
+		Mode: config.FloodEnforce, SynRate: 1, SynBurst: 2, PktRate: 3, PktBurst: 4, ConnLimit: 5, BlockFor: 6 * time.Second,
+	})
+	want := FloodPolicy{
+		Mode: config.FloodEnforce, SynRate: 1, SynBurst: 2, PktRate: 3, PktBurst: 4, ConnLimit: 5, BlockFor: 6 * time.Second,
+	}
+	if got != want {
+		t.Fatalf("policy = %+v, want %+v", got, want)
+	}
+}
+
+func TestNewNFTValidatesPolicy(t *testing.T) {
+	valid := FloodPolicy{SynRate: 1, SynBurst: 1, PktRate: 1, PktBurst: 1, ConnLimit: 1, BlockFor: time.Second}
+	for name, spoil := range map[string]func(*FloodPolicy){
+		"syn rate":  func(p *FloodPolicy) { p.SynRate = 0 },
+		"syn burst": func(p *FloodPolicy) { p.SynBurst = 0 },
+		"pkt rate":  func(p *FloodPolicy) { p.PktRate = 0 },
+		"pkt burst": func(p *FloodPolicy) { p.PktBurst = 0 },
+		"conn":      func(p *FloodPolicy) { p.ConnLimit = 0 },
+		// The kernel would round this down to "never expires".
+		"block for": func(p *FloodPolicy) { p.BlockFor = time.Millisecond },
+	} {
+		for _, mode := range []config.FloodMode{config.FloodAudit, config.FloodEnforce} {
+			p := valid
+			p.Mode = mode
+			if err := p.validate(); err != nil {
+				t.Fatalf("valid %s policy rejected: %v", mode, err)
+			}
+			spoil(&p)
+			if _, err := NewNFT(p); err == nil || !strings.Contains(err.Error(), "flood policy") {
+				t.Errorf("%s: zero %s: err = %v", mode, name, err)
+			}
+		}
+	}
+	if err := (FloodPolicy{Mode: config.FloodOff}).validate(); err != nil {
+		t.Errorf("off needs no thresholds: %v", err)
+	}
+	if _, err := NewNFT(valid); err == nil {
+		t.Error("a policy without a mode must be rejected")
 	}
 }

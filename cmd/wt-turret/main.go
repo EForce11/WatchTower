@@ -43,7 +43,8 @@ var errLocked = errors.New("another wt-turret is running")
 
 // flush deletes the Turret firewall table; replaced in tests.
 var flush = func() error {
-	fw, err := nft.NewNFT()
+	// Flush only deletes the table; the policy does not matter.
+	fw, err := nft.NewNFT(nft.FloodPolicy{Mode: config.FloodOff})
 	if err != nil {
 		return err
 	}
@@ -318,7 +319,8 @@ func runDaemon(cfg *config.Config, log *slog.Logger) error {
 	}
 	var fw nft.Firewall // stays nil when observe-only
 	if caps.NFTables.OK() {
-		if fw, err = newFirewall(); err != nil {
+		// After applyCapabilities, which may have turned the Flood Guard off.
+		if fw, err = newFirewall(nft.PolicyFrom(cfg.FloodGuard)); err != nil {
 			return fmt.Errorf("firewall: %w", err)
 		}
 	}

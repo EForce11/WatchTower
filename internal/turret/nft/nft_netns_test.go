@@ -4,16 +4,25 @@ package nft
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/config"
 )
 
 const dialTimeout = 500 * time.Millisecond
@@ -87,9 +96,19 @@ func hasStart(t *testing.T, set string, a netip.Addr) bool {
 	return false
 }
 
-func newFW(t *testing.T) Firewall {
+// auditPolicy is what most tests run with: thresholds they never reach.
+func auditPolicy() FloodPolicy {
+	return FloodPolicy{
+		Mode: config.FloodAudit, SynRate: 100, SynBurst: 200, PktRate: 5000, PktBurst: 10000,
+		ConnLimit: 512, BlockFor: time.Minute,
+	}
+}
+
+func newFW(t *testing.T) Firewall { t.Helper(); return newFWWith(t, auditPolicy()) }
+
+func newFWWith(t *testing.T, p FloodPolicy) Firewall {
 	t.Helper()
-	fw, err := NewNFT()
+	fw, err := NewNFT(p)
 	if err != nil {
 		t.Fatalf("NewNFT: %v", err)
 	}
@@ -101,9 +120,31 @@ type peer struct {
 	ns netns.NsHandle
 }
 
-// newPeer creates netns B connected to the current netns (A) by a veth pair;
-// A=10.99.0.1/24, B=10.99.0.2/24.
+// newPeer creates netns B connected to the current netns (A) by a veth pair:
+// A is 10.99.0.1 and fd99::1, B is 10.99.0.2, 10.99.0.3, fd99::2 and fd99::3.
 func newPeer(t *testing.T) *peer {
+	t.Helper()
+	p := newLinkedNS(t, "wta0", []string{"10.99.0.1/24", "fd99::1/64"},
+		"wtb0", []string{"10.99.0.2/24", "10.99.0.3/24", "fd99::2/64", "fd99::3/64"})
+	waitRoute(t, p, "10.99.0.1", "fd99::1")
+	return p
+}
+
+// waitRoute waits until p gets an answer from every address: IPv6 on a new link
+// works only some time after the link is up. The refused port needs no server.
+func waitRoute(t *testing.T, p *peer, ips ...string) {
+	t.Helper()
+	for _, ip := range ips {
+		eventually(t, 10*time.Second, "a route to "+ip, func() bool {
+			return errors.Is(p.dial(net.JoinHostPort(ip, "1")), unix.ECONNREFUSED)
+		})
+	}
+}
+
+// newLinkedNS creates a netns joined to the current one by a veth pair with
+// the given addresses. The new netns routes everything through the first
+// address of each family on the near side.
+func newLinkedNS(t *testing.T, near string, nearIPs []string, far string, farIPs []string) *peer {
 	t.Helper()
 	// The thread stays locked until we are back in the origin netns; if
 	// restoring fails the test goroutine exits locked and the runtime
@@ -114,7 +155,7 @@ func newPeer(t *testing.T) *peer {
 		t.Fatal(err)
 	}
 	defer origin.Close()
-	bns, err := netns.New()
+	ns, err := netns.New()
 	if err != nil {
 		t.Fatalf("netns.New: %v", err)
 	}
@@ -122,66 +163,71 @@ func newPeer(t *testing.T) *peer {
 		t.Fatal(err) // deliberately still locked
 	}
 	runtime.UnlockOSThread()
-	t.Cleanup(func() { bns.Close() })
+	t.Cleanup(func() { ns.Close() })
 
 	la := netlink.NewLinkAttrs()
-	la.Name = "wta0"
-	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: la, PeerName: "wtb0"}); err != nil {
+	la.Name = near
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: la, PeerName: far}); err != nil {
 		t.Fatalf("veth add: %v", err)
 	}
 	t.Cleanup(func() {
-		if l, err := netlink.LinkByName("wta0"); err == nil {
+		if l, err := netlink.LinkByName(near); err == nil {
 			_ = netlink.LinkDel(l)
 		}
 	})
-	pl, err := netlink.LinkByName("wtb0")
+	fl, err := netlink.LinkByName(far)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.LinkSetNsFd(pl, int(bns)); err != nil {
+	if err := netlink.LinkSetNsFd(fl, int(ns)); err != nil {
 		t.Fatalf("move peer: %v", err)
 	}
-	al, err := netlink.LinkByName("wta0")
+	here, err := netlink.NewHandle()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.AddrAdd(al, &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP("10.99.0.1"), Mask: net.CIDRMask(24, 32)}}); err != nil {
+	defer here.Close()
+	configureLink(t, here, near, nearIPs)
+	there, err := netlink.NewHandleAt(ns)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.LinkSetUp(al); err != nil {
-		t.Fatal(err)
+	defer there.Close()
+	fl = configureLink(t, there, far, farIPs)
+	for _, ip := range nearIPs {
+		r := &netlink.Route{LinkIndex: fl.Attrs().Index, Gw: netip.MustParsePrefix(ip).Addr().AsSlice()}
+		if err := there.RouteAdd(r); err != nil {
+			t.Fatalf("default route via %s: %v", ip, err)
+		}
 	}
-	configurePeerSide(t, bns)
-	return &peer{ns: bns}
+	return &peer{ns: ns}
 }
 
-func configurePeerSide(t *testing.T, bns netns.NsHandle) {
+func configureLink(t *testing.T, h *netlink.Handle, name string, ips []string) netlink.Link {
 	t.Helper()
-	h, err := netlink.NewHandleAt(bns)
+	l, err := h.LinkByName(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
-	bl, err := h.LinkByName("wtb0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, ip := range []string{"10.99.0.2", "10.99.0.3"} {
-		if err := h.AddrAdd(bl, &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(24, 32)}}); err != nil {
+	for _, s := range ips {
+		p := netip.MustParsePrefix(s)
+		a := &netlink.Addr{IPNet: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}}
+		if p.Addr().Is6() {
+			a.Flags = unix.IFA_F_NODAD // usable at once
+		}
+		if err := h.AddrAdd(l, a); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := h.LinkSetUp(bl); err != nil {
+	if err := h.LinkSetUp(l); err != nil {
 		t.Fatal(err)
 	}
+	return l
 }
 
-// dial connects from B to addr. The goroutine is locked to B's netns and
-// exits still locked, so the runtime discards the thread.
-func (p *peer) dial(addr string) error { return p.dialFrom("", addr) }
-
-// dialFrom is dial with an explicit source address ("" = default).
-func (p *peer) dialFrom(local, addr string) error {
+// in runs f on a thread inside the peer's netns. Sockets f creates stay in that
+// netns. The goroutine exits still locked, so the runtime discards the thread.
+func (p *peer) in(f func() error) error {
 	ch := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -189,17 +235,39 @@ func (p *peer) dialFrom(local, addr string) error {
 			ch <- err
 			return
 		}
-		d := net.Dialer{Timeout: dialTimeout}
-		if local != "" {
-			d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(local)}
-		}
-		c, err := d.Dial("tcp", addr)
-		if err == nil {
-			_ = c.Close()
-		}
-		ch <- err
+		ch <- f()
 	}()
 	return <-ch
+}
+
+// dial connects from B to addr.
+func (p *peer) dial(addr string) error { return p.dialFrom("", addr) }
+
+// dialFrom is dial with an explicit source address ("" = default).
+func (p *peer) dialFrom(local, addr string) error {
+	c, err := p.open("tcp", local, addr)
+	if err == nil {
+		_ = c.Close()
+	}
+	return err
+}
+
+// open connects a "tcp" or "udp" socket from B and leaves it open.
+func (p *peer) open(network, local, addr string) (c net.Conn, err error) {
+	err = p.in(func() error {
+		d := net.Dialer{Timeout: dialTimeout}
+		switch {
+		case local == "":
+		case network == "udp":
+			d.LocalAddr = &net.UDPAddr{IP: net.ParseIP(local)}
+		default:
+			d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(local)}
+		}
+		var err error
+		c, err = d.Dial(network, addr)
+		return err
+	})
+	return c, err
 }
 
 func listenA(t *testing.T) string {
@@ -253,127 +321,496 @@ func mustBeBlockedFrom(t *testing.T, p *peer, local, addr string) {
 
 // ---- layout --------------------------------------------------------------
 
-var wantSets = []struct {
-	name     string
-	key      nftables.SetDatatype
-	interval bool
-	timeout  bool
-}{
-	{"ban4", nftables.TypeIPAddr, true, true},
-	{"ban6", nftables.TypeIP6Addr, true, true},
-	{"perm4", nftables.TypeIPAddr, true, false},
-	{"perm6", nftables.TypeIP6Addr, true, false},
-	{"ratelim4", nftables.TypeIPAddr, false, true},
-	{"ratelim6", nftables.TypeIP6Addr, false, true},
-	{"allow4", nftables.TypeIPAddr, true, false},
-	{"allow6", nftables.TypeIP6Addr, true, false},
+type wantSet struct {
+	name              string
+	key               nftables.SetDatatype
+	interval, dynamic bool
+	timeout           bool
+	defaultTimeout    time.Duration
+	size              uint32
 }
 
-var wantRules = []struct {
-	set     string
-	verdict expr.VerdictKind
-	limit   bool
-}{
-	{"allow4", expr.VerdictAccept, false},
-	{"allow6", expr.VerdictAccept, false},
-	{"perm4", expr.VerdictDrop, false},
-	{"perm6", expr.VerdictDrop, false},
-	{"ban4", expr.VerdictDrop, false},
-	{"ban6", expr.VerdictDrop, false},
-	{"ratelim4", expr.VerdictDrop, true},
-	{"ratelim6", expr.VerdictDrop, true},
+// wantSets is the set list of docs/architecture.md §3.4.2 for policy p.
+func wantSets(p FloodPolicy) []wantSet {
+	out := make([]wantSet, 0, 22)
+	for _, f := range []struct {
+		suffix string
+		key    nftables.SetDatatype
+	}{{"4", nftables.TypeIPAddr}, {"6", nftables.TypeIP6Addr}} {
+		meter := func(name string, timeout time.Duration) wantSet {
+			return wantSet{name: name + f.suffix, key: f.key, dynamic: true, timeout: timeout != 0, defaultTimeout: timeout, size: 65535}
+		}
+		out = append(out,
+			wantSet{name: "ban" + f.suffix, key: f.key, interval: true, timeout: true},
+			wantSet{name: "perm" + f.suffix, key: f.key, interval: true},
+			wantSet{name: "ratelim" + f.suffix, key: f.key, timeout: true},
+			wantSet{name: "allow" + f.suffix, key: f.key, interval: true},
+			meter("rlmeter", time.Minute))
+		if p.Mode != config.FloodOff {
+			out = append(out, meter("fgsyn", time.Minute), meter("fgpkt", time.Minute), meter("fgconn", 0),
+				meter("offsyn", p.BlockFor), meter("offpkt", p.BlockFor), meter("offconn", p.BlockFor))
+		}
+	}
+	return out
 }
 
-func assertLayout(t *testing.T) {
+// wantRules is the rule list of both chains for policy p, as describeRule
+// renders it: the §3.4.2 text with the address family check first.
+func wantRules(p FloodPolicy) []string {
+	out := []string{
+		"ip saddr @allow4 accept", "ip6 saddr @allow6 accept",
+		"ip saddr @perm4 drop", "ip6 saddr @perm6 drop",
+		"ip saddr @ban4 drop", "ip6 saddr @ban6 drop",
+		"ip saddr @ratelim4 update @rlmeter4 { ip saddr limit rate over 2/1s burst 4 } drop",
+		"ip6 saddr @ratelim6 update @rlmeter6 { ip6 saddr limit rate over 2/1s burst 4 } drop",
+	}
+	if p.Mode == config.FloodOff {
+		return out
+	}
+	for _, f := range []struct{ a, n string }{{"ip saddr", "4"}, {"ip6 saddr", "6"}} {
+		over := func(rate, burst uint32) string {
+			return fmt.Sprintf("{ %s limit rate over %d/1s burst %d }", f.a, rate, burst)
+		}
+		out = append(out,
+			"tcp flags&2!=0 ct state&8!=0 update @fgsyn"+f.n+" "+over(p.SynRate, p.SynBurst)+" update @offsyn"+f.n+" { "+f.a+" }",
+			"ct state&6==0 update @fgpkt"+f.n+" "+over(p.PktRate, p.PktBurst)+" update @offpkt"+f.n+" { "+f.a+" }",
+			fmt.Sprintf("ct state&8!=0 add @fgconn%s { %s ct count over %d } update @offconn%s { %s }", f.n, f.a, p.ConnLimit, f.n, f.a))
+		if p.Mode == config.FloodEnforce {
+			out = append(out, f.a+" @offsyn"+f.n+" drop", f.a+" @offpkt"+f.n+" drop", f.a+" @offconn"+f.n+" drop")
+		}
+	}
+	return out
+}
+
+// describeRule renders the expressions read back from the kernel. Anything it
+// does not know, or an address loaded without the matching family check, shows
+// up in the text and so fails the comparison.
+func describeRule(exprs []expr.Any) string {
+	var out []string
+	reg, family := "", byte(0)
+	for _, e := range exprs {
+		switch x := e.(type) {
+		case *expr.Meta, *expr.Ct, *expr.Payload, *expr.Bitwise:
+			reg = describeLoad(e, reg, family)
+		case *expr.Cmp:
+			if reg == "nfproto" && x.Op == expr.CmpOpEq && len(x.Data) == 1 {
+				family = x.Data[0]
+				continue
+			}
+			out = append(out, describeCmp(x, reg))
+		case *expr.Lookup:
+			out = append(out, reg+" @"+x.SetName)
+			if x.Invert {
+				out = append(out, "inverted")
+			}
+		case *expr.Dynset:
+			out = append(out, describeDynset(x, reg))
+		case *expr.Verdict:
+			out = append(out, map[expr.VerdictKind]string{expr.VerdictAccept: "accept", expr.VerdictDrop: "drop"}[x.Kind])
+		default:
+			out = append(out, fmt.Sprintf("%T", e))
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// describeLoad names what the register holds after e.
+func describeLoad(e expr.Any, reg string, family byte) string {
+	switch x := e.(type) {
+	case *expr.Meta:
+		return map[expr.MetaKey]string{expr.MetaKeyNFPROTO: "nfproto", expr.MetaKeyL4PROTO: "l4proto"}[x.Key]
+	case *expr.Ct:
+		if x.Key == expr.CtKeySTATE {
+			return "ct state"
+		}
+	case *expr.Payload:
+		switch loc := [3]uint32{uint32(x.Base), x.Offset, x.Len}; {
+		case loc == [3]uint32{uint32(expr.PayloadBaseNetworkHeader), 12, 4} && family == unix.NFPROTO_IPV4:
+			return "ip saddr"
+		case loc == [3]uint32{uint32(expr.PayloadBaseNetworkHeader), 8, 16} && family == unix.NFPROTO_IPV6:
+			return "ip6 saddr"
+		case loc == [3]uint32{uint32(expr.PayloadBaseTransportHeader), 13, 1}:
+			return "flags"
+		}
+	case *expr.Bitwise:
+		if bytes.Equal(x.Xor, make([]byte, x.Len)) {
+			mask := append(slices.Clone(x.Mask), 0, 0, 0)
+			return fmt.Sprintf("%s&%d", reg, binaryutil.NativeEndian.Uint32(mask[:4]))
+		}
+	}
+	return fmt.Sprintf("%T%+v family %d", e, e, family)
+}
+
+func describeCmp(x *expr.Cmp, reg string) string {
+	switch {
+	case reg == "l4proto" && x.Op == expr.CmpOpEq && bytes.Equal(x.Data, []byte{unix.IPPROTO_TCP}):
+		return "tcp"
+	case x.Op == expr.CmpOpEq && bytes.Equal(x.Data, make([]byte, len(x.Data))):
+		return reg + "==0"
+	case x.Op == expr.CmpOpNeq && bytes.Equal(x.Data, make([]byte, len(x.Data))):
+		return reg + "!=0"
+	default:
+		return fmt.Sprintf("%s cmp %d %x", reg, x.Op, x.Data)
+	}
+}
+
+func describeDynset(x *expr.Dynset, reg string) string {
+	op := map[uint32]string{unix.NFT_DYNSET_OP_ADD: "add", unix.NFT_DYNSET_OP_UPDATE: "update"}[x.Operation]
+	if x.Timeout != 0 || x.Invert {
+		op += fmt.Sprintf("(timeout %s invert %v)", x.Timeout, x.Invert)
+	}
+	out := []string{op, "@" + x.SetName, "{", reg}
+	for _, in := range x.Exprs {
+		out = append(out, describeStateful(in))
+	}
+	return strings.Join(append(out, "}"), " ")
+}
+
+func describeStateful(e expr.Any) string {
+	switch x := e.(type) {
+	case *expr.Limit:
+		over := ""
+		if x.Over {
+			over = "over "
+		}
+		if x.Type != expr.LimitTypePkts {
+			return "limit in bytes"
+		}
+		return fmt.Sprintf("limit rate %s%d/%ds burst %d", over, x.Rate, x.Unit, x.Burst)
+	case *expr.Connlimit:
+		if x.Flags == expr.NFT_CONNLIMIT_F_INV {
+			return fmt.Sprintf("ct count over %d", x.Count)
+		}
+		return fmt.Sprintf("ct count %d flags %d", x.Count, x.Flags)
+	default:
+		return fmt.Sprintf("%T", e)
+	}
+}
+
+func assertLayout(t *testing.T, p FloodPolicy) {
 	t.Helper()
 	if !tableExists(t, TableName) {
 		t.Fatal("table inet watchtower missing")
 	}
 	c := newConn(t)
-	assertSets(t, c)
-	in := assertChain(t, c)
-	assertRules(t, c, in)
+	assertSets(t, c, p)
+	assertChains(t, c)
+	for _, chain := range []string{"input", "forward"} {
+		if got, want := kernelRules(t, chain), wantRules(p); !slices.Equal(got, want) {
+			t.Errorf("chain %s:\n%s\nwant:\n%s", chain, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
 }
 
-func assertSets(t *testing.T, c *nftables.Conn) {
+func kernelRules(t *testing.T, chain string) []string {
+	t.Helper()
+	rules, err := newConn(t).GetRules(inetTable(TableName), &nftables.Chain{Name: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, describeRule(r.Exprs))
+	}
+	return out
+}
+
+func assertSets(t *testing.T, c *nftables.Conn, p FloodPolicy) {
 	t.Helper()
 	sets, err := c.GetSets(inetTable(TableName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sets) != len(wantSets) {
-		t.Fatalf("got %d sets, want %d", len(sets), len(wantSets))
-	}
 	byName := map[string]*nftables.Set{}
 	for _, s := range sets {
 		byName[s.Name] = s
 	}
-	for _, w := range wantSets {
+	want := wantSets(p)
+	if len(sets) != len(want) {
+		t.Errorf("got %d sets, want %d", len(sets), len(want))
+	}
+	for _, w := range want {
 		s := byName[w.name]
 		if s == nil {
 			t.Fatalf("set %s missing", w.name)
 		}
-		if s.KeyType.Name != w.key.Name || s.Interval != w.interval || s.HasTimeout != w.timeout {
-			t.Errorf("set %s: key=%s interval=%v timeout=%v; want key=%s interval=%v timeout=%v",
-				w.name, s.KeyType.Name, s.Interval, s.HasTimeout, w.key.Name, w.interval, w.timeout)
+		got := wantSet{s.Name, w.key, s.Interval, s.Dynamic, s.HasTimeout, s.Timeout, s.Size}
+		if s.KeyType.Name != w.key.Name || got != w {
+			t.Errorf("set %s: key %s, %+v; want %+v", w.name, s.KeyType.Name, got, w)
 		}
 	}
 }
 
-func assertChain(t *testing.T, c *nftables.Conn) *nftables.Chain {
+func assertChains(t *testing.T, c *nftables.Conn) {
 	t.Helper()
 	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var in *nftables.Chain
+	hooks := map[string]nftables.ChainHook{"input": *nftables.ChainHookInput, "forward": *nftables.ChainHookForward}
+	n := 0
 	for _, ch := range chains {
-		if ch.Table.Name == TableName {
-			if in != nil {
-				t.Fatal("more than one chain")
-			}
-			in = ch
+		if ch.Table.Name != TableName {
+			continue
+		}
+		n++
+		if hook, ok := hooks[ch.Name]; !ok || ch.Hooknum == nil || *ch.Hooknum != hook ||
+			ch.Priority == nil || *ch.Priority != -10 ||
+			ch.Policy == nil || *ch.Policy != nftables.ChainPolicyAccept ||
+			ch.Type != nftables.ChainTypeFilter {
+			t.Errorf("chain mismatch: %+v", ch)
 		}
 	}
-	if in == nil || in.Name != "input" {
-		t.Fatalf("chain input missing: %+v", in)
+	if n != len(hooks) {
+		t.Errorf("%d chains, want input and forward", n)
 	}
-	if in.Hooknum == nil || *in.Hooknum != *nftables.ChainHookInput ||
-		in.Priority == nil || *in.Priority != -10 ||
-		in.Policy == nil || *in.Policy != nftables.ChainPolicyAccept ||
-		in.Type != nftables.ChainTypeFilter {
-		t.Fatalf("chain mismatch: %+v", in)
-	}
-	return in
 }
 
-func assertRules(t *testing.T, c *nftables.Conn, in *nftables.Chain) {
+func TestEnsureLayoutV2(t *testing.T) {
+	for _, mode := range []config.FloodMode{config.FloodOff, config.FloodAudit, config.FloodEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			p := auditPolicy()
+			p.Mode = mode
+			fw := newFWWith(t, p)
+			if err := fw.Ensure(); err != nil {
+				t.Fatal(err)
+			}
+			assertLayout(t, p)
+		})
+	}
+}
+
+// rulesetGen returns the kernel's nf_tables generation, which every committed
+// transaction in this netns increases by one.
+func rulesetGen(t *testing.T) uint32 {
 	t.Helper()
-	rules, err := c.GetRules(inetTable(TableName), in)
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rules) != len(wantRules) {
-		t.Fatalf("got %d rules, want %d", len(rules), len(wantRules))
+	defer unix.Close(fd)
+	ne := binary.NativeEndian
+	req := ne.AppendUint32(nil, 20) // nlmsghdr + nfgenmsg
+	req = ne.AppendUint16(req, unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETGEN)
+	req = ne.AppendUint16(req, unix.NLM_F_REQUEST)
+	req = append(req, make([]byte, 12)...)
+	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		t.Fatal(err)
 	}
-	for i, r := range rules {
-		var set string
-		var verdict expr.VerdictKind = -99
-		var limit bool
-		for _, e := range r.Exprs {
-			switch x := e.(type) {
-			case *expr.Lookup:
-				set = x.SetName
-			case *expr.Verdict:
-				verdict = x.Kind
-			case *expr.Limit:
-				limit = x.Type == expr.LimitTypePkts && x.Rate == 2 && x.Unit == expr.LimitTimeSecond && x.Burst == 4 && x.Over
+	buf := make([]byte, 4096)
+	n, _, err := unix.Recvfrom(fd, buf, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// NFTA_GEN_ID is the first attribute after the two headers.
+	if n < 28 || ne.Uint16(buf[22:]) != unix.NFTA_GEN_ID {
+		t.Fatalf("unexpected GETGEN reply %x", buf[:n])
+	}
+	return binary.BigEndian.Uint32(buf[24:])
+}
+
+// installV040 creates the table exactly as wt-turret v0.4.0 did.
+func installV040(t *testing.T) {
+	t.Helper()
+	c := newConn(t)
+	tab := c.AddTable(inetTable(TableName))
+	sets := map[string]*nftables.Set{}
+	for _, w := range wantSets(FloodPolicy{Mode: config.FloodOff}) {
+		if w.dynamic {
+			continue
+		}
+		s := &nftables.Set{Table: tab, Name: w.name, KeyType: w.key, Interval: w.interval, HasTimeout: w.timeout}
+		if err := c.AddSet(s, nil); err != nil {
+			t.Fatal(err)
+		}
+		sets[w.name] = s
+	}
+	pol := nftables.ChainPolicyAccept
+	ch := c.AddChain(&nftables.Chain{Name: "input", Table: tab, Type: nftables.ChainTypeFilter,
+		Hooknum: nftables.ChainHookInput, Priority: nftables.ChainPriorityRef(-10), Policy: &pol})
+	for _, base := range []string{"allow", "perm", "ban", "ratelim"} {
+		for _, f := range []struct {
+			n       string
+			proto   byte
+			off, ln uint32
+		}{{"4", unix.NFPROTO_IPV4, 12, 4}, {"6", unix.NFPROTO_IPV6, 8, 16}} {
+			s := sets[base+f.n]
+			e := []expr.Any{
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{f.proto}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: f.off, Len: f.ln},
+				&expr.Lookup{SourceRegister: 1, SetName: s.Name, SetID: s.ID},
 			}
+			verdict := expr.VerdictDrop
+			switch base {
+			case "allow":
+				verdict = expr.VerdictAccept
+			case "ratelim":
+				e = append(e, &expr.Limit{Type: expr.LimitTypePkts, Rate: 2, Unit: expr.LimitTimeSecond, Burst: 4, Over: true})
+			}
+			c.AddRule(&nftables.Rule{Table: tab, Chain: ch, Exprs: append(e, &expr.Verdict{Kind: verdict})})
 		}
-		w := wantRules[i]
-		if set != w.set || verdict != w.verdict || limit != w.limit {
-			t.Errorf("rule %d: set=%q verdict=%v limit=%v; want %+v", i, set, verdict, limit, w)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureReplacesV040TableAtomically(t *testing.T) {
+	for _, mode := range []config.FloodMode{config.FloodOff, config.FloodAudit, config.FloodEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			p := auditPolicy()
+			p.Mode = mode
+			installV040(t)
+			fw := newFWWith(t, p)
+			gen := rulesetGen(t)
+			if err := fw.Ensure(); err != nil {
+				t.Fatal(err)
+			}
+			// One transaction: at no point was there no table.
+			if got := rulesetGen(t) - gen; got != 1 {
+				t.Errorf("Ensure took %d transactions, want 1", got)
+			}
+			assertLayout(t, p)
+			// The new instance can work with it right away.
+			if err := fw.Add(KindBan, netip.MustParsePrefix("203.0.113.7/32"), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestEnsureKeepsTableWhenPolicyUnchanged(t *testing.T) {
+	odd := auditPolicy()
+	odd.Mode = config.FloodEnforce
+	odd.SynRate, odd.SynBurst, odd.PktRate, odd.PktBurst, odd.ConnLimit = 7, 11, 1234567, 7654321, 13
+	odd.BlockFor = 1001*time.Millisecond + 300*time.Microsecond // not a whole number of jiffies on most kernels
+	off := FloodPolicy{Mode: config.FloodOff}
+	for name, p := range map[string]FloodPolicy{"audit": auditPolicy(), "enforce with odd values": odd, "off": off} {
+		t.Run(name, func(t *testing.T) {
+			fw := newFWWith(t, p)
+			if err := fw.Ensure(); err != nil {
+				t.Fatal(err)
+			}
+			gen := rulesetGen(t)
+			restartedWith(t, p)
+			if got := rulesetGen(t); got != gen {
+				t.Fatalf("restart with the same policy changed the ruleset (%d transactions)", got-gen)
+			}
+		})
+	}
+}
+
+// A changed policy rebuilds the table empty: restoring the bans is the
+// caller's job (engine.initFirewall does it with Replace).
+func TestEnsureRecreatesOnPolicyChange(t *testing.T) {
+	ban := Entry{Kind: KindBan, Prefix: netip.MustParsePrefix("203.0.113.9/32"), Deadline: time.Now().Add(time.Hour)}
+	for name, change := range map[string]func(*FloodPolicy){
+		"enforce":    func(p *FloodPolicy) { p.Mode = config.FloodEnforce },
+		"off":        func(p *FloodPolicy) { p.Mode = config.FloodOff },
+		"syn_rate":   func(p *FloodPolicy) { p.SynRate++ },
+		"syn_burst":  func(p *FloodPolicy) { p.SynBurst++ },
+		"pkt_rate":   func(p *FloodPolicy) { p.PktRate++ },
+		"pkt_burst":  func(p *FloodPolicy) { p.PktBurst++ },
+		"conn_limit": func(p *FloodPolicy) { p.ConnLimit++ },
+		"block_for":  func(p *FloodPolicy) { p.BlockFor += time.Second },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := newFW(t).Ensure(); err != nil {
+				t.Fatal(err)
+			}
+			p := auditPolicy()
+			change(&p)
+			// There and back, so both directions are covered.
+			for _, to := range []FloodPolicy{p, auditPolicy()} {
+				fw := restartedWith(t, to)
+				if hasStart(t, "ban4", ban.Prefix.Addr()) {
+					t.Fatal("table was not rebuilt")
+				}
+				assertLayout(t, to)
+				if err := fw.Replace([]Entry{ban}); err != nil {
+					t.Fatal(err)
+				}
+				if !hasStart(t, "ban4", ban.Prefix.Addr()) {
+					t.Fatal("ban not restored by Replace")
+				}
+				_ = fw.Close()
+			}
+		})
+	}
+}
+
+func TestEnsureUnsupportedLeavesTableUnchanged(t *testing.T) {
+	prefix := netip.MustParsePrefix("203.0.113.9/32")
+	for _, tc := range []struct {
+		name, feature string
+		spoil         func(*nftFW) // makes the kernel reject one feature's rules
+	}{
+		{"limit", featureSYN, func(f *nftFW) {
+			p := auditPolicy()
+			p.SynRate = 0 // EINVAL
+			f.layout = newLayout(p)
+		}},
+		{"ct count", featureConn, func(f *nftFW) {
+			for i := range f.layout.sets {
+				if f.layout.sets[i].name == "fgconn6" { // EOPNOTSUPP: ct count needs a set without timeouts
+					f.layout.sets[i].timeout, f.layout.sets[i].defaultTimeout = true, time.Minute
+				}
+			}
+		}},
+		{"rate limit of an address", featureRateLimit, func(f *nftFW) {
+			for i := range f.layout.sets {
+				if f.layout.sets[i].name == "rlmeter4" { // dynset needs a dynamic set
+					f.layout.sets[i].interval, f.layout.sets[i].dynamic, f.layout.sets[i].size = true, false, 0
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := auditPolicy()
+			before.ConnLimit = 99
+			old := newFWWith(t, before)
+			if err := old.Ensure(); err != nil {
+				t.Fatal(err)
+			}
+			if err := old.Add(KindBan, prefix, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			fw, ok := newFW(t).(*nftFW)
+			if !ok {
+				t.Fatal("NewNFT returned another type")
+			}
+			tc.spoil(fw)
+			err := fw.Ensure()
+			if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), tc.feature) {
+				t.Fatalf("err = %v, want ErrUnsupported naming %q", err, tc.feature)
+			}
+			t.Log(err)
+			assertLayout(t, before)
+			if !hasStart(t, "ban4", prefix.Addr()) {
+				t.Fatal("failed Ensure lost the ban")
+			}
+		})
+	}
+}
+
+// A rejection that has nothing to do with the metering expressions must not be
+// reported as a missing kernel feature.
+func TestEnsureOtherFailureIsNotUnsupported(t *testing.T) {
+	fw, ok := newFW(t).(*nftFW)
+	if !ok {
+		t.Fatal("NewNFT returned another type")
+	}
+	for i := range fw.layout.sets {
+		if fw.layout.sets[i].name == "ban4" {
+			fw.layout.sets[i].name = "ban6" // EEXIST-like conflict and a missing set
 		}
+	}
+	if err := fw.Ensure(); err == nil || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("err = %v, want a plain error", err)
+	}
+	if tableExists(t, TableName) {
+		t.Fatal("failed Ensure left a table")
 	}
 }
 
@@ -382,7 +819,7 @@ func TestEnsureCreatesLayout(t *testing.T) {
 	if err := fw.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	assertLayout(t)
+	assertLayout(t, auditPolicy())
 
 	if err := fw.Add(KindBan, netip.MustParsePrefix("203.0.113.7/32"), time.Hour); err != nil {
 		t.Fatal(err)
@@ -390,7 +827,7 @@ func TestEnsureCreatesLayout(t *testing.T) {
 	if err := fw.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	assertLayout(t)
+	assertLayout(t, auditPolicy())
 	if !hasStart(t, "ban4", netip.MustParseAddr("203.0.113.7")) {
 		t.Fatal("second Ensure must keep existing elements")
 	}
@@ -410,7 +847,7 @@ func TestEnsureRecreatesOnMismatch(t *testing.T) {
 		if err := fw.Ensure(); err != nil {
 			t.Fatal(err)
 		}
-		assertLayout(t)
+		assertLayout(t, auditPolicy())
 	})
 	t.Run("missing rule drops contents", func(t *testing.T) {
 		fw := newFW(t)
@@ -439,7 +876,7 @@ func TestEnsureRecreatesOnMismatch(t *testing.T) {
 		if err := fw.Ensure(); err != nil {
 			t.Fatal(err)
 		}
-		assertLayout(t)
+		assertLayout(t, auditPolicy())
 		if hasStart(t, "ban4", netip.MustParseAddr("203.0.113.9")) {
 			t.Fatal("recreated table should be empty")
 		}
@@ -447,13 +884,20 @@ func TestEnsureRecreatesOnMismatch(t *testing.T) {
 }
 
 func TestEnsureRecreatesOnTamperedRule(t *testing.T) {
+	for _, chain := range []string{"input", "forward"} {
+		t.Run(chain, func(t *testing.T) { testTamperedRule(t, chain) })
+	}
+}
+
+func testTamperedRule(t *testing.T, chain string) {
+	t.Helper()
 	fw := newFW(t)
 	if err := fw.Ensure(); err != nil {
 		t.Fatal(err)
 	}
 	c := newConn(t)
 	tab := inetTable(TableName)
-	ch, err := c.ListChain(tab, "input")
+	ch, err := c.ListChain(tab, chain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,40 +919,13 @@ func TestEnsureRecreatesOnTamperedRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Sanity: the tampered table has the same rule/set/verdict shape.
-	if rs, _ := newConn(t).GetRules(tab, ch); len(rs) != len(wantRules) {
+	if rs, _ := newConn(t).GetRules(tab, ch); len(rs) != len(wantRules(auditPolicy())) {
 		t.Fatalf("setup: %d rules", len(rs))
 	}
 	if err := fw.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	assertLayout(t)
-	assertRuleOffsets(t)
-}
-
-// assertRuleOffsets checks that the saddr payload offsets are the spec ones.
-func assertRuleOffsets(t *testing.T) {
-	t.Helper()
-	c := newConn(t)
-	tab := inetTable(TableName)
-	ch, err := c.ListChain(tab, "input")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules, err := c.GetRules(tab, ch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, r := range rules {
-		want := uint32(12)
-		if i%2 == 1 {
-			want = 8
-		}
-		for _, e := range r.Exprs {
-			if pl, ok := e.(*expr.Payload); ok && pl.Offset != want {
-				t.Errorf("rule %d payload offset %d, want %d", i, pl.Offset, want)
-			}
-		}
-	}
+	assertLayout(t, auditPolicy())
 }
 
 // ---- behavior -----------------------------------------------------------
@@ -728,7 +1145,7 @@ func TestEnsureImportsExistingContent(t *testing.T) {
 	}
 	// A fresh instance (daemon restart) must adopt the kernel contents and
 	// not lose them on its first rewrite.
-	fw2, err := NewNFT()
+	fw2, err := NewNFT(auditPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -926,9 +1343,11 @@ func TestOtherTablesUntouched(t *testing.T) {
 
 // restarted simulates a daemon restart: a fresh instance that imports the
 // kernel contents on Ensure.
-func restarted(t *testing.T) Firewall {
+func restarted(t *testing.T) Firewall { t.Helper(); return restartedWith(t, auditPolicy()) }
+
+func restartedWith(t *testing.T, p FloodPolicy) Firewall {
 	t.Helper()
-	fw, err := NewNFT()
+	fw, err := NewNFT(p)
 	if err != nil {
 		t.Fatal(err)
 	}
