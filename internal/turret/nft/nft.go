@@ -3,6 +3,8 @@ package nft
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,33 +24,76 @@ import (
 // at most expiryMargin longer than requested and never shorter.
 const expiryMargin = 5 * time.Second
 
-// expiryRetry is how soon a failed expiry rewrite is retried.
-const expiryRetry = time.Second
+// expiryInterval is the least time between two expiry rewrites, also after a
+// failed one. A rewrite costs up to half a second with 50 000 bans, so expiring
+// each ban on its own would keep Turret busy. A ban can last that much longer.
+const expiryInterval = time.Second
+
+// maxUntimed is how long an element without a timeout, which Turret never
+// writes into a timed set, is kept: as long as the longest automatic ban.
+const maxUntimed = 7 * 24 * time.Hour
 
 type nftFW struct {
-	layout layout // immutable, like now
+	layout layout // immutable, like now and log
 	now    func() time.Time
+	log    *slog.Logger
 
-	mu     sync.Mutex            // serializes read-modify-write sequences; guards the fields below
-	recs   map[string]*recordSet // set name -> requested entries; nil until loaded
-	timer  *time.Timer           // fires at the earliest record deadline; nil if none
-	closed bool
+	mu       sync.Mutex           // serializes read-modify-write sequences; guards the fields below
+	recs     map[string]recordSet // set name -> requested entries; nil until loaded
+	imported map[string]recordSet // what Ensure found, for Imported
+	timer    *time.Timer          // fires at the earliest record deadline; nil if none
+	expired  time.Time            // when the last expiry rewrite was done
+	closed   bool
 }
 
 // NewNFT returns the nftables-backed Firewall whose Ensure installs the layout
 // for p. It verifies that the kernel accepts nftables netlink requests.
-func NewNFT(p FloodPolicy) (Firewall, error) {
+func NewNFT(p FloodPolicy, log *slog.Logger) (Firewall, error) {
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return nil, fmt.Errorf("nft: open netlink: %w", err)
 	}
 	if _, err := c.ListTablesOfFamily(nftables.TableFamilyINet); err != nil {
 		return nil, fmt.Errorf("nft: nftables unavailable: %w", err)
 	}
-	return &nftFW{layout: newLayout(p), now: time.Now}, nil
+	return &nftFW{layout: newLayout(p), now: time.Now, log: log}, nil
+}
+
+// socketBuffer is the limit for one transaction and for its unread
+// acknowledgements. The kernel allocates only what is used. 50 000 IPv6 bans
+// take 4 MB. A variable for tests.
+var socketBuffer = 32 << 20
+
+// openConn returns a netlink connection that can carry a large transaction.
+// SetWriteBuffer and SetReadBuffer exceed net.core.{w,r}mem_max if Turret is
+// root in the initial user namespace, and are cut to them otherwise. A failure
+// is not an error: whatever does not fit is reported by commit.
+func openConn() (*nftables.Conn, error) {
+	return nftables.New(nftables.WithSockOptions(func(c *netlink.Conn) error {
+		_ = c.SetWriteBuffer(socketBuffer)
+		_ = c.SetReadBuffer(socketBuffer)
+		return nil
+	}))
+}
+
+// commit applies everything queued on c as one transaction, or nothing.
+func commit(c *nftables.Conn) error {
+	err := c.Flush()
+	if tooLarge(err) {
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	}
+	return err
+}
+
+func tooLarge(err error) bool {
+	var op *netlink.OpError
+	if errors.As(err, &op) && op.Op == "send-messages" && (errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.ENOBUFS)) {
+		return true
+	}
+	return errors.Is(err, unix.ENOMEM)
 }
 
 func ourTable() *nftables.Table {
@@ -73,7 +119,7 @@ func findTable(c *nftables.Conn) (*nftables.Table, error) {
 func (f *nftFW) Ensure() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -84,18 +130,36 @@ func (f *nftFW) Ensure() error {
 	if t == nil {
 		return f.install(c, emptyRecords(), nil)
 	}
-	// A table that cannot be compared is not ours in its current form either.
-	if ok, err := f.layout.matches(c, t); ok && err == nil {
+	ok, err := f.layout.matches(c, t)
+	if ok && err == nil {
 		// Keep contents, remember them for later rewrites.
 		if err := f.load(c, t); err != nil {
 			return err
 		}
+		f.imported = f.recs
 		f.schedule()
 		return nil
 	}
+	// A table that cannot be compared is not ours in its current form either.
+	if err != nil {
+		f.log.Warn("replacing the firewall table: comparing it failed", "err", err)
+	} else {
+		f.log.Warn("replacing the firewall table: its layout is not the wanted one")
+	}
 	recs, allow, lost := f.salvage(c, t)
+	f.imported = recs
 	c.DelTable(t) // same transaction as the re-create
-	if err := f.install(c, recs, allow); err != nil {
+	err = f.install(c, recs, allow)
+	if errors.Is(err, ErrTooLarge) {
+		n := 0
+		for _, rs := range recs {
+			n += len(rs)
+		}
+		lost = errors.Join(lost, fmt.Errorf("%d bans and rate limits: %w", n, err))
+		c.DelTable(t)
+		err = f.install(c, emptyRecords(), allow)
+	}
+	if err != nil {
 		return err
 	}
 	if lost != nil {
@@ -104,12 +168,24 @@ func (f *nftFW) Ensure() error {
 	return nil
 }
 
+// Imported implements Firewall.
+func (f *nftFW) Imported() []Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	var out []Entry
+	for _, sp := range recordSets {
+		out = append(out, f.imported[sp.name].entries(sp.kind, now)...)
+	}
+	return out
+}
+
 // install commits whatever is queued on c together with the whole layout,
 // already holding recs and allow, and adopts recs.
-func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]*recordSet) error {
+func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]recordSet) error {
 	now := f.now()
 	sets := f.layout.build(c)
-	for _, group := range []map[string]*recordSet{recs, allow} {
+	for _, group := range []map[string]recordSet{recs, allow} {
 		for name, rs := range group {
 			rs.prune(now)
 			if err := addElements(c, sets[name], rs.elements(sets[name].Interval, now)); err != nil {
@@ -117,8 +193,11 @@ func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]*recordSet) err
 			}
 		}
 	}
-	if err := c.Flush(); err != nil {
+	if err := commit(c); err != nil {
 		f.recs = nil
+		if errors.Is(err, ErrTooLarge) {
+			return err
+		}
 		return f.layout.explain(err)
 	}
 	f.recs = recs
@@ -129,14 +208,14 @@ func (f *nftFW) install(c *nftables.Conn, recs, allow map[string]*recordSet) err
 // salvage reads what a table about to be replaced enforces: the records and
 // the allow sets. A set that is missing, has another shape than ours or cannot
 // be read is left empty and named in lost.
-func (f *nftFW) salvage(c *nftables.Conn, t *nftables.Table) (recs, allow map[string]*recordSet, lost error) {
-	read := func(specs []setSpec) map[string]*recordSet {
-		out := make(map[string]*recordSet, len(specs))
+func (f *nftFW) salvage(c *nftables.Conn, t *nftables.Table) (recs, allow map[string]recordSet, lost error) {
+	read := func(specs []setSpec) map[string]recordSet {
+		out := make(map[string]recordSet, len(specs))
 		for i := range specs {
 			rs, err := f.readSet(c, t, &specs[i])
 			if err != nil {
 				lost = errors.Join(lost, err)
-				rs = &recordSet{}
+				rs = recordSet{}
 			}
 			out[specs[i].name] = rs
 		}
@@ -146,10 +225,10 @@ func (f *nftFW) salvage(c *nftables.Conn, t *nftables.Table) (recs, allow map[st
 	return recs, allow, lost
 }
 
-func emptyRecords() map[string]*recordSet {
-	recs := make(map[string]*recordSet, len(recordSets))
+func emptyRecords() map[string]recordSet {
+	recs := make(map[string]recordSet, len(recordSets))
 	for _, sp := range recordSets {
-		recs[sp.name] = &recordSet{}
+		recs[sp.name] = recordSet{}
 	}
 	return recs
 }
@@ -159,7 +238,7 @@ func emptyRecords() map[string]*recordSet {
 func (f *nftFW) Flush() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -168,7 +247,7 @@ func (f *nftFW) Flush() error {
 		return err
 	}
 	c.DelTable(t)
-	f.recs = nil
+	f.recs, f.imported = nil, nil
 	f.schedule()
 	if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
@@ -205,7 +284,7 @@ func (f *nftFW) set(c *nftables.Conn, t *nftables.Table, name string) (*nftables
 
 // load imports the kernel's current ban/perm/ratelim elements as records.
 func (f *nftFW) load(c *nftables.Conn, t *nftables.Table) error {
-	recs := make(map[string]*recordSet, len(recordSets))
+	recs := make(map[string]recordSet, len(recordSets))
 	for i := range recordSets {
 		rs, err := f.readSet(c, t, &recordSets[i])
 		if err != nil {
@@ -218,7 +297,7 @@ func (f *nftFW) load(c *nftables.Conn, t *nftables.Table) error {
 }
 
 // readSet imports one set, which must have the shape sp.
-func (f *nftFW) readSet(c *nftables.Conn, t *nftables.Table, sp *setSpec) (*recordSet, error) {
+func (f *nftFW) readSet(c *nftables.Conn, t *nftables.Table, sp *setSpec) (recordSet, error) {
 	s, err := f.set(c, t, sp.name)
 	if err != nil {
 		return nil, err
@@ -226,37 +305,49 @@ func (f *nftFW) readSet(c *nftables.Conn, t *nftables.Table, sp *setSpec) (*reco
 	if !sp.matches(s) {
 		return nil, fmt.Errorf("nft: import %s: unexpected set type or flags", sp.name)
 	}
-	now := f.now()
 	el, err := c.GetSetElements(s)
 	if err != nil {
 		return nil, fmt.Errorf("nft: import %s: %w", sp.name, err)
 	}
-	rs := &recordSet{}
-	// The kernel timeout carries expiryMargin on top of the requested
-	// deadline; an element left only with its margin is already due and
-	// is pruned by the first rewrite.
-	deadline := func(e time.Duration) time.Time {
-		if !sp.timeout {
-			return time.Time{}
+	// After the listing, which takes up to a second for a big set: an earlier
+	// time would end the bans too early.
+	now := f.now()
+	rs := recordSet{}
+	var untimed []string
+	add := func(e *spanElem) {
+		switch {
+		case !sp.timeout:
+			rs.add(e.span, time.Time{})
+		case e.noTimeout:
+			rs.add(e.span, now.Add(maxUntimed))
+			untimed = append(untimed, e.lo.String())
+		default:
+			// The kernel timeout carries expiryMargin on top of the requested
+			// deadline; an element left only with its margin is already due
+			// and is pruned by the first rewrite.
+			rs.add(e.span, now.Add(e.expires-expiryMargin))
 		}
-		return now.Add(e - expiryMargin)
 	}
 	if sp.interval {
 		spans, err := parseSpans(el, sp.timeout)
 		if err != nil {
 			return nil, fmt.Errorf("nft: import %s: %w", sp.name, err)
 		}
-		for _, e := range spans {
-			*rs = append(*rs, record{span: e.span, deadline: deadline(e.expires)})
+		for i := range spans {
+			add(&spans[i])
 		}
-		return rs, nil
+	} else {
+		for i := range el {
+			a, ok := netip.AddrFromSlice(el[i].Key)
+			if !ok {
+				return nil, fmt.Errorf("nft: import %s: malformed key", sp.name)
+			}
+			add(&spanElem{span: prefixSpan(netip.PrefixFrom(a, a.BitLen())), expires: el[i].Expires, noTimeout: el[i].Timeout == 0})
+		}
 	}
-	for i := range el {
-		a, ok := netip.AddrFromSlice(el[i].Key)
-		if !ok {
-			return nil, fmt.Errorf("nft: import %s: malformed key", sp.name)
-		}
-		*rs = append(*rs, record{span: prefixSpan(netip.PrefixFrom(a, a.BitLen())), deadline: deadline(el[i].Expires)})
+	if len(untimed) > 0 {
+		f.log.Warn("firewall set has elements without a timeout, which Turret did not add: limiting them to the longest automatic ban (an existing bans.json replaces them)",
+			"set", sp.name, "count", len(untimed), "first", untimed[:min(len(untimed), 10)], "timeout", maxUntimed)
 	}
 	return rs, nil
 }
@@ -278,26 +369,28 @@ func (f *nftFW) ensureLoaded(c *nftables.Conn) (*nftables.Table, error) {
 	return t, nil
 }
 
-// rewrite replaces the contents of one set with the sweep of its records in a
-// single transaction. Expired records are dropped first.
-func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, name string) error {
-	if err := f.queueRewrite(c, t, name); err != nil {
-		return err
-	}
-	return c.Flush()
-}
-
-// queueRewrite queues the set rewrite on c without committing it.
-func (f *nftFW) queueRewrite(c *nftables.Conn, t *nftables.Table, name string) error {
-	s, err := f.set(c, t, name)
-	if err != nil {
-		return err
-	}
+// rewrite replaces the contents of the named sets with the sweep of their
+// records in one transaction, and forgets the expired ones. After an error the
+// kernel and the records are unchanged.
+func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, names ...string) error {
 	now := f.now()
-	rs := f.recs[name]
-	rs.prune(now)
-	c.FlushSet(s)
-	return addElements(c, s, rs.elements(s.Interval, now))
+	for _, name := range names {
+		s, err := f.set(c, t, name)
+		if err != nil {
+			return err
+		}
+		c.FlushSet(s)
+		if err := addElements(c, s, f.recs[name].elements(s.Interval, now)); err != nil {
+			return err
+		}
+	}
+	if err := commit(c); err != nil {
+		return err
+	}
+	for _, name := range names {
+		f.recs[name].prune(now)
+	}
+	return nil
 }
 
 // maxElementsPerMessage keeps the element list, a netlink attribute with a
@@ -326,7 +419,7 @@ func (f *nftFW) Replace(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -337,23 +430,42 @@ func (f *nftFW) Replace(entries []Entry) error {
 	if t == nil {
 		return errors.New("nft: table watchtower missing (was Ensure called?)")
 	}
-	recs := emptyRecords()
-	for _, e := range es {
-		recs[setName(baseName(e.Kind), e.Prefix.Addr().Is6())].add(prefixSpan(e.Prefix), e.Deadline)
-	}
 	old := f.recs
-	f.recs = recs
-	for _, sp := range recordSets {
-		if err := f.queueRewrite(c, t, sp.name); err != nil {
-			f.recs = old
-			return err
-		}
+	f.recs = emptyRecords()
+	for _, e := range es {
+		f.recs[entrySet(e.Kind, e.Prefix)].add(prefixSpan(e.Prefix), e.Deadline)
 	}
-	if err := c.Flush(); err != nil {
+	names := make([]string, 0, len(recordSets))
+	for _, sp := range recordSets {
+		names = append(names, sp.name)
+	}
+	if err := f.rewrite(c, t, names...); err != nil {
 		f.recs = old
+		if errors.Is(err, ErrTooLarge) {
+			return fmt.Errorf("%d of %d bans and rate limits are not enforced: %w", f.missing(es), len(es), err)
+		}
 		return err
 	}
+	f.imported = nil
 	return nil
+}
+
+func entrySet(k Kind, p netip.Prefix) string { return setName(baseName(k), p.Addr().Is6()) }
+
+// missing counts the entries that the current records do not enforce.
+func (f *nftFW) missing(es []Entry) int {
+	now := f.now()
+	segs := make(map[string][]segment, len(f.recs))
+	for name, rs := range f.recs {
+		segs[name] = rs.segments(now)
+	}
+	n := 0
+	for _, e := range es {
+		if !covered(segs[entrySet(e.Kind, e.Prefix)], prefixSpan(e.Prefix)) {
+			n++
+		}
+	}
+	return n
 }
 
 // Add never shortens: the address stays blocked until the latest deadline of
@@ -366,7 +478,7 @@ func (f *nftFW) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	defer f.schedule()
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -374,16 +486,20 @@ func (f *nftFW) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 	if err != nil {
 		return err
 	}
-	name := setName(baseName(k), np.Addr().Is6())
+	name := entrySet(k, np)
 	var deadline time.Time
 	if k != KindPerm {
 		deadline = f.now().Add(ttl)
 	}
-	rs := f.recs[name]
-	old := slices.Clone(*rs)
-	rs.add(prefixSpan(np), deadline)
+	rs, sp := f.recs[name], prefixSpan(np)
+	old, had := rs[sp]
+	rs.add(sp, deadline)
 	if err := f.rewrite(c, t, name); err != nil {
-		*rs = old
+		if had {
+			rs[sp] = old
+		} else {
+			delete(rs, sp)
+		}
 		return err
 	}
 	return nil
@@ -399,7 +515,7 @@ func (f *nftFW) Remove(p netip.Prefix) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	defer f.schedule()
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -412,21 +528,23 @@ func (f *nftFW) Remove(p netip.Prefix) error {
 			return err
 		}
 	}
-	single := np.Bits() == np.Addr().BitLen()
-	for _, base := range []string{"ban", "perm", "ratelim"} {
-		if base == "ratelim" && !single {
-			continue
+	sp := prefixSpan(np)
+	removed := map[string]time.Time{}
+	for _, k := range []Kind{KindBan, KindPerm, KindRateLimit} {
+		name := entrySet(k, np)
+		if deadline, ok := f.recs[name][sp]; ok {
+			removed[name] = deadline
+			delete(f.recs[name], sp)
 		}
-		name := setName(base, np.Addr().Is6())
-		rs := f.recs[name]
-		old := slices.Clone(*rs)
-		if !rs.remove(prefixSpan(np)) {
-			continue
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := f.rewrite(c, t, slices.Collect(maps.Keys(removed))...); err != nil {
+		for name, deadline := range removed {
+			f.recs[name][sp] = deadline
 		}
-		if err := f.rewrite(c, t, name); err != nil {
-			*rs = old
-			return err
-		}
+		return err
 	}
 	return nil
 }
@@ -466,7 +584,7 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -488,7 +606,7 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 			return err
 		}
 	}
-	return c.Flush()
+	return commit(c)
 }
 
 // ---- offenders -----------------------------------------------------------
@@ -496,7 +614,7 @@ func (f *nftFW) SetAllow(ps []netip.Prefix) error {
 // Offenders does not take f.mu: it reads only kernel state, and listing large
 // sets once a second must not hold up a ban.
 func (f *nftFW) Offenders() ([]Offender, error) {
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return nil, err
 	}
@@ -558,13 +676,14 @@ func (f *nftFW) arm(d time.Duration) {
 	f.timer.Reset(max(d, 0))
 }
 
-// schedule points the expiry timer at the earliest live record deadline (or
-// stops it when there is none); f.mu is held.
+// schedule points the expiry timer at the earliest live record deadline, but
+// not less than expiryInterval after the last expiry rewrite, or stops it when
+// there is no deadline; f.mu is held.
 func (f *nftFW) schedule() {
 	var next time.Time
 	for _, rs := range f.recs {
-		for i := range *rs {
-			if dl := (*rs)[i].deadline; !dl.IsZero() && (next.IsZero() || dl.Before(next)) {
+		for _, dl := range rs {
+			if !dl.IsZero() && (next.IsZero() || dl.Before(next)) {
 				next = dl
 			}
 		}
@@ -572,6 +691,9 @@ func (f *nftFW) schedule() {
 	if next.IsZero() {
 		f.stopTimer()
 		return
+	}
+	if earliest := f.expired.Add(expiryInterval); next.Before(earliest) {
+		next = earliest
 	}
 	f.arm(next.Sub(f.now()))
 }
@@ -586,9 +708,10 @@ func (f *nftFW) expire() {
 		return
 	}
 	if err := f.rewriteExpired(); err != nil {
-		f.arm(expiryRetry)
+		f.arm(expiryInterval)
 		return
 	}
+	f.expired = f.now()
 	f.schedule()
 }
 
@@ -596,18 +719,17 @@ func (f *nftFW) rewriteExpired() error {
 	now := f.now()
 	var due []string
 	for _, sp := range recordSets {
-		rs := f.recs[sp.name]
-		if !sp.timeout || rs == nil {
-			continue
-		}
-		if slices.ContainsFunc(*rs, func(r record) bool { return !r.live(now) }) {
-			due = append(due, sp.name)
+		for _, deadline := range f.recs[sp.name] {
+			if !live(deadline, now) {
+				due = append(due, sp.name)
+				break
+			}
 		}
 	}
 	if len(due) == 0 {
 		return nil
 	}
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}
@@ -618,23 +740,5 @@ func (f *nftFW) rewriteExpired() error {
 	if t == nil {
 		return errors.New("nft: table watchtower missing")
 	}
-	old := make(map[string]recordSet, len(due))
-	for _, name := range due {
-		old[name] = slices.Clone(*f.recs[name])
-		if err := f.queueRewrite(c, t, name); err != nil {
-			f.restore(old)
-			return err
-		}
-	}
-	if err := c.Flush(); err != nil {
-		f.restore(old)
-		return err
-	}
-	return nil
-}
-
-func (f *nftFW) restore(old map[string]recordSet) {
-	for name, rs := range old {
-		*f.recs[name] = rs
-	}
+	return f.rewrite(c, t, due...)
 }

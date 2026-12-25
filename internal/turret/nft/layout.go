@@ -34,6 +34,7 @@ const (
 
 type setSpec struct {
 	name           string
+	kind           Kind // of the entries, in recordSets
 	v6             bool
 	interval       bool
 	timeout        bool
@@ -45,12 +46,12 @@ type setSpec struct {
 // recordSets hold what Turret was asked to enforce. They are the only sets
 // that are imported, rewritten and expired from userspace.
 var recordSets = []setSpec{
-	{name: "ban4", interval: true, timeout: true},
-	{name: "ban6", v6: true, interval: true, timeout: true},
-	{name: "perm4", interval: true},
-	{name: "perm6", v6: true, interval: true},
-	{name: "ratelim4", timeout: true},
-	{name: "ratelim6", v6: true, timeout: true},
+	{name: "ban4", kind: KindBan, interval: true, timeout: true},
+	{name: "ban6", kind: KindBan, v6: true, interval: true, timeout: true},
+	{name: "perm4", kind: KindPerm, interval: true},
+	{name: "perm6", kind: KindPerm, v6: true, interval: true},
+	{name: "ratelim4", kind: KindRateLimit, timeout: true},
+	{name: "ratelim6", kind: KindRateLimit, v6: true, timeout: true},
 }
 
 // allowSets mirror the protected addresses. SetAllow owns them; they are read
@@ -406,7 +407,7 @@ func (l *layout) explain(cause error) error {
 // rejected returns the first thing the kernel objects to when l replaces
 // whatever table there is, without changing anything.
 func rejected(l *layout) error {
-	c, err := nftables.New()
+	c, err := openConn()
 	if err != nil {
 		return err
 	}

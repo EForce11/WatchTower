@@ -75,20 +75,28 @@ type Firewall interface {
 	// existing one that has exactly the layout for the current policy. Any
 	// other table (tampered with, from another version, or built for another
 	// policy) is replaced in one transaction, which carries its bans, rate
-	// limits and allow entries over; what cannot be read is reported with an
-	// error wrapping ErrStateLost, although the new table is in place. If the
+	// limits and allow entries over; what cannot be read or does not fit is
+	// reported with an error wrapping ErrStateLost, although the new table is in
+	// place. An element without a timeout in a timed set gets one. If the
 	// kernel rejects a metering rule the error wraps ErrUnsupported and the
 	// existing table is left as it was.
 	Ensure() error
+	// Imported returns the bans, permanent bans and rate limits Ensure found in
+	// the table, including those an ErrStateLost says did not fit into the new
+	// one. Neighbors with the same deadline were merged in the kernel, so the
+	// prefixes can differ from the ones added. Replace discards the list.
+	Imported() []Entry
 	// SetAllow atomically replaces the allow4/allow6 contents.
 	SetAllow(p []netip.Prefix) error
 	// Add inserts p into the set for k. ttl is ignored for KindPerm and must
 	// be positive otherwise. KindRateLimit requires a single address. Adding
-	// a prefix that is already present refreshes it.
+	// a prefix that is already present refreshes it. An error wrapping
+	// ErrTooLarge means there is no room for another entry.
 	Add(k Kind, p netip.Prefix, ttl time.Duration) error
 	// Replace makes entries the complete content of the ban, perm and
 	// ratelimit sets (expired entries are skipped) in one transaction; the
-	// allow sets are untouched. The table must exist (Ensure).
+	// allow sets are untouched. The table must exist (Ensure). An error
+	// wrapping ErrTooLarge says how many entries are not enforced.
 	Replace(entries []Entry) error
 	// Remove deletes exactly p from the ban, perm and ratelimit sets. A
 	// missing entry is not an error.
@@ -167,7 +175,7 @@ type Call struct {
 type Fake struct {
 	mu        sync.Mutex
 	now       func() time.Time
-	state     map[Kind]*recordSet
+	state     map[Kind]recordSet
 	allow     []netip.Prefix
 	offenders []Offender
 	calls     []Call
@@ -190,11 +198,10 @@ func NewFakeFrom(prev *Fake) *Fake {
 	f := NewFakeAt(prev.now)
 	now := prev.now()
 	for k, rs := range prev.state {
-		var out recordSet
+		f.state[k] = recordSet{}
 		for _, seg := range rs.segments(now) {
-			out = append(out, record(seg))
+			f.state[k][seg.span] = seg.deadline
 		}
-		f.state[k] = &out
 	}
 	f.allow = append([]netip.Prefix(nil), prev.allow...)
 	return f
@@ -202,7 +209,7 @@ func NewFakeFrom(prev *Fake) *Fake {
 
 // NewFakeAt returns an empty Fake using the given clock.
 func NewFakeAt(now func() time.Time) *Fake {
-	return &Fake{now: now, state: map[Kind]*recordSet{}}
+	return &Fake{now: now, state: map[Kind]recordSet{}}
 }
 
 // FailNext makes the next Firewall call return err without mutating state.
@@ -247,9 +254,9 @@ func (f *Fake) Calls() []Call {
 	return append([]Call(nil), f.calls...)
 }
 
-func (f *Fake) records(k Kind) *recordSet {
+func (f *Fake) records(k Kind) recordSet {
 	if f.state[k] == nil {
-		f.state[k] = &recordSet{}
+		f.state[k] = recordSet{}
 	}
 	return f.state[k]
 }
@@ -292,6 +299,18 @@ func (f *Fake) Ensure() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.begin(Call{Op: "Ensure"})
+}
+
+// Imported returns the current state. It reads no kernel state, so it is not
+// recorded as a call.
+func (f *Fake) Imported() []Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Entry
+	for k, rs := range f.state {
+		out = append(out, rs.entries(k, f.now())...)
+	}
+	return out
 }
 
 // SetAllow replaces the allow list.
@@ -343,7 +362,7 @@ func (f *Fake) Replace(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	f.state = map[Kind]*recordSet{}
+	f.state = map[Kind]recordSet{}
 	for _, e := range es {
 		f.records(e.Kind).add(prefixSpan(e.Prefix), e.Deadline)
 	}
@@ -363,7 +382,7 @@ func (f *Fake) Remove(p netip.Prefix) error {
 	}
 	sp := prefixSpan(np)
 	for _, rs := range f.state {
-		rs.remove(sp)
+		delete(rs, sp)
 	}
 	return nil
 }
@@ -396,7 +415,7 @@ func (f *Fake) Flush() error {
 	if err := f.begin(Call{Op: "Flush"}); err != nil {
 		return err
 	}
-	f.state = map[Kind]*recordSet{}
+	f.state = map[Kind]recordSet{}
 	f.allow = nil
 	f.offenders = nil
 	return nil

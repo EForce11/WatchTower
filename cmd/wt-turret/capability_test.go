@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -36,7 +37,7 @@ func stubProber(t *testing.T, p capability.Prober) {
 	t.Cleanup(func() { newProber = old })
 }
 
-func stubFirewall(t *testing.T, fn func(nft.FloodPolicy) (nft.Firewall, error)) {
+func stubFirewall(t *testing.T, fn func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error)) {
 	t.Helper()
 	old := newFirewall
 	newFirewall = fn
@@ -84,7 +85,7 @@ func TestDoctorRejectsArguments(t *testing.T) {
 func TestServeObserveOnly(t *testing.T) {
 	const reason = "needs CAP_NET_ADMIN: operation not permitted"
 	stubProber(t, capability.Prober{NFT: func() error { return errors.New(reason) }, Flood: pass, Pidfd: pass})
-	stubFirewall(t, func(nft.FloodPolicy) (nft.Firewall, error) {
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
 		t.Error("firewall created in observe-only mode")
 		return nil, errors.New("must not be called")
 	})
@@ -101,7 +102,7 @@ func TestServeWithoutFloodExprs(t *testing.T) {
 	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass})
 	fw := nft.NewFake()
 	var policy nft.FloodPolicy
-	stubFirewall(t, func(p nft.FloodPolicy) (nft.Firewall, error) { policy = p; return fw, nil })
+	stubFirewall(t, func(p nft.FloodPolicy, _ *slog.Logger) (nft.Firewall, error) { policy = p; return fw, nil })
 	resp, logs := serveOnce(t)
 	if policy.Mode != config.FloodOff || !policy.NoRateLimit {
 		t.Fatalf("firewall opened with %+v, want off without rate limiting", policy)
@@ -116,7 +117,7 @@ func TestServeWithoutFloodExprs(t *testing.T) {
 func TestServePassesFloodPolicy(t *testing.T) {
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
 	var policy nft.FloodPolicy
-	stubFirewall(t, func(p nft.FloodPolicy) (nft.Firewall, error) { policy = p; return nft.NewFake(), nil })
+	stubFirewall(t, func(p nft.FloodPolicy, _ *slog.Logger) (nft.Firewall, error) { policy = p; return nft.NewFake(), nil })
 	serveOnce(t)
 	want := nft.FloodPolicy{
 		Mode: config.FloodAudit, SynRate: 100, SynBurst: 200, PktRate: 5000, PktBurst: 10000,

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"runtime"
@@ -108,7 +109,7 @@ func newFW(t *testing.T) Firewall { t.Helper(); return newFWWith(t, auditPolicy(
 
 func newFWWith(t *testing.T, p FloodPolicy) Firewall {
 	t.Helper()
-	fw, err := NewNFT(p)
+	fw, err := NewNFT(p, slog.Default())
 	if err != nil {
 		t.Fatalf("NewNFT: %v", err)
 	}
@@ -910,7 +911,7 @@ func TestEnsureRecreatesOnMismatch(t *testing.T) {
 	t.Run("owned table is an error", func(t *testing.T) {
 		const owner = 0x2 // NFT_TABLE_F_OWNER
 		setTableFlags(t, owner)
-		fw, err := NewNFT(auditPolicy())
+		fw, err := NewNFT(auditPolicy(), slog.Default())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1428,7 +1429,7 @@ func TestEnsureImportsExistingContent(t *testing.T) {
 	}
 	// A fresh instance (daemon restart) must adopt the kernel contents and
 	// not lose them on its first rewrite.
-	fw2, err := NewNFT(auditPolicy())
+	fw2, err := NewNFT(auditPolicy(), slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1630,7 +1631,7 @@ func restarted(t *testing.T) Firewall { t.Helper(); return restartedWith(t, audi
 
 func restartedWith(t *testing.T, p FloodPolicy) Firewall {
 	t.Helper()
-	fw, err := NewNFT(p)
+	fw, err := NewNFT(p, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

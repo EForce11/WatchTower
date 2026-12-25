@@ -32,9 +32,14 @@ type Offender struct {
 var ErrUnsupported = errors.New("nft: not supported by this kernel")
 
 // ErrStateLost is wrapped by the error Ensure returns when it had to replace
-// the table and could not read all of the bans or allow entries in it. The new
-// table is installed and in use nevertheless. The error names the lost sets.
+// the table and could not keep all of the bans or allow entries in it, because
+// they could not be read or do not fit into one transaction. The new table is
+// installed and in use nevertheless. The error says what was lost.
 var ErrStateLost = errors.New("nft: table replaced, but not all of its entries could be kept")
+
+// ErrTooLarge is wrapped by an error that means a change needs a bigger
+// transaction than the kernel accepts from this process. Nothing was changed.
+var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
 // FloodPolicy is the metering part of the table layout. Thresholds are per
 // source address and are ignored when Mode is off.

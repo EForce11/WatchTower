@@ -167,5 +167,8 @@ jobs:
           go vet -tags netns ./internal/turret/nft/ ./internal/turret/capability/ ./cmd/wt-turret/
       - name: Load nf_tables
         run: sudo modprobe nf_tables || true
+      # The daemon ignores these limits as root; root in a user namespace cannot.
+      - name: Raise the netlink buffer limits for the 50 000 ban tests
+        run: sudo sysctl -w net.core.wmem_max=33554432 net.core.rmem_max=33554432
       - name: nftables netns tests
         run: make test-netns
