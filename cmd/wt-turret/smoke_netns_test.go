@@ -110,7 +110,7 @@ func TestServeSmoke(t *testing.T) {
 	}
 
 	// 5. panic-flush lifts everything while the daemon runs, and for good.
-	p.panicFlushBesideDaemon(t, addr)
+	panicFlushBesideDaemon(t, p, addr)
 
 	// 6. SIGTERM exits 0, and the next start enforces again.
 	stop()
@@ -135,7 +135,7 @@ func deleteTableAndWait(t *testing.T) {
 
 // panicFlushBesideDaemon runs panic-flush and checks that everybody gets through
 // and that the daemon does not restore the table.
-func (p *peer) panicFlushBesideDaemon(t *testing.T, addr string) {
+func panicFlushBesideDaemon(t *testing.T, p *peer, addr string) {
 	t.Helper()
 	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
 		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
