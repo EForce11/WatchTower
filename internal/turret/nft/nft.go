@@ -1336,8 +1336,8 @@ func (f *nftFW) OnExpiry(fn func(error)) {
 }
 
 // expire is the timer callback: it rewrites every set holding a record whose
-// deadline has passed, or one that the kernel would end early, then reschedules. It takes f.mu; Close never waits for
-// it, so the two cannot deadlock.
+// deadline has passed, or one that the kernel would end early, then reschedules.
+// It takes f.mu; Close never waits for it, so the two cannot deadlock.
 func (f *nftFW) expire() {
 	f.mu.Lock()
 	err := f.expireDue()

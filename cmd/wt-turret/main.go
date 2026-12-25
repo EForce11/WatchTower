@@ -445,7 +445,7 @@ func runDaemon(cfg *config.Config, started time.Duration, log *slog.Logger) erro
 	// A panic-flush before this start ends with it. One since then counts: the
 	// engine heeds its marker.
 	if err := panicflag.Clear(panicMarker, started); err != nil {
-		log.Error("the firewall table will not be restored if another program removes it", "err", err)
+		log.Error("removing the marker of an earlier panic-flush failed; nothing is enforced while it exists", "err", err)
 	}
 	caps := newProber().Run()
 	applyCapabilities(cfg, &caps, log)
