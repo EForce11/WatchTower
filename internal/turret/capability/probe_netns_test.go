@@ -3,8 +3,10 @@
 package capability
 
 import (
+	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -187,6 +189,65 @@ func TestProbeReportsRejectedRulesAndCleansUp(t *testing.T) {
 	}
 	if slices.Contains(tableNames(t), probeTable().Name) {
 		t.Fatal("probe table left behind")
+	}
+}
+
+// dropNetAdmin takes CAP_NET_ADMIN away from the current thread, so that the
+// kernel refuses every nf_tables change from here on, until restore is called.
+func dropNetAdmin(t *testing.T) (restore func()) {
+	t.Helper()
+	runtime.LockOSThread()
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var old [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &old[0]); err != nil {
+		t.Fatal(err)
+	}
+	less := old
+	less[0].Effective &^= 1 << unix.CAP_NET_ADMIN
+	if err := unix.Capset(&hdr, &less[0]); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := unix.Capset(&hdr, &old[0]); err != nil {
+			t.Fatal(err) // deliberately still locked
+		}
+		runtime.UnlockOSThread()
+	}
+}
+
+func TestProbeReportsFailedDelete(t *testing.T) {
+	restore := func() {}
+	err := probeNFT(func() { restore = dropNetAdmin(t) })
+	restore()
+	t.Cleanup(func() { _ = deleteProbeTable() })
+	if !errors.Is(err, unix.EPERM) || !strings.Contains(err.Error(), "delete probe table") {
+		t.Fatalf("err = %v, want the failed delete", err)
+	}
+	if !slices.Contains(tableNames(t), probeTable().Name) {
+		t.Fatal("the delete did not fail")
+	}
+}
+
+// Both the rejected change and the failed cleanup after it are reported.
+func TestProbeReportsFailedCleanup(t *testing.T) {
+	restore := func() {}
+	err := withProbeTable(func(*nftables.Conn, *nftables.Table) { restore = dropNetAdmin(t) }, nil)
+	restore()
+	if err == nil || strings.Count(err.Error(), "needs CAP_NET_ADMIN") != 2 || !strings.Contains(err.Error(), "delete probe table") {
+		t.Fatalf("err = %v, want the rejected change and the failed delete", err)
+	}
+}
+
+// A table that is already gone, for example after "nft flush ruleset", needs no
+// cleanup.
+func TestProbeToleratesVanishedTable(t *testing.T) {
+	err := probeNFT(func() {
+		if err := deleteProbeTable(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
