@@ -339,6 +339,167 @@ func TestPacketFloodEnforce(t *testing.T) {
 	})
 }
 
+// udpFlows sends n datagrams from as many source ports: n new connections.
+func (p *peer) udpFlows(t *testing.T, n int, local, addr string) {
+	t.Helper()
+	src, dst := netip.MustParseAddr(local), netip.MustParseAddrPort(addr)
+	af := unix.AF_INET
+	if src.Is6() {
+		af = unix.AF_INET6
+	}
+	err := p.in(func() error {
+		fds := make([]int, 0, n) // kept open, so that no port is used twice
+		defer func() {
+			for _, fd := range fds {
+				_ = unix.Close(fd)
+			}
+		}()
+		for range n {
+			fd, err := unix.Socket(af, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			fds = append(fds, fd)
+			if err := unix.Bind(fd, sockaddr(src, 0)); err != nil {
+				return err
+			}
+			if err := unix.Sendto(fd, []byte("x"), 0, sockaddr(dst.Addr(), int(dst.Port()))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// received waits until a silent UDP socket of the test got n datagrams and
+// fails if it does not: something dropped them.
+func received(t *testing.T, c net.PacketConn, n int) {
+	t.Helper()
+	buf := make([]byte, 16)
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for i := range n {
+		if _, _, err := c.ReadFrom(buf); err != nil {
+			t.Fatalf("datagram %d of %d: %v", i+1, n, err)
+		}
+	}
+}
+
+func listenUDP(t *testing.T, ip string) net.PacketConn {
+	t.Helper()
+	c, err := net.ListenPacket("udp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func TestPacketFloodAudit(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		addr := echoIn(t, nil, fam.server)
+		sink := listenUDP(t, fam.server)
+		fw := floodFW(t, lowPolicy(config.FloodAudit))
+		eventually(t, 10*time.Second, "the flood to be recorded", func() bool {
+			udpBurst(t, p, 1000, fam.host, udpIn(t, nil, fam.server, false))
+			return isOffender(t, fw, MeterPkt, fam.host)
+		})
+		// Few enough for the socket's buffer: whatever is missing was dropped.
+		udpBurst(t, p, 50, fam.host, sink.LocalAddr().String())
+		received(t, sink, 50)
+		mustReachFrom(t, p, fam.host, addr)
+		mustOffend(t, fw, MeterPkt, fam.host)
+	})
+}
+
+func TestConnLimitAudit(t *testing.T) {
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		addr := echoIn(t, nil, fam.server)
+		pol := lowPolicy(config.FloodAudit)
+		pol.ConnLimit = 10
+		pol.BlockFor = time.Minute
+		fw := floodFW(t, pol)
+		held := make([]net.Conn, 0, 3*pol.ConnLimit)
+		for i := range 3 * pol.ConnLimit {
+			if i == pol.ConnLimit {
+				mustHaveNoOffenders(t, fw) // exactly at the limit
+			}
+			held = append(held, mustOpen(t, p, "tcp", fam.host, addr))
+		}
+		mustOffend(t, fw, MeterConn, fam.host)
+		for _, c := range held {
+			pingPong(t, c, 1)
+		}
+	})
+}
+
+// The kernel walks the list of a source's connections for every new one it
+// counts. In audit nothing is dropped, so without a bound a single source could
+// keep a CPU core busy.
+func TestListedSourceIsNotCounted(t *testing.T) {
+	const flows = 300
+	eachFamily(t, func(t *testing.T, fam *family) {
+		p := newPeer(t)
+		pol := lowPolicy(config.FloodAudit)
+		pol.ConnLimit = 10
+		pol.BlockFor = time.Minute
+		fw := newFWWith(t, pol)
+		impl, ok := fw.(*nftFW)
+		if !ok {
+			t.Fatal("NewNFT returned another type")
+		}
+		// A counter right before the count sees every connection that gets there.
+		set := "fgconn" + fam.suffix
+		for i := range impl.layout.rules {
+			r := &impl.layout.rules[i]
+			if at := meterIndex(r.exprs, set); at >= 0 {
+				r.exprs = slices.Insert(slices.Clone(r.exprs), at, expr.Any(&expr.Counter{}))
+			}
+		}
+		if err := fw.Ensure(); err != nil {
+			t.Fatal(err)
+		}
+		sink := listenUDP(t, fam.server)
+		for range flows / 50 {
+			p.udpFlows(t, 50, fam.host, sink.LocalAddr().String())
+			received(t, sink, 50) // audit drops nothing
+		}
+		mustOffend(t, fw, MeterConn, fam.host)
+		rules, err := newConn(t).GetRules(inetTable(TableName), &nftables.Chain{Name: "input"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rules {
+			at := meterIndex(r.Exprs, set)
+			if at < 0 {
+				continue
+			}
+			c, ok := r.Exprs[at-1].(*expr.Counter)
+			if !ok {
+				t.Fatalf("no counter in %s", describeRule(r.Exprs))
+			}
+			// The one over the limit lists the source.
+			if want := uint64(pol.ConnLimit) + 1; c.Packets != want {
+				t.Fatalf("%d of %d connections were counted, want %d", c.Packets, flows, want)
+			}
+			return
+		}
+		t.Fatalf("no rule uses %s", set)
+	})
+}
+
+// meterIndex returns where exprs adds to the given set, or -1.
+func meterIndex(exprs []expr.Any, set string) int {
+	return slices.IndexFunc(exprs, func(e expr.Any) bool {
+		d, ok := e.(*expr.Dynset)
+		return ok && d.SetName == set
+	})
+}
+
 func TestConnLimitEnforce(t *testing.T) {
 	eachFamily(t, func(t *testing.T, fam *family) {
 		p := newPeer(t)
@@ -351,16 +512,29 @@ func TestConnLimitEnforce(t *testing.T) {
 			held = append(held, mustOpen(t, p, "tcp", fam.host, addr))
 		}
 		mustHaveNoOffenders(t, fw) // exactly at the limit
+		listed := time.Now()
 		mustBeBlockedFrom(t, p, fam.host, addr)
 		mustOffend(t, fw, MeterConn, fam.host)
 		mustReachFrom(t, p, fam.other, addr)
 
-		// The dropped attempts do not count for good: once a held connection
-		// is gone there is room for one more.
-		flood := time.Now()
-		_ = p.synBurst(5, fam.host, addr)
+		// Further attempts do not extend the block: a listed source is not counted.
+		ends := offenders(t, fw)[0].Expires
+		time.Sleep(time.Second)
+		if err := p.synBurst(5, fam.host, addr); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range offenders(t, fw) {
+			if o.Expires.Sub(ends) > 500*time.Millisecond {
+				t.Fatalf("the block was extended by %v", o.Expires.Sub(ends))
+			}
+		}
 		eventually(t, pol.BlockFor+releaseSlack, "conn block to end", func() bool { return len(offenders(t, fw)) == 0 })
-		mustLast(t, flood, pol.BlockFor)
+		mustLast(t, listed, pol.BlockFor)
+		// It is judged again at once: still over the limit, nothing gets through.
+		mustBeBlockedFrom(t, p, fam.host, addr)
+		mustOffend(t, fw, MeterConn, fam.host)
+		// The dropped attempts do not count for good: once a held connection is
+		// gone there is room for one more.
 		pingPong(t, held[0], 1) // the held connections survived the block
 		_ = held[0].Close()
 		mustReleaseWithin(t, p, fam.host, addr, 2*pol.BlockFor+releaseSlack)

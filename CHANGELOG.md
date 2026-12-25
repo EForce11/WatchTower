@@ -14,7 +14,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 **Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
 
 ### Added
-- Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered
+- Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered. The connection meter does not count a source while it is listed, so one source with very many connections cannot keep a CPU core busy
 - Offender events (`offender_started`, `offender_ended`) in the log and in `<state_dir>/flood-events.jsonl`, which is rotated at 10 MiB with one previous file kept
 - `wt-turret doctor` checks what the kernel and the current privileges allow. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce)
 - Degraded modes, each named in the log: observe-only without nf_tables or `CAP_NET_ADMIN`; no Flood Guard and no `RATE_LIMIT` without the needed kernel expressions; no process kill without pidfd
