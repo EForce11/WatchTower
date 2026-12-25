@@ -19,6 +19,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - `wt-turret doctor` checks what the kernel and the current privileges allow. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce). It also says if a running daemon has no firewall table
 - Degraded modes, each named in the log: observe-only without nf_tables or `CAP_NET_ADMIN`; no Flood Guard and no `RATE_LIMIT` without the needed kernel expressions; no process kill without pidfd
 - 50 000 separate bans per address family are tested; without root in the initial user namespace (for example in a container) the limit is lower. A ban that does not fit is answered with `FAILED`, and recorded bans that do not fit are logged, kept in `bans.json` and enforced as room appears
+- A warning in the log when an address becomes protected although a recorded ban affects it, naming both
 
 ### Changed
 - **Breaking:** Turret accepts only signed commands. Every unsigned request is refused

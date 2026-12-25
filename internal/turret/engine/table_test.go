@@ -668,3 +668,46 @@ func TestLostReinstallRepeatsAllowList(t *testing.T) {
 		t.Fatalf("calls of the sync = %v", after)
 	}
 }
+
+// The allow list wins over a ban, so protecting a banned address lets it in. If
+// that came from the network (DHCP, router advertisements), somebody must see it.
+func TestProtectedAddressWithBanIsLogged(t *testing.T) {
+	const msg = "a ban has no effect on an address that is protected now"
+	e, logs := tableEnv(t)
+	e.expect(e.auto("b3", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.0/28", 60), okRes)
+	e.expect(e.auto("b4", synapsev1.Action_ACTION_BAN_TEMP, "198.51.100.7", 60), okRes)
+	p := testProtectedWith(t, &e.deps.Cfg, "203.0.113.5")
+	fail := true
+	e.fw.OnCall(func(c nft.Call) {
+		if c.Op == "SetAllow" && fail {
+			fail = false
+			e.fw.FailNext(errors.New("busy"))
+		}
+	})
+	if err := e.eng.SetProtected(p); err == nil {
+		t.Fatal("SetProtected hid the failure")
+	}
+	for range 2 { // the repetition, and a set without news
+		if err := e.eng.SetProtected(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustLog(t, logs, 1, "WARN", msg)
+	mustLog(t, logs, 1, "WARN", "protected=203.0.113.5/32 ban=203.0.113.0/28 kind=ban more=1")
+
+	// Bans that are over do not count.
+	e.clk.Advance(2 * time.Minute)
+	if err := e.eng.SetProtected(testProtectedWith(t, &e.deps.Cfg, "198.51.100.7")); err != nil {
+		t.Fatal(err)
+	}
+	mustLog(t, logs, 1, "WARN", msg)
+
+	// A start has no earlier set to compare with.
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.deps.Protected = p
+	e.start()
+	mustLog(t, logs, 2, "WARN", msg)
+	mustLog(t, logs, 1, "WARN", "protected=203.0.113.5/32 ban=203.0.113.5/32 kind=perm more=0")
+}

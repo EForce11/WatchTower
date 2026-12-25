@@ -178,6 +178,7 @@ func (e *Engine) initFirewall() error {
 		return err
 	}
 	e.store = store
+	e.warnProtectedBans(nil, e.d.Protected)
 	e.mu.Lock() // the firewall may report trouble once OnExpiry is set
 	defer e.mu.Unlock()
 	e.d.FW.OnExpiry(e.expiryTrouble)
@@ -451,10 +452,11 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.prot.Store(p)
+	old := e.prot.Swap(p)
 	if e.observeOnly() {
 		return nil
 	}
+	e.warnProtectedBans(old, p)
 	err := e.setAllow(p)
 	if tableTrouble(err) {
 		// After a panic-flush there is no allow list to update; the next start
@@ -464,6 +466,41 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 		}
 	}
 	return err
+}
+
+// warnProtectedBans logs which recorded bans affect addresses that are protected
+// in p, but were not in old, which can be nil: the allow list wins over them.
+// Some protected addresses come from the network, so this can be an attack.
+func (e *Engine) warnProtectedBans(old, p *safety.Protected) {
+	known := map[netip.Prefix]bool{}
+	if old != nil {
+		for _, q := range old.Prefixes() {
+			known[q] = true
+		}
+	}
+	added := slices.DeleteFunc(p.Prefixes(), func(q netip.Prefix) bool { return known[q] })
+	if len(added) == 0 {
+		return
+	}
+	entries, err := e.entries(e.d.Now())
+	if err != nil {
+		return // reported when they are enforced
+	}
+	for _, q := range added {
+		var first *nft.Entry
+		n := 0
+		for i := range entries {
+			if !entries[i].Prefix.Overlaps(q) {
+				continue
+			}
+			if n++; n == 1 {
+				first = &entries[i]
+			}
+		}
+		if n > 0 {
+			e.d.Log.Warn("a ban has no effect on an address that is protected now", "protected", q.String(), "ban", first.Prefix.String(), "kind", first.Kind.String(), "more", n-1)
+		}
+	}
 }
 
 func (e *Engine) setAllow(p *safety.Protected) error {

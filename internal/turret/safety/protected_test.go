@@ -2,6 +2,7 @@ package safety
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -261,5 +262,91 @@ func TestDiscoverReadsResolvedFileWithoutPrevious(t *testing.T) {
 	}
 	if _, hit := p.Overlaps(netip.MustParsePrefix("9.9.9.9/32")); !hit {
 		t.Fatal("the resolvers of /etc/resolv.conf are not protected")
+	}
+}
+
+// The directory of that file belongs to systemd-resolved, not to root. Whatever
+// is there, Turret starts, and spends little on it.
+func TestResolvedFileIsBounded(t *testing.T) {
+	many := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "nameserver 203.0.%d.%d\n", 100+i/200, 1+i%200)
+		}
+		return b.String()
+	}
+	const first = "203.0.100.1/32"
+	for name, tc := range map[string]struct {
+		body   string
+		link   bool
+		want   int // servers
+		logged string
+	}{
+		"32 servers":          {many(32), false, 32, ""},
+		"the same 100 times":  {strings.Repeat("nameserver 203.0.100.1\n", 100), false, 1, ""},
+		"33 servers":          {many(33), false, 32, "more than 32"},
+		"64 KiB":              {many(3) + strings.Repeat("#", 64<<10-len(many(3))), false, 3, ""},
+		"larger":              {many(3) + "#" + strings.Repeat("\n", 64<<10) + "nameserver 203.0.113.9\n", false, 3, "larger than"},
+		"cut within a server": {many(3) + strings.Repeat("\n", 64<<10-len(many(3))-len("nameserver 203.0.113.9")) + "nameserver 203.0.113.99\n", false, 3, "larger than"},
+		"one long line":       {many(3) + "nameserver " + strings.Repeat("x", 100<<10), false, 3, "larger than"},
+		"many bad lines":      {many(3) + strings.Repeat("nameserver "+strings.Repeat("x", 1000)+"\n", 60), false, 3, "nameserver"},
+		"symlink":             {many(3), true, 0, "resolved.conf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			base, err := Discover(f.cfg, f.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.src.ResolvedConf = write(t, f.dir, "resolved.conf", tc.body)
+			if tc.link {
+				f.src.ResolvedConf = filepath.Join(t.TempDir(), "resolved.conf")
+				if err := os.Symlink(filepath.Join(f.dir, "resolved.conf"), f.src.ResolvedConf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var logs bytes.Buffer
+			f.src.Log = slog.New(slog.NewTextHandler(&logs, nil))
+			for range 2 {
+				p, err := Discover(f.cfg, f.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := len(p.Prefixes()) - len(base.Prefixes()); n != tc.want {
+					t.Fatalf("%d servers, want %d", n, tc.want)
+				}
+				if _, hit := p.Overlaps(netip.MustParsePrefix(first)); hit != (tc.want > 0) {
+					t.Fatalf("the first server is protected: %v", hit)
+				}
+				f.src.Previous = p
+			}
+			if l := logs.String(); (l == "") != (tc.logged == "") || !strings.Contains(l, tc.logged) || strings.Count(l, "\n") > 1 || len(l) > 1500 {
+				t.Fatalf("log of %d bytes = %.2000s", len(l), l)
+			}
+		})
+	}
+}
+
+// A damaged file that changes all the time must not make the list grow.
+func TestKnownResolversAreBounded(t *testing.T) {
+	f := newFixture(t)
+	f.src.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	base, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		f.src.ResolvedConf = write(t, f.dir, "resolved.conf", fmt.Sprintf("nameserver 203.0.113.%d\nnameserver nonsense\n", i))
+		p, err := Discover(f.cfg, f.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, want := len(p.Prefixes())-len(base.Prefixes()), min(i+1, 32); n != want {
+			t.Fatalf("%d servers after %d files, want %d", n, i+1, want)
+		}
+		if _, hit := p.Overlaps(netip.MustParsePrefix(fmt.Sprintf("203.0.113.%d/32", i))); !hit {
+			t.Fatal("the current server is not protected")
+		}
+		f.src.Previous = p
 	}
 }
