@@ -358,7 +358,7 @@ func TestIsolateNotImplemented(t *testing.T) {
 	e := newEnv(t)
 	for _, a := range []synapsev1.Action{synapsev1.Action_ACTION_ISOLATE_HOST, synapsev1.Action_ACTION_RELEASE_HOST} {
 		r := e.expect(e.admin("i-"+a.String(), a, "", 0), failedRes)
-		if r.GetDetail() != "not implemented in v0.4.0" {
+		if r.GetDetail() != "not implemented" {
 			t.Fatalf("detail = %q", r.GetDetail())
 		}
 	}
@@ -642,6 +642,52 @@ func TestUnsignedRequestRefused(t *testing.T) {
 	}
 	if n := len(e.fw.Calls()); n != before {
 		t.Fatalf("firewall touched: %v", e.fw.Calls()[before:])
+	}
+}
+
+// A frame can carry both the removed field 1 and a signed command: only the
+// signed command counts, wherever the other one is.
+func TestOldReflexFieldBesideSignedCommand(t *testing.T) {
+	const reflexTarget, signedTarget = "203.0.113.9", "198.51.100.7" // the first is in oldReflexFrame
+	combine := func(signed *synapsev1.TurretRequest, reflexFirst bool) *synapsev1.TurretRequest {
+		t.Helper()
+		b, err := proto.Marshal(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reflexFirst {
+			b = append(oldReflexFrame(), b...)
+		} else {
+			b = append(b, oldReflexFrame()...)
+		}
+		req := &synapsev1.TurretRequest{}
+		if err := proto.Unmarshal(b, req); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	for name, reflexFirst := range map[string]bool{"reflex first": true, "signed first": false} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			before := len(e.fw.Calls())
+			forged := e.auto("c1", synapsev1.Action_ACTION_BAN_TEMP, signedTarget, 60)
+			forged.GetSigned().Signature[0] ^= 1
+			e.expect(combine(forged, reflexFirst), sigRef)
+			if calls := e.fw.Calls()[before:]; len(calls) != 0 {
+				t.Fatalf("forged command reached the firewall: %v", calls)
+			}
+
+			e.expect(combine(e.auto("c1", synapsev1.Action_ACTION_BAN_TEMP, signedTarget, 60), reflexFirst), okRes)
+			if !e.fw.Blocked(nft.KindBan, netip.MustParseAddr(signedTarget)) {
+				t.Fatal("the signed ban is missing")
+			}
+			if e.fw.Blocked(nft.KindBan, netip.MustParseAddr(reflexTarget)) {
+				t.Fatal("the unsigned target was banned")
+			}
+			if calls := e.fw.Calls()[before:]; len(calls) != 1 {
+				t.Fatalf("firewall calls = %v, want only the signed ban", calls)
+			}
+		})
 	}
 }
 

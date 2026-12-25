@@ -9,12 +9,14 @@ option go_package = "github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1";
 
 // TurretResult is the outcome of a request handled by Turret.
 enum TurretResult {
+  // The limit on unsigned reflex requests, removed in v0.5.0.
+  reserved 5;
+  reserved "TURRET_RESULT_REFUSED_BUDGET";
   TURRET_RESULT_UNSPECIFIED = 0;
   TURRET_RESULT_APPLIED = 1;
   TURRET_RESULT_REFUSED_SAFETY = 2;
   TURRET_RESULT_REFUSED_SIGNATURE = 3;
   TURRET_RESULT_REFUSED_REPLAY = 4;
-  TURRET_RESULT_REFUSED_BUDGET = 5;
   TURRET_RESULT_FAILED = 6;
 }
 

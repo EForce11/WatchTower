@@ -32,7 +32,6 @@ const (
 	TurretResult_TURRET_RESULT_REFUSED_SAFETY    TurretResult = 2
 	TurretResult_TURRET_RESULT_REFUSED_SIGNATURE TurretResult = 3
 	TurretResult_TURRET_RESULT_REFUSED_REPLAY    TurretResult = 4
-	TurretResult_TURRET_RESULT_REFUSED_BUDGET    TurretResult = 5
 	TurretResult_TURRET_RESULT_FAILED            TurretResult = 6
 )
 
@@ -44,7 +43,6 @@ var (
 		2: "TURRET_RESULT_REFUSED_SAFETY",
 		3: "TURRET_RESULT_REFUSED_SIGNATURE",
 		4: "TURRET_RESULT_REFUSED_REPLAY",
-		5: "TURRET_RESULT_REFUSED_BUDGET",
 		6: "TURRET_RESULT_FAILED",
 	}
 	TurretResult_value = map[string]int32{
@@ -53,7 +51,6 @@ var (
 		"TURRET_RESULT_REFUSED_SAFETY":    2,
 		"TURRET_RESULT_REFUSED_SIGNATURE": 3,
 		"TURRET_RESULT_REFUSED_REPLAY":    4,
-		"TURRET_RESULT_REFUSED_BUDGET":    5,
 		"TURRET_RESULT_FAILED":            6,
 	}
 )
@@ -226,15 +223,14 @@ const file_watchtower_synapse_v1_ipc_proto_rawDesc = "" +
 	"\x0eTurretResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12;\n" +
 	"\x06result\x18\x02 \x01(\x0e2#.watchtower.synapse.v1.TurretResultR\x06result\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail*\xed\x01\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail*\xef\x01\n" +
 	"\fTurretResult\x12\x1d\n" +
 	"\x19TURRET_RESULT_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15TURRET_RESULT_APPLIED\x10\x01\x12 \n" +
 	"\x1cTURRET_RESULT_REFUSED_SAFETY\x10\x02\x12#\n" +
 	"\x1fTURRET_RESULT_REFUSED_SIGNATURE\x10\x03\x12 \n" +
-	"\x1cTURRET_RESULT_REFUSED_REPLAY\x10\x04\x12 \n" +
-	"\x1cTURRET_RESULT_REFUSED_BUDGET\x10\x05\x12\x18\n" +
-	"\x14TURRET_RESULT_FAILED\x10\x06B9Z7github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1b\x06proto3"
+	"\x1cTURRET_RESULT_REFUSED_REPLAY\x10\x04\x12\x18\n" +
+	"\x14TURRET_RESULT_FAILED\x10\x06\"\x04\b\x05\x10\x05*\x1cTURRET_RESULT_REFUSED_BUDGETB9Z7github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1b\x06proto3"
 
 var (
 	file_watchtower_synapse_v1_ipc_proto_rawDescOnce sync.Once
