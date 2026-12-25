@@ -644,6 +644,10 @@ func (f *nftFW) enforced(name string, now time.Time) []segment {
 // a left-out one does not enforce it: the left-out one would get an element of
 // its own when the wider one ends.
 //
+// So while the allow list is stale, extending an enforced ban by more than
+// deadlineSlack leaves it out, including the time it had left, until a SetAllow
+// succeeds and the engine writes the records again.
+//
 // Known gap: after a lost answer f.left is unknown, so a left-out record under a
 // wider one that ends no earlier counts as enforced. It cannot block longer than
 // the wider one would have.
