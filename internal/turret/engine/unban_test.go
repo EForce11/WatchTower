@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -330,7 +330,7 @@ func TestSyncIsLoggedOncePerReason(t *testing.T) {
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
+	var logs testenv.LogBuffer
 	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	fw.replaces.Store(0)
 	e.start()
@@ -383,7 +383,7 @@ func TestImportThatIsNeitherSavedNorEnforced(t *testing.T) {
 	)
 	fw := &tightFirewall{Fake: fake}
 	fw.full.Store(true)
-	var logs bytes.Buffer
+	var logs testenv.LogBuffer
 	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	e.fw, e.deps.FW = fake, &stateGone{tightFirewall: fw, dir: e.state}
 	e.start()
