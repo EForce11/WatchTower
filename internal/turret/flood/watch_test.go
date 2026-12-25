@@ -48,7 +48,7 @@ type fixture struct {
 func newFixture(extra ...Sink) *fixture {
 	f := &fixture{sink: &recSink{}, logs: &bytes.Buffer{}, now: t0}
 	f.w = NewWatcher(
-		func() ([]nft.Offender, error) { return f.list, f.err },
+		func(context.Context) ([]nft.Offender, error) { return f.list, f.err },
 		config.FloodAudit,
 		append([]Sink{f.sink}, extra...),
 		slog.New(slog.NewTextHandler(f.logs, nil)),
@@ -248,7 +248,7 @@ func TestWatcherRunStopsWithoutEndedEvents(t *testing.T) {
 	calls := 0
 	ctx, cancel := context.WithCancel(context.Background())
 	sink := &recSink{}
-	w := NewWatcher(func() ([]nft.Offender, error) {
+	w := NewWatcher(func(context.Context) ([]nft.Offender, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
@@ -267,5 +267,65 @@ func TestWatcherRunStopsWithoutEndedEvents(t *testing.T) {
 	}
 	if len(sink.events) != 1 || sink.events[0].Kind != KindStarted || sink.events[0].Mode != config.FloodEnforce {
 		t.Fatalf("got %+v, want exactly one started event", sink.events)
+	}
+}
+
+// Shutdown must not wait for a long poll: an interrupted listing is neither a
+// failure nor a set without offenders.
+func TestWatcherRunStopsDuringListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logs bytes.Buffer
+	sink := &recSink{}
+	calls := 0
+	w := NewWatcher(func(ctx context.Context) ([]nft.Offender, error) {
+		calls++
+		if calls == 1 {
+			return []nft.Offender{off(nft.MeterSYN, "192.0.2.9")}, nil
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			t.Error("the listing was not canceled")
+			return nil, nil
+		}
+	}, config.FloodAudit, []Sink{sink}, slog.New(slog.NewTextHandler(&logs, nil)), time.Now)
+	w.Run(ctx, time.Millisecond)
+	if len(sink.events) != 1 || sink.events[0].Kind != KindStarted {
+		t.Fatalf("events = %+v, want only the start from the first poll", sink.events)
+	}
+	if strings.Contains(logs.String(), "listing offenders failed") {
+		t.Fatalf("shutdown logged as a failure:\n%s", logs.String())
+	}
+}
+
+// cancelSink cancels the poll while it writes the third event.
+type cancelSink struct {
+	recSink
+	cancel context.CancelFunc
+}
+
+func (s *cancelSink) Write(e Event) error { //nolint:gocritic // Sink takes events by value
+	if len(s.events) == 2 {
+		s.cancel()
+	}
+	return s.recSink.Write(e)
+}
+
+func TestWatcherRunStopsBetweenEvents(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logs bytes.Buffer
+	sink := &cancelSink{cancel: cancel}
+	w := NewWatcher(func(context.Context) ([]nft.Offender, error) { return manyOffenders(1000), nil },
+		config.FloodAudit, []Sink{sink}, slog.New(slog.NewTextHandler(&logs, nil)), time.Now)
+	w.Run(ctx, time.Millisecond)
+	if len(sink.events) != 3 {
+		t.Fatalf("%d events written, want 3", len(sink.events))
+	}
+	if !strings.Contains(logs.String(), "unwritten=997") {
+		t.Fatalf("the skipped events are not logged:\n%s", logs.String())
 	}
 }

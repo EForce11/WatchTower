@@ -1,6 +1,7 @@
 package nft
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/netip"
@@ -274,7 +275,7 @@ func TestParseSpansOrphanEnds(t *testing.T) {
 func TestFakeOffenders(t *testing.T) {
 	c := newClock()
 	f := NewFakeAt(c.now)
-	if os, err := f.Offenders(); err != nil || len(os) != 0 {
+	if os, err := f.Offenders(context.Background()); err != nil || len(os) != 0 {
 		t.Fatalf("new fake: %v %v", os, err)
 	}
 	in := []Offender{
@@ -282,24 +283,24 @@ func TestFakeOffenders(t *testing.T) {
 		{Meter: MeterConn, Addr: netip.MustParseAddr("::ffff:192.0.2.2"), Expires: c.now().Add(time.Second)},
 	}
 	f.SetOffenders(in)
-	os, err := f.Offenders()
+	os, err := f.Offenders(context.Background())
 	if err != nil || len(os) != 2 || os[0] != in[0] || os[1].Addr != netip.MustParseAddr("192.0.2.2") {
 		t.Fatalf("offenders = %+v, %v", os, err)
 	}
 	os[0].Meter = MeterPkt // callers get a copy
 	c.advance(time.Second)
-	if os, _ := f.Offenders(); len(os) != 1 || os[0] != in[0] {
+	if os, _ := f.Offenders(context.Background()); len(os) != 1 || os[0] != in[0] {
 		t.Fatalf("after expiry: %+v", os)
 	}
 	boom := errors.New("boom")
 	f.FailNext(boom)
-	if _, err := f.Offenders(); !errors.Is(err, boom) {
+	if _, err := f.Offenders(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
 	}
 	if err := f.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if os, _ := f.Offenders(); len(os) != 0 {
+	if os, _ := f.Offenders(context.Background()); len(os) != 0 {
 		t.Fatalf("after Flush: %+v", os)
 	}
 }

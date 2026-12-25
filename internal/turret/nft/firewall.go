@@ -3,6 +3,7 @@
 package nft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -142,7 +143,8 @@ type Firewall interface {
 	Overlap(p netip.Prefix) (Overlap, error)
 	// Offenders lists the sources currently held in the Flood Guard offenders
 	// sets, without expired ones. It is empty when the Flood Guard is off.
-	Offenders() ([]Offender, error)
+	// It stops between sets, with ctx.Err(), once ctx is done.
+	Offenders(ctx context.Context) ([]Offender, error)
 	// Flush deletes table inet watchtower. A missing table is not an error.
 	Flush() error
 	// Close releases background resources (the expiry timer). The table and
@@ -530,10 +532,13 @@ func (f *Fake) SetOffenders(o []Offender) {
 }
 
 // Offenders returns the unexpired entries given to SetOffenders.
-func (f *Fake) Offenders() ([]Offender, error) {
+func (f *Fake) Offenders(ctx context.Context) ([]Offender, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.begin(Call{Op: "Offenders"}); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := f.now()
