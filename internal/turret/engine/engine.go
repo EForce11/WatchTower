@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -54,7 +55,7 @@ type Deps struct {
 	Caps      capability.Report
 	IOC       func() (*ioc.Set, error)
 	Kill      func(pid int, exe string, start uint64) error
-	KillTemp  func(pid int, s *ioc.Set) (string, error)
+	KillTemp  func(pid int, s *ioc.Set) (exe, note string, err error)
 	Now       func() time.Time
 	Log       *slog.Logger
 	// PanicMarker is where panic-flush leaves its marker, see package panicflag.
@@ -405,7 +406,7 @@ func fillDefaults(d *Deps) {
 		}
 	}
 	if d.KillTemp == nil {
-		d.KillTemp = func(pid int, s *ioc.Set) (string, error) {
+		d.KillTemp = func(pid int, s *ioc.Set) (exe, note string, err error) {
 			return proc.KillTempMalware(pid, s, proc.DefaultTempDirs)
 		}
 	}
@@ -600,8 +601,10 @@ func requestID(req *synapsev1.TurretRequest) string {
 	return ""
 }
 
+// reply makes detail valid UTF-8, without which it cannot be sent: it can have
+// the path of an executable in it, and that is any bytes.
 func reply(id string, r synapsev1.TurretResult, detail string) *synapsev1.TurretResponse {
-	return &synapsev1.TurretResponse{Id: id, Result: r, Detail: detail}
+	return &synapsev1.TurretResponse{Id: id, Result: r, Detail: strings.ToValidUTF8(detail, "\uFFFD")}
 }
 
 func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResponse {
@@ -989,11 +992,14 @@ func (e *Engine) killAction(c *cmd) outcome {
 	if err != nil {
 		return failed("ioc bundle: %v", err)
 	}
-	path, err := e.d.KillTemp(pid, set)
+	path, note, err := e.d.KillTemp(pid, set)
 	if err != nil {
 		return killErr(err)
 	}
-	return applied("killed pid %d (%s)", pid, path)
+	if note != "" {
+		note = "; the mode of the file was not changed: " + note
+	}
+	return applied("killed pid %d (%s)%s", pid, path, note)
 }
 
 func killErr(err error) outcome {

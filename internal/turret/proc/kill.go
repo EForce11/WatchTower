@@ -60,96 +60,112 @@ var ErrTooLarge = errors.New("proc: executable not a regular file or too large")
 
 const maxExeSize = 512 << 20
 
-// afterSignalHook is a test seam called between the signal and the chmod.
-var afterSignalHook func(exePath string)
+// step is a test seam called with the name of each step of KillTempMalware that
+// another process could race with.
+var step = func(name string) {}
 
 // KillTempMalware kills pid when it runs from a temp directory and its binary
-// hash is in iocs, then chmods the executable inode to 0600. It returns the
-// exe path (for reporting only).
-func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (string, error) {
+// hash is in iocs, then chmods the executable to 0600. It returns the exe path
+// and, if the mode was left alone, a note that says why, both for reporting only.
+//
+// Everything after the path was checked happens on open files: the pidfd, and
+// the file that was found in the temp directory and is the one that runs.
+func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
 	if err := validateDirs(tempDirs); err != nil {
-		return "", err
+		return "", "", err
 	}
 	fd, err := openTarget(pid)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer unix.Close(fd)
-	i, exe, err := inspect(pid)
+	i, f, err := inspectTemp(pid, tempDirs)
 	if err != nil {
-		return "", err
-	}
-	if exe == nil { // a kernel thread
-		return "", ErrImmune
-	}
-	defer exe.Close()
-	if i.Memfd || i.Deleted {
-		return "", ErrMemfdOrDeleted
-	}
-	// No protected program lies in a temp directory.
-	if err := checkTempPath(i.Exe, tempDirs); err != nil {
-		return "", err
-	}
-	// Hold the inode that is actually running; hash and chmod through it.
-	f, err := os.Open(fdPath(exe))
-	if err != nil {
-		return "", fmt.Errorf("proc: open exe: %w", err)
+		return "", "", err
 	}
 	defer f.Close()
 	sum, err := hashRegular(f)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !iocs.HasSHA256(sum) {
-		return "", ErrNotInIOC
+		return "", "", ErrNotInIOC
 	}
-	again, err := Inspect(pid)
-	if err != nil {
-		return "", err
+	step("verified")
+	if err := stillRuns(i, f); err != nil {
+		return "", "", err
 	}
-	if again.StartTime != i.StartTime || again.Exe != i.Exe {
-		return "", ErrMismatch
+	// Before the signal, because the malware may have helpers that react to it. A
+	// file that has only this name now does not turn into a system file later.
+	if note, err = otherNames(f, i.Exe); err != nil {
+		return "", "", err
 	}
 	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil {
-		return "", fmt.Errorf("proc: signal %d: %w", pid, err)
+		return "", "", fmt.Errorf("proc: signal %d: %w", pid, err)
 	}
-	return i.Exe, chmodInode(f, i.Exe)
+	step("signaled")
+	if note == "" {
+		if err := f.Chmod(0o600); err != nil {
+			return "", "", fmt.Errorf("proc: pid %d was killed, but not chmod %s: %w", pid, i.Exe, err)
+		}
+	}
+	return i.Exe, note, nil
 }
 
-// chmodInode fchmods the inode that ran; the path is for reporting only.
-func chmodInode(f *os.File, exe string) error {
-	if afterSignalHook != nil {
-		afterSignalHook(exe)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		return fmt.Errorf("proc: chmod %s: %w", exe, err)
-	}
-	return nil
-}
-
-// checkTempPath requires both the cleaned and the symlink-resolved exe path
-// to lie under a temp dir.
-func checkTempPath(exe string, tempDirs []string) error {
-	resolved, err := filepath.EvalSymlinks(exe)
+// inspectTemp inspects pid and opens its executable, which must lie in a temp
+// directory. No protected program does.
+func inspectTemp(pid int, tempDirs []string) (Info, *os.File, error) {
+	i, exe, err := inspect(pid)
 	if err != nil {
-		return fmt.Errorf("proc: resolve exe: %w", err)
+		return Info{}, nil, err
 	}
-	if !underAny(filepath.Clean(exe), tempDirs) || !underAny(resolved, tempDirs) {
-		return ErrNotTempPath
+	if exe == nil { // a kernel thread
+		return Info{}, nil, ErrImmune
+	}
+	defer exe.Close()
+	if i.Memfd || i.Deleted {
+		return Info{}, nil, ErrMemfdOrDeleted
+	}
+	step("inspected")
+	f, err := openTemp(i.Exe, exe, tempDirs)
+	return i, f, err
+}
+
+// stillRuns returns an error unless the process that was inspected still runs f.
+func stillRuns(i Info, f *os.File) error {
+	again, exe, err := inspect(i.PID)
+	if err != nil {
+		return err
+	}
+	if exe == nil {
+		return ErrMismatch
+	}
+	defer exe.Close()
+	same, err := sameFile(exe, f)
+	if err != nil {
+		return err
+	}
+	if !same || again.StartTime != i.StartTime {
+		return ErrMismatch
 	}
 	return nil
 }
 
-// hashRegular hashes an open regular file of bounded size.
-func hashRegular(f *os.File) ([32]byte, error) {
-	var sum [32]byte
+// checkRegular refuses anything but a regular file of bounded size.
+func checkRegular(f *os.File) error {
 	st, err := f.Stat()
 	if err != nil {
-		return sum, fmt.Errorf("proc: stat exe: %w", err)
+		return fmt.Errorf("proc: stat exe: %w", err)
 	}
 	if !st.Mode().IsRegular() || st.Size() > maxExeSize {
-		return sum, ErrTooLarge
+		return ErrTooLarge
 	}
+	return nil
+}
+
+// hashRegular hashes a file that passed checkRegular.
+func hashRegular(f *os.File) ([32]byte, error) {
+	var sum [32]byte
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return sum, fmt.Errorf("proc: hash exe: %w", err)

@@ -214,7 +214,7 @@ func TestKillImmuneByIdentity(t *testing.T) {
 		if err := Kill(pid, "/x", 1, nil); !errors.Is(err, ErrImmune) {
 			t.Errorf("Kill(%d) = %v", pid, err)
 		}
-		if _, err := KillTempMalware(pid, nil, DefaultTempDirs); !errors.Is(err, ErrImmune) {
+		if _, _, err := KillTempMalware(pid, nil, DefaultTempDirs); !errors.Is(err, ErrImmune) {
 			t.Errorf("KillTempMalware(%d) = %v", pid, err)
 		}
 	}
@@ -308,23 +308,27 @@ func TestKillImmuneSelf(t *testing.T) {
 
 func copyBin(t *testing.T, dir string) string {
 	t.Helper()
-	src, err := os.Open(helperPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
 	dst := filepath.Join(dir, "evil")
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(out, src); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
+	if err := copyFile(helperPath(t), dst); err != nil {
 		t.Fatal(err)
 	}
 	return dst
+}
+
+func copyFile(from, to string) error {
+	src, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		return err
+	}
+	return dst.Close()
 }
 
 func hashOf(t *testing.T, path string) [32]byte {
@@ -378,13 +382,13 @@ func TestKillTempMalware(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	got, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
+	got, note, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
-	if got != bin {
-		t.Fatalf("exe = %q, want %q", got, bin)
+	if got != bin || note != "" {
+		t.Fatalf("exe = %q, note = %q, want %q", got, note, bin)
 	}
 	st, err := os.Stat(bin)
 	if err != nil {
@@ -399,7 +403,7 @@ func TestKillTempMalwareNotInIOC(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
+	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
 	if !errors.Is(err, ErrNotInIOC) {
 		t.Fatalf("err = %v", err)
 	}
@@ -411,7 +415,7 @@ func TestKillTempMalwareNotTempPath(t *testing.T) {
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
 	other := t.TempDir()
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
+	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
 	if !errors.Is(err, ErrNotTempPath) {
 		t.Fatalf("err = %v", err)
 	}
@@ -431,45 +435,16 @@ func TestKillTempMalwareDeleted(t *testing.T) {
 	if err := os.Remove(bin); err != nil {
 		t.Fatal(err)
 	}
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
+	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
 	if !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
 	assertAlive(t, done)
 }
 
-func TestKillTempMalwareChmodFollowsInodeNotPath(t *testing.T) {
-	dir := t.TempDir()
-	bin := copyBin(t, dir)
-	keep := filepath.Join(dir, "keep")
-	if err := os.Link(bin, keep); err != nil {
-		t.Fatal(err)
-	}
-	decoy := filepath.Join(t.TempDir(), "decoy")
-	if err := os.WriteFile(decoy, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd, done := start(t, bin)
-	afterSignalHook = func(exe string) {
-		_ = os.Remove(exe)
-		_ = os.Symlink(decoy, exe)
-	}
-	t.Cleanup(func() { afterSignalHook = nil })
-	if _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, keep)), []string{dir + "/"}); err != nil {
-		t.Fatal(err)
-	}
-	assertKilled(t, done)
-	if st, err := os.Stat(decoy); err != nil || st.Mode().Perm() != 0o644 {
-		t.Fatalf("decoy mode changed: %v %v", st, err)
-	}
-	if st, err := os.Stat(keep); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("original inode mode: %v %v", st, err)
-	}
-}
-
 func TestKillTempMalwareRejectsBadTempDirs(t *testing.T) {
 	for _, d := range []string{"/", "tmp/", ""} {
-		if _, err := KillTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
+		if _, _, err := KillTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
 			t.Errorf("dir %q accepted", d)
 		}
 	}
@@ -497,7 +472,7 @@ func TestKillTempMalwareMemfd(t *testing.T) {
 	if i, err := Inspect(cmd.Process.Pid); err != nil || !i.Memfd {
 		testenv.Skip(t, fmt.Sprintf("exe not memfd-backed: %+v %v", i, err))
 	}
-	if _, err := KillTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
+	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
 	assertAlive(t, done)

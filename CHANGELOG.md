@@ -39,6 +39,9 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 ### Fixed
 These bugs were in v0.4.0:
+- **Security:** `KILL_TEMP_MALWARE` could change the mode of a system program to `0600`, for example of `sshd`. It took a local user who ran the program under a path in `/tmp` with a bind mount in a mount namespace of their own, and an IOC bundle with the hash of that program, which a compromised Core can sign. Turret now requires the file at that path in its own view to be the one that runs, and it does not change the mode of a file with more than one hard link. A process with a private `/tmp` is refused, as is an executable on a mount below a temp directory
+- Malware that renamed its own file at the right moment was not killed by `KILL_TEMP_MALWARE`
+- The answer to a kill was lost if the path of the executable was not valid UTF-8
 - **Security:** an ordinary user could make a process immune against `KILL_PROCESS`: by running it as `/usr/local/bin/wt-turret` in a mount namespace of their own, by putting other code into an installed `wg`, `sshd` or `wt-*`, or by letting the first thread of the process end, which also worked against `KILL_TEMP_MALWARE`. Immunity by name now also needs uid 0 (or, for `wt-sentry` and `wt-core`, a uid in `allowed_uids`) and the installed file, and kernel threads are recognized by a flag that only the kernel can set
 - A copy of a signed command could be applied a second time if it arrived just before the command expired and then had to wait
 - On hosts with systemd-resolved the real DNS resolvers were not protected, so a ban could cut off name resolution. Turret now also reads `/run/systemd/resolve/resolv.conf`
