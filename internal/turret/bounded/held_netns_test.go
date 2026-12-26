@@ -1,0 +1,124 @@
+//go:build netns
+
+package bounded
+
+import (
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/testenv/heldlock"
+)
+
+func waitUntil(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); !f(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func TestOpenCachedDoesNotHang(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "known"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release := heldlock.Dir(t, dir)
+	defer release()
+	c := New("test", 10*time.Second)
+	for name, want := range map[string]error{"known": nil, "unknown": unix.EAGAIN} {
+		_, err := Do(c, func() (int, error) {
+			fd, err := OpenCached(unix.AT_FDCWD, filepath.Join(dir, name), unix.O_PATH, 0)
+			if err == nil {
+				_ = unix.Close(fd)
+			}
+			return 0, err
+		})
+		if !errors.Is(err, want) {
+			t.Errorf("%s: err = %v, want %v", name, err, want)
+		}
+	}
+	if AbsentFromTmpfs(filepath.Join(dir, "known")) {
+		t.Error("a file that is there counts as absent")
+	}
+}
+
+const daemonEnv = "WT_BOUNDED_DAEMON"
+
+// TestKilledWhileCallHangs kills a process like the daemon while a real look into
+// a locked directory hangs. No kernel that we know ends that at SIGKILL. The lock
+// and the socket of the process must be free for the next start nevertheless.
+func TestKilledWhileCallHangs(t *testing.T) {
+	if dir := os.Getenv(daemonEnv); dir != "" {
+		likeDaemon(t, dir)
+		return
+	}
+	dir := t.TempDir()
+	held := filepath.Join(dir, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release := heldlock.Dir(t, held)
+	defer release()
+	daemon := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
+	daemon.Env = append(os.Environ(), daemonEnv+"="+dir, "TMPDIR="+dir)
+	daemon.Stdout, daemon.Stderr = os.Stdout, os.Stderr
+	if err := daemon.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- daemon.Wait(); close(ended) }()
+	defer func() { _ = daemon.Process.Kill(); release(); <-ended }()
+	exists := func(name string) bool { _, err := os.Lstat(filepath.Join(dir, name)); return err == nil }
+	waitUntil(t, "the call to hang", func() bool { return exists("hangs") })
+	if err := daemon.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Open(filepath.Join(dir, "lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	waitUntil(t, "the lock", func() bool { return unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil })
+	if _, err := net.Dial("unix", filepath.Join(dir, "sock")); !errors.Is(err, unix.ECONNREFUSED) {
+		t.Errorf("connecting to the socket of the dead process: %v", err)
+	}
+	select {
+	case <-ended:
+		t.Log("this kernel ends the hanging call at SIGKILL, so there was nothing left to keep the lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func likeDaemon(t *testing.T, dir string) {
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(dir, "sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Do(New("test", 200*time.Millisecond), func() (int, error) {
+		_, err := os.Open(filepath.Join(dir, "held", "unknown"))
+		return 0, err
+	})
+	if !errors.Is(err, ErrNoAnswer) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hangs"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Minute)
+	t.Error("not killed", lock.Close(), ln.Close())
+}

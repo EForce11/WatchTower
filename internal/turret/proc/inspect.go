@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Info describes a process as seen through /proc.
@@ -21,7 +23,7 @@ type Info struct {
 	Memfd     bool
 	Kernel    bool // a kernel thread
 
-	dir string // the /proc directory of the thread that Exe and UID are from
+	dir string // the directory below /proc of the thread that Exe and UID are from
 }
 
 var (
@@ -99,21 +101,22 @@ const openExeTries = 100
 // it in. When the first thread has ended, only the others have an exe. All
 // threads of a process have the same.
 func openExe(a *attempt, pid int) (exe *os.File, dir string, err error) {
-	dir = procDir(pid)
-	if exe, err = openPath(dir + "/exe"); !errors.Is(err, unix.ENOENT) {
+	dir = strconv.Itoa(pid)
+	if exe, err = procfs.Open(dir+"/exe", unix.O_PATH); !errors.Is(err, unix.ENOENT) {
 		return exe, dir, err
 	}
 	for range openExeTries {
 		if err := a.err(); err != nil { // a process can have very many threads
 			return nil, "", err
 		}
-		threads, err := os.ReadDir(procDir(pid) + "/task")
+		tasks := strconv.Itoa(pid) + "/task"
+		threads, err := procfs.Names(tasks)
 		if err != nil {
 			return nil, "", err
 		}
 		for _, t := range threads {
-			dir = procDir(pid) + "/task/" + t.Name()
-			exe, err := openPath(dir + "/exe")
+			dir = tasks + "/" + t
+			exe, err := procfs.Open(dir+"/exe", unix.O_PATH)
 			if err == nil {
 				return exe, dir, nil
 			}
@@ -125,23 +128,13 @@ func openExe(a *attempt, pid int) (exe *os.File, dir string, err error) {
 	return nil, "", errors.New("the process has ended")
 }
 
-func openPath(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	return os.NewFile(uintptr(fd), path), nil //nolint:gosec // a valid descriptor
-}
-
-func procDir(pid int) string { return "/proc/" + strconv.Itoa(pid) }
-
-// fdPath is a link to an open file: its target is the path of the file. It is
-// valid only on the calling thread, because a kill has descriptors of its own
-// (see leaveFiles).
-func fdPath(f *os.File) string { return fmt.Sprintf("/proc/thread-self/fd/%d", f.Fd()) }
+// fdLink is a link below /proc to an open file: its target is the path of the
+// file. It is valid only on the calling thread, because a kill has descriptors of
+// its own (see bounded.OnThread).
+func fdLink(f *os.File) string { return fmt.Sprintf("thread-self/fd/%d", f.Fd()) }
 
 func (i *Info) readExe(exe *os.File) error {
-	path, err := os.Readlink(fdPath(exe))
+	path, err := procfs.Readlink(fdLink(exe))
 	if err != nil {
 		return fmt.Errorf("proc: read exe: %w", err)
 	}
@@ -163,7 +156,7 @@ func (i *Info) readExe(exe *os.File) error {
 // realUID reads the real uid of a thread. The effective one of a setuid program
 // is not that of the user who controls it.
 func realUID(dir string) (int, error) {
-	b, err := os.ReadFile(dir + "/status") //nolint:gosec // under /proc
+	b, err := procfs.ReadFile(dir + "/status")
 	if err != nil {
 		return 0, fmt.Errorf("proc: read status: %w", err)
 	}
@@ -185,7 +178,7 @@ type stat struct {
 }
 
 func readStat(pid int) (stat, error) {
-	b, err := os.ReadFile(procDir(pid) + "/stat")
+	b, err := procfs.ReadFile(strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return stat{}, fmt.Errorf("proc: read stat: %w", err)
 	}

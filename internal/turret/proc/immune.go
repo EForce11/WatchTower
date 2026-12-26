@@ -8,6 +8,9 @@ import (
 	"slices"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // runBy says which users a protected program must belong to.
@@ -79,23 +82,32 @@ func protectedName(i Info, serviceUIDs []int) bool {
 // at it. So either the file must be the same as here, or the process must be in
 // the mount namespace of Turret or PID 1. The latter is for a program that an
 // upgrade has replaced: its file is no longer at the path.
+//
+// The path can also be one that a process made up to make Turret hang while it
+// looks for it. The kernel has the path of a running file in its cache, so if it
+// has not, the file is not here either.
 func installed(i Info, exe *os.File) (bool, error) {
-	switch here, err := openPath(i.Exe); {
+	fd, err := bounded.OpenCached(unix.AT_FDCWD, i.Exe, unix.O_PATH, 0)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
+		fd, err = unix.Open(i.Exe, unix.O_PATH|unix.O_CLOEXEC, 0)
+	}
+	switch {
 	case err == nil:
+		here := os.NewFile(uintptr(fd), i.Exe) //nolint:gosec // a valid descriptor
 		same, err := sameFile(exe, here)
 		_ = here.Close()
 		if err != nil || same {
 			return same, err
 		}
-	case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR):
+	case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, unix.EAGAIN):
 		return false, err
 	}
-	mounts, err := os.Readlink(i.dir + "/ns/mnt")
+	mounts, err := procfs.Readlink(i.dir + "/ns/mnt")
 	if err != nil {
 		return false, err
 	}
-	for _, dir := range []string{"/proc/self", procDir(1)} {
-		host, err := os.Readlink(dir + "/ns/mnt")
+	for _, dir := range []string{"self", "1"} {
+		host, err := procfs.Readlink(dir + "/ns/mnt")
 		if err != nil {
 			return false, err
 		}

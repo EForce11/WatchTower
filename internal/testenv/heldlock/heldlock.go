@@ -260,8 +260,8 @@ func serve(dev int, end <-chan struct{}, stuck func()) {
 			_ = binary.Write(&out, binary.NativeEndian, body)
 		}
 		head := make([]byte, 16, 16+out.Len())
-		binary.NativeEndian.PutUint32(head, uint32(16+out.Len()))
-		binary.NativeEndian.PutUint32(head[4:], uint32(code))
+		binary.NativeEndian.PutUint32(head, uint32(16+out.Len())) //nolint:gosec // small
+		binary.NativeEndian.PutUint32(head[4:], uint32(code)) //nolint:gosec // the kernel reads it as signed
 		binary.NativeEndian.PutUint64(head[8:], unique)
 		_, _ = unix.Write(dev, append(head, out.Bytes()...))
 	}
