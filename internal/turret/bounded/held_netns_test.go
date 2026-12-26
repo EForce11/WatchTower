@@ -84,13 +84,17 @@ func TestAbsentFromTmpfs(t *testing.T) {
 		return
 	}
 	disk := t.TempDir()
+	if err := unix.Mount("ramfs", disk, "ramfs", 0, ""); err != nil { // /tmp can be a tmpfs
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(disk, unix.MNT_DETACH) }()
 	heldlock.Dir(t, dir)
 	heldlock.Dir(t, disk)
 	for path, want := range map[string]bool{
 		filepath.Join(dir, "resolve", "resolv.conf"): true,
 		filepath.Join(dir, "none"):                   true,
 		filepath.Join(dir, "there"):                  false,
-		filepath.Join(disk, "none"):                  false, // on a disk the cache does not know everything
+		filepath.Join(disk, "none"):                  false, // elsewhere the cache may not know everything
 	} {
 		if got := AbsentFromTmpfs(path); got != want {
 			t.Errorf("%s: absent = %v, want %v", path, got, want)
