@@ -141,6 +141,18 @@ func TestUnshareNotPermitted(t *testing.T) {
 	}
 }
 
+// If /dev/null cannot be opened the thread must not have copies that it cannot get
+// rid of: they would keep the lock and the socket.
+func TestNoCopiesWithoutNull(t *testing.T) {
+	old := openNull
+	defer func() { openNull, unshare = old, unix.Unshare }()
+	openNull = func() (int, error) { return -1, unix.ENFILE }
+	unshare = func(int) error { t.Error("the thread got copies"); return nil }
+	if err := Probe(); !errors.Is(err, unix.ENFILE) {
+		t.Errorf("Probe = %v", err)
+	}
+}
+
 func TestProbe(t *testing.T) {
 	f := openFiles(t)
 	if err := Probe(); err != nil {
