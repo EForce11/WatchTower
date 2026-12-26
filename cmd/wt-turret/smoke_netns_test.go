@@ -321,15 +321,11 @@ type peer struct{ ns netns.NsHandle }
 func newPeer(t *testing.T) *peer {
 	t.Helper()
 	p := &peer{}
-	// On a thread of its own: the new namespace must not leak into the test.
-	made := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread() // never unlocked: the runtime discards the thread
-		var err error
+	// The new namespace must not leak into the test.
+	if err := onLostThread(func() (err error) {
 		p.ns, err = netns.New()
-		made <- err
-	}()
-	if err := <-made; err != nil {
+		return err
+	}); err != nil {
 		t.Fatalf("netns.New: %v", err)
 	}
 	t.Cleanup(func() { _ = p.ns.Close() })
@@ -386,18 +382,30 @@ func setUp(t *testing.T, h *netlink.Handle, name string, ips ...string) {
 	}
 }
 
-// in runs f on a thread inside the peer's namespace, which is then discarded.
-func (p *peer) in(f func() error) error {
+// onLostThread runs f on a thread that the runtime then discards. It never is the
+// first one, which would live on: its namespace is the one in /proc/self/net.
+func onLostThread(f func() error) error {
 	ch := make(chan error, 1)
 	go func() {
-		runtime.LockOSThread()
-		if err := netns.Set(p.ns); err != nil {
-			ch <- err
+		runtime.LockOSThread() // never unlocked, except for the first thread
+		if unix.Gettid() == unix.Getpid() {
+			ch <- onLostThread(f) // on another one, because this one is locked
+			runtime.UnlockOSThread()
 			return
 		}
 		ch <- f()
 	}()
 	return <-ch
+}
+
+// in runs f inside the peer's namespace.
+func (p *peer) in(f func() error) error {
+	return onLostThread(func() error {
+		if err := netns.Set(p.ns); err != nil {
+			return err
+		}
+		return f()
+	})
 }
 
 // dial opens and closes one connection from src.
