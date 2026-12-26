@@ -66,8 +66,8 @@ func openTarget(pid int) (int, error) {
 	return fd, nil
 }
 
-// ErrTooLarge means the executable is not a regular file or is too big to hash.
-var ErrTooLarge = errors.New("proc: executable not a regular file or too large")
+// ErrTooLarge means the executable is too big to hash.
+var ErrTooLarge = errors.New("proc: executable larger than 512 MiB")
 
 const maxExeSize = 512 << 20
 
@@ -198,7 +198,10 @@ func checkRegular(f *os.File) error {
 	if err != nil {
 		return fmt.Errorf("proc: stat exe: %w", err)
 	}
-	if !st.Mode().IsRegular() || st.Size() > exeLimit {
+	if !st.Mode().IsRegular() {
+		return errors.New("proc: executable not a regular file")
+	}
+	if st.Size() > exeLimit {
 		return ErrTooLarge
 	}
 	return nil
