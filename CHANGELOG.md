@@ -13,6 +13,8 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 **Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
 
+**Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know.
+
 ### Added
 - Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered. The connection meter does not count a source while it is listed, and it counts at most 250 new connections per second over all sources, so neither one source with very many connections nor many sources together can keep a CPU core busy. During a flood of new connections it can therefore miss sources; the other two meters are not affected
 - Offender events (`offender_started`, `offender_ended`) in the log and in `<state_dir>/flood-events.jsonl`, which is rotated at 10 MiB with one previous file kept
@@ -28,7 +30,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`.
 - Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace
 - Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
-- `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. This also works while the daemon is starting. With `--clear-state` it warns if the daemon is still running
+- `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. This also works while the daemon is starting, from the moment its process exists. With `--clear-state` it warns if the daemon is still running
 - Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
 
 ### Removed
