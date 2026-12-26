@@ -807,10 +807,11 @@ func (f *nftFW) write(c *nftables.Conn, now time.Time, ahead time.Duration, part
 
 // fitting renders the records of a set for a transaction of at most limit
 // bytes, and returns the ones it had to leave out. Every record that gets into
-// a set passes through here. While the allow list is stale, the ones already
-// left out stay out: they may cover an address that is protected by now, and
-// the kernel would drop its traffic. Add takes its record out of f.left first,
-// because its caller has checked that one.
+// a set passes through here, unless install puts it into a new table together
+// with an allow list. While the allow list is stale, the ones already left out
+// stay out: they may cover an address that is protected by now, and the kernel
+// would drop its traffic. Add takes its record out of f.left first, because its
+// caller has checked that one.
 func (f *nftFW) fitting(w *setSpec, now time.Time, limit int) (el []nftables.SetElement, left recordSet, size int) {
 	render := func(rs recordSet) ([]nftables.SetElement, int) {
 		el := rs.elements(w.interval, now)
@@ -1043,8 +1044,8 @@ func (f *nftFW) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 		return err
 	}
 	if out := r.parts[0].left; len(out) > 0 {
-		// Only a prefix that was recorded before gets here: a new one had to have
-		// room for everything.
+		// A prefix that was not recorded before gets here only while the allow list
+		// is stale, which keeps others out: it had to have room for everything.
 		will := rs.without(out).segments(r.now)
 		longer := rs[sp]
 		undo()

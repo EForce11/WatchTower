@@ -76,7 +76,7 @@ type Engine struct {
 	retry      *time.Timer
 	retryEvery time.Duration
 	syncErr    string // why the firewall does not hold exactly the store; "" if it does
-	allowStale bool   // the last SetAllow failed
+	allowStale bool   // the firewall may not have the current allow list
 
 	// See checkTable.
 	tableDown      bool      // the table is not ours, and that was logged
@@ -670,8 +670,10 @@ func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
 	return reply(c.id, o.result, o.detail)
 }
 
-// commit records the replay id. It runs after all checks
-// and before any side effect, so a crash can never replay an applied command.
+// commit records the replay id. It runs before any side effect, so a crash can
+// never replay an applied command, and after the safety checks of this package,
+// so a command they refuse can be sent again. What package proc and the firewall check
+// comes later: a kill or ban that fails there has used its id.
 // It also refuses a command that has expired since its signature was checked,
 // for example while it waited for e.mu, which network actions hold here.
 func (e *Engine) commit(c *cmd) (outcome, bool) {
