@@ -124,7 +124,8 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 
 | Host | `wt-turret` can |
 |------|-----------------|
-| Linux 5.3+ with nf_tables (Debian 11+, Ubuntu 20.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
+| Linux 5.8+ with nf_tables (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
+| Linux 5.3–5.7 (Ubuntu 20.04) | do everything, but every local user can make kills hang until their time limit, and `doctor` reports `private_procfs` as missing |
 | Linux 4.18–5.2 (Debian 10, RHEL/Rocky 8) | ban, but not kill processes |
 | Containers without `CAP_NET_ADMIN` in their own network namespace | only observe: it enforces nothing |
 
@@ -185,7 +186,17 @@ After building, first check what the host supports. This needs no configuration 
 sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 ```
 
-There is no package or service unit yet. To run it by hand, copy [`configs/turret.yaml`](configs/turret.yaml) to `/etc/watchtower/turret.yaml` and set `agent_id` and `core_endpoint`. Turret also needs the group in `socket_group`, a user `watchtower` or your own `allowed_uids`, and an Ed25519 public key at `automation_key`. Create the key pair on another machine:
+There is no package or service unit yet. To run it by hand, copy [`configs/turret.yaml`](configs/turret.yaml) to `/etc/watchtower/turret.yaml` and set `agent_id` and `core_endpoint`. Turret also needs the group in `socket_group`, a user `watchtower` or your own `allowed_uids`, and an Ed25519 public key at `automation_key`.
+
+Only root and that group should have access to `/etc/watchtower`, and the whitelist file should exist, even if it is empty. Otherwise a local user can keep the directory locked, and Turret then refuses new bans after a start ([§9](docs/architecture.md)). With the default group:
+
+```bash
+sudo chown root:watchtower /etc/watchtower
+sudo chmod 0710 /etc/watchtower
+sudo touch /etc/watchtower/whitelist.txt
+```
+
+Create the key pair on another machine:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out automation.key
