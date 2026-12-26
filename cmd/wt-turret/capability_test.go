@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -37,6 +38,14 @@ func stubProber(t *testing.T, p capability.Prober) {
 	old := newProber
 	newProber = func() capability.Prober { return p }
 	t.Cleanup(func() { newProber = old })
+}
+
+// stubStart makes serve take started for the start of its process.
+func stubStart(t *testing.T, started time.Duration) {
+	t.Helper()
+	old := processStart
+	processStart = func() time.Duration { return started }
+	t.Cleanup(func() { processStart = old })
 }
 
 func stubFirewall(t *testing.T, fn func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error)) {
@@ -173,16 +182,40 @@ func TestServeHeedsPanicFlushDuringStart(t *testing.T) {
 
 // The same between the beginning of serve and the removal of an old marker.
 func TestServeKeepsMarkerNewerThanItsStart(t *testing.T) {
-	cfg := testCfg()
 	stubMarker(t)
-	started := panicflag.Now()
+	stubStart(t, panicflag.Now())
 	if err := panicflag.Set(panicMarker); err != nil {
 		t.Fatal(err)
 	}
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
-	_ = runDaemon(&cfg, started, discardLogger()) // fails: there are no keys
+	cfgPath, _, _ := writeServeConfig(t, t.TempDir())
+	if err := os.Remove(filepath.Join(filepath.Dir(cfgPath), "automation.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCmd(t, "serve", "--config", cfgPath); code != 1 || !strings.Contains(stderr, "keyring") {
+		t.Fatalf("code=%d stderr=%q", code, stderr) // fails after the marker, for want of a key
+	}
 	if !markerPresent(t) {
 		t.Fatal("the start took the marker away")
+	}
+}
+
+// Under load a process can wait long before its first statement runs. Its start
+// is when it was created.
+func TestProcessStart(t *testing.T) {
+	before := panicflag.Now()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	after := panicflag.Now()
+	const tick = 10 * time.Millisecond
+	if got := startOf(cmd.Process.Pid); got < before-tick || got > after {
+		t.Fatalf("started at %v, want between %v and %v", got, before, after)
+	}
+	if got := processStart(); got >= before || got < before-10*time.Minute {
+		t.Fatalf("this process started at %v, now is %v", got, before)
 	}
 }
 
@@ -315,6 +348,7 @@ func serveUntil(t *testing.T, dir string, done func(logs string) bool) (resp *sy
 	signal.Notify(guard, syscall.SIGTERM)
 	defer signal.Stop(guard)
 
+	stubStart(t, panicflag.Now())
 	cfgPath, sock, key := writeServeConfig(t, dir)
 	var stderr testenv.LogBuffer
 	exited := make(chan int, 1)
