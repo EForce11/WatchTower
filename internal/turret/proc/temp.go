@@ -33,11 +33,22 @@ func openTemp(path string, exe *os.File, tempDirs []string) (*os.File, error) {
 	if err := checkRegular(here); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(fdPath(here))
+	return openRead(here)
+}
+
+// openRead opens f, which is from openPath or the like, for reading. It does not
+// wait for a process that has a write lease on the file (F_SETLEASE). Nobody can
+// get one while the file is executed, so the target has ended or runs something
+// else, and trying again would not help.
+func openRead(f *os.File) (*os.File, error) {
+	fd, err := unix.Open(fdPath(f), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return nil, fmt.Errorf("proc: open exe: another process has a lease on the file: %w", err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("proc: open exe: %w", err)
 	}
-	return f, nil
+	return os.NewFile(uintptr(fd), f.Name()), nil //nolint:gosec // a valid descriptor
 }
 
 // findTemp opens what is at path on this host with O_PATH, see openTemp.
