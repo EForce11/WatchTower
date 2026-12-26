@@ -57,7 +57,8 @@ func (schemeError) Error() string        { return "scheme not supported until Ph
 func (schemeError) Is(target error) bool { return target == ErrUnsupportedScheme }
 
 // Verify checks scheme, key, signature, agent, validity window and lifetime
-// in that order.
+// in that order. If the signature is good, but something after it is wrong, the
+// error comes with the class and the id of the key, and without the payload.
 func (k *Keyring) Verify(sc *synapsev1.SignedCommand, agentID string, now time.Time) (Verified, error) {
 	if sc == nil {
 		return Verified{}, fmt.Errorf("nil signed command: %w", ErrBadSignature)
@@ -69,27 +70,29 @@ func (k *Keyring) Verify(sc *synapsev1.SignedCommand, agentID string, now time.T
 	if err != nil {
 		return Verified{}, err
 	}
+	signed := Verified{Class: class, KeyID: sc.GetKeyId()}
 	p := &synapsev1.CommandPayload{}
 	if err := proto.Unmarshal(sc.GetPayload(), p); err != nil {
-		return Verified{}, fmt.Errorf("%w: %v", ErrMalformedPayload, err)
+		return signed, fmt.Errorf("%w: %v", ErrMalformedPayload, err)
 	}
 	if p.GetAgentId() != agentID {
-		return Verified{}, ErrWrongAgent
+		return signed, ErrWrongAgent
 	}
 	issued := time.Unix(p.GetIssuedAt(), 0)
 	expires := time.Unix(p.GetExpiresAt(), 0)
 	if now.Before(issued.Add(-clockSkew)) {
-		return Verified{}, ErrNotYetValid
+		return signed, ErrNotYetValid
 	}
 	if now.After(expires) {
-		return Verified{}, ErrExpired
+		return signed, ErrExpired
 	}
 	limit := automationMaxTTL
 	if class == KeyAdmin {
 		limit = adminMaxTTL
 	}
 	if life := expires.Sub(issued); life < 0 || life > limit {
-		return Verified{}, ErrLifetime
+		return signed, ErrLifetime
 	}
-	return Verified{Payload: p, Class: class, KeyID: sc.GetKeyId()}, nil
+	signed.Payload = p
+	return signed, nil
 }
