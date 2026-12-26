@@ -125,9 +125,10 @@ type Firewall interface {
 	// Add inserts p into the set for k. ttl is ignored for KindPerm and must
 	// be positive otherwise. KindRateLimit requires a single address. Adding
 	// a prefix that is already present refreshes it. An error wrapping
-	// ErrTooLarge means there is no room for another entry, or that a prefix
-	// that is already present is not enforced for lack of room. Entries hidden
-	// under a wider one count too, so that removing any entry always fits.
+	// ErrTooLarge means that nothing has changed, because there is no room for
+	// another entry, or to enforce one that is already present for longer without
+	// ending others early. Entries hidden under a wider one count too, so that
+	// removing any entry always fits.
 	Add(k Kind, p netip.Prefix, ttl time.Duration) error
 	// Replace makes entries the complete content of the ban, perm and
 	// ratelimit sets (expired entries are skipped); the allow sets are

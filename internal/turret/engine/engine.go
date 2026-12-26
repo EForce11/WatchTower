@@ -815,11 +815,13 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 	if c.clamped && kind != nft.KindPerm {
 		note = " (ttl clamped to 100y)"
 	}
-	if err := e.save(); err != nil {
+	err = e.save()
+	left := e.noteUnenforced()
+	if err != nil {
 		e.d.Log.Error("persist ban state", "err", err)
-		return applied("%s %s%s applied; state not persisted: %v", kind, p, note, err)
+		return applied("%s %s%s applied; state not persisted: %v%s", kind, p, note, err, left)
 	}
-	return applied("%s %s%s", kind, p, note)
+	return applied("%s %s%s%s", kind, p, note, left)
 }
 
 // unbanAction lifts the ban on p unless another one would go on blocking it;
@@ -933,11 +935,18 @@ func (e *Engine) unban(p netip.Prefix) outcome {
 	if off != nil {
 		return applied("%s; nothing is enforced now: %v", detail, off)
 	}
-	if n, reason := e.d.FW.Unenforced(); n > 0 {
-		e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", reason, n))
-		detail += fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
+	return applied("%s%s", detail, e.noteUnenforced())
+}
+
+// noteUnenforced arranges for a sync if the firewall leaves out recorded bans,
+// and says so for the answer to a command; e.mu is held.
+func (e *Engine) noteUnenforced() string {
+	n, reason := e.d.FW.Unenforced()
+	if n == 0 {
+		return ""
 	}
-	return applied("%s", detail)
+	e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", reason, n))
+	return fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
 }
 
 // removeFromFirewall lifts p, which the store holds no more. Without a table
