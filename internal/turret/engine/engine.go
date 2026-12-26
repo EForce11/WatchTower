@@ -3,7 +3,7 @@
 package engine
 
 import (
-	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -68,9 +68,13 @@ type Deps struct {
 
 // Engine handles Turret requests. It is safe for concurrent use.
 type Engine struct {
-	d    Deps
-	few  *fewlogs.Logger // for requests that are not verified
-	prot atomic.Pointer[safety.Protected]
+	d Deps
+	// Log entries that whoever may use the socket can cause as often as they want.
+	// None of these can use up the entries of another one.
+	unsigned *fewlogs.Logger // no valid signature
+	invalid  *fewlogs.Logger // signed, but not a valid command, or not any more
+	replays  *fewlogs.Logger
+	prot     atomic.Pointer[safety.Protected]
 
 	// closed is set by Close, with mu held.
 	closed atomic.Bool
@@ -153,6 +157,11 @@ func (e *Engine) iocSetCached() (*ioc.Set, error) {
 // iocTimeout is how long a kill waits for the IOC bundle.
 const iocTimeout = 2 * time.Second
 
+// maxReplayLogs is how many different commands can be logged per minute as already
+// processed. For each of them there was a decision before, so these entries are
+// not many more than those.
+const maxReplayLogs = 1000
+
 // New validates deps, loads persisted bans, prepares the firewall, installs
 // the allow list and re-applies unexpired bans. When observe-only it only
 // validates deps: bans.json is neither read nor written, so it is intact for
@@ -179,7 +188,10 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	e := &Engine{d: d, few: fewlogs.New(d.Log, "requests that were not verified"), retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
+	e := &Engine{d: d, retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
+	e.unsigned = fewlogs.New(d.Log, "requests without a valid signature", fewlogs.Burst)
+	e.invalid = fewlogs.New(d.Log, "signed commands that are not valid", fewlogs.Burst)
+	e.replays = fewlogs.New(d.Log, "commands that were already processed", maxReplayLogs)
 	e.prot.Store(d.Protected)
 	if e.observeOnly() {
 		return e, nil
@@ -615,7 +627,7 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 	sc := req.GetSigned()
 	if sc == nil {
 		const reason = "unsigned requests are not accepted"
-		e.few.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
+		e.unsigned.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY, reason)
 	}
 	return e.handleSigned(sc)
@@ -641,13 +653,20 @@ func reply(id string, r synapsev1.TurretResult, detail string) *synapsev1.Turret
 
 func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResponse {
 	v, err := e.d.Keys.Verify(sc, e.d.Cfg.AgentID, e.d.Now())
-	if err != nil {
-		e.few.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
+	if err != nil && v.Class == 0 {
+		e.unsigned.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, err.Error())
 	}
 	p := v.Payload
-	if reason := malformed(p); reason != "" {
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", reason)
+	var reason string
+	if err != nil {
+		reason = err.Error()
+	} else {
+		reason = malformed(p)
+	}
+	if err != nil || reason != "" {
+		sum := sha256.Sum256(sc.GetPayload())
+		e.invalid.WarnOnce(string(sum[:]), "turret decision", "origin", originName(safety.OriginFor(v.Class)), "result", "REFUSED_SIGNATURE", "reason", reason)
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, reason)
 	}
 	id, exp := p.GetCommandId(), time.Unix(p.GetExpiresAt(), 0)
@@ -707,13 +726,19 @@ func applied(format string, args ...any) outcome {
 }
 
 func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
-	lvl := slog.LevelInfo
-	if o.result != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
-		lvl = slog.LevelWarn
-	}
-	e.d.Log.Log(context.Background(), lvl, "turret decision",
+	const msg = "turret decision"
+	args := []any{
 		"origin", originName(c.origin), "action", c.action.String(), "target", c.target,
-		"id", c.id, "result", o.result.String(), "reason", o.detail)
+		"id", c.id, "result", o.result.String(), "reason", o.detail,
+	}
+	switch o.result {
+	case synapsev1.TurretResult_TURRET_RESULT_APPLIED:
+		e.d.Log.Info(msg, args...)
+	case synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY:
+		e.replays.WarnOnce(c.id, msg, args...)
+	default:
+		e.d.Log.Warn(msg, args...)
+	}
 	return reply(c.id, o.result, o.detail)
 }
 

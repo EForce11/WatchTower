@@ -103,7 +103,7 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 		set[u] = struct{}{}
 	}
 	srv := &Server{
-		ln: ln, allowed: set, h: h, log: log, few: fewlogs.New(log, "connections"),
+		ln: ln, allowed: set, h: h, log: log, few: fewlogs.New(log, "connections", fewlogs.Burst),
 		slots: make(chan struct{}, MaxConns),
 		conns: map[*net.UnixConn]struct{}{},
 		busy:  map[*net.UnixConn]*call{},
