@@ -543,9 +543,10 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 
 // Close flushes ban state that could not be persisted earlier and stops the
 // firewall's background work (its kernel contents stay in place). Failing to
-// write is an error only if there is such state. When observe-only there is nothing to flush or stop. A command that comes later, or
-// waited meanwhile, is answered with FAILED and changes nothing; a kill that has
-// already begun goes on, but uses neither the state nor the firewall.
+// write is an error only if there is such state. When observe-only there is
+// nothing to flush or stop. A command that comes later, or waited meanwhile, is
+// answered with FAILED and changes nothing; a kill that has already begun goes
+// on, but uses neither the state nor the firewall.
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
