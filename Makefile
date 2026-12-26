@@ -63,7 +63,7 @@ test-rules:
 # Then a short model test; docs/ci.md says how to run a long one.
 NETNS_TEST = unshare --user --map-root-user --net env GOPROXY=off GOFLAGS=-mod=readonly go test -p 1 -tags netns
 test-netns:
-	$(NETNS_TEST) -race ./internal/turret/nft/ ./internal/turret/capability/ ./internal/turret/proc/ ./cmd/wt-turret/
+	$(NETNS_TEST) -race ./internal/turret/nft/ ./internal/turret/capability/ ./internal/turret/proc/ ./internal/turret/bounded/ ./internal/turret/panicflag/ ./internal/turret/safety/ ./cmd/wt-turret/
 	$(NETNS_TEST) -race -run '^TestModel$$' ./internal/turret/engine/
 
 # Run only the model test, for as long as WT_MODEL_SEEDS and WT_MODEL_STEPS say
