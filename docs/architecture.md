@@ -132,7 +132,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 1. **Pure Go, static binaries.** `CGO_ENABLED=0` for every shipped binary. (eBPF programs are compiled to BPF bytecode at build time with `bpf2go` and embedded; the loader is pure Go `cilium/ebpf`. This needs `clang` on the build machine only. Likewise, the Web Console is built with Node.js in CI/release and embedded as static files; no Node.js runs in production.)
 2. **Single data store.** PostgreSQL 14+ with TimescaleDB on Core. No Redis, no message brokers.
 3. **Bounded self-inflicted risk.** Every automated action is reversible and has a TTL. Self-preservation rules (§3.4.1) cannot be overridden by any command, signed or not. A single command removes every WatchTower firewall rule (`wt-turret panic-flush`).
-4. **No agent modifies system files.** Sentry is read-only. Turret's only filesystem write outside its own state directory is `chmod 0600` on a verified malware binary inside a temp directory (§3.4.1), done through an open file and never by path.
+4. **No agent modifies system files.** Sentry is read-only. Turret writes only its own files: its state directory, and in `/run/watchtower` its socket and the `panic-flush` marker. The only other file it changes is a verified malware binary inside a temp directory, by `chmod 0600` (§3.4.1), done through an open file and never by path.
 5. **Deterministic authority.** Only the deterministic Policy Engine decides what may happen. The LLM (if enabled) explains and recommends from an allow-list; its "confidence" never gates an action.
 6. **Least privilege per process.** The component that parses attacker-controlled input (Sentry) has the least privilege. The component with privilege (Turret) has no network listener and parses only signed or locally-authenticated messages.
 
@@ -473,7 +473,7 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
    - It opens `/proc/<pid>/exe`. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
    - The path of the executable must be inside `/tmp/`, `/var/tmp/` or `/dev/shm/`. If one of these is itself a symbolic link on the host, the directory behind it counts.
    - The path comes from the mount namespace of the process, where any user can bind-mount a system program at `/tmp/x`. So Turret opens the same path in its own view, without following symbolic links or mounts below the temp directory, and it must be the same file (device and inode) as the running one. Otherwise the answer is `REFUSED_SAFETY`, and nothing is killed or changed. This also refuses a process with a private `/tmp` (§9).
-   - Turret computes the SHA-256 of that open file, which may have at most 512 MiB (else `FAILED`), and requires it to be in the **Core-signed** IOC bundle on disk.
+   - Turret computes the SHA-256 of that open file, which may have at most 512 MiB (else `FAILED`), and requires it to be in the **Core-signed** IOC bundle on disk. It never reads more than that, even if the file grows meanwhile, and it does not wait for another process that has a lease on the file (`FAILED`).
    - Just before the signal, the process must still be the same and still run that file.
 
 #### 3.4.2 Enforcement (`internal/turret/nft`)
@@ -593,6 +593,7 @@ The one automatic local response. It exists because waiting for Core during a fl
 - PID 1, kernel threads and the running Turret itself are always immune. Kernel threads are recognized by a flag that the kernel sets (`PF_KTHREAD`), not by a missing executable: a process whose first thread has ended has none either.
 - `wt-turret`, `wt-core`, `wt-sentry`, the `sshd` that listens (its parent is PID 1), `wg` and `wireguard-go` are immune under the conditions in §3.4.1. `wg-quick` is normally a shell script, so its process is the shell and is not recognized.
 - If Turret cannot inspect a process or tell whether it is immune, it does not kill it and answers `FAILED` with the reason.
+- A kill may take at most 30 seconds. Then Turret gives it up, answers `FAILED`, and neither kills nor changes anything for it any more. If the process was killed by then, the answer says so. This is enough to hash 512 MiB from an SD card that reads 40 MB/s (about 14 seconds), but not for several such files at once. The limit also holds when a system call hangs, because an attacker can bring that about, for example by keeping the inode of the file locked. A call that hangs stays in the background; with 16 kills running or hanging, further ones are answered with `FAILED`.
 - `KILL_TEMP_MALWARE` additionally sets the binary to `0600` (no execute) for forensics; it is not deleted. It does so only if the file has a single hard link and its path was still there just before the signal. Where `fs.protected_hardlinks` is off, users can link a system program into `/tmp`, and the mode belongs to the file, not to the link. In that case the process is killed, the mode stays, and the answer says why.
 
 #### 3.4.5 Host Isolation (`ISOLATE_HOST`)
@@ -1111,7 +1112,7 @@ message WebAuthnAssertion {
 
 Turret verification order: (1) `key_id` known and allowed for this action (§3.4.1 table); (2) signature over `payload` bytes; (3) parse payload; (4) `agent_id` matches; (5) `now` within `[issued_at − 30 s, expires_at]`; (6) `command_id` not in the seen-ID cache (kept until `expires_at`, persisted across restarts); (7) Safety Layer. Every refusal is reported back to Core and audited.
 
-In v0.4.0 the safety/policy checks run before the replay record is written, so a command refused by the safety layer does not burn its `command_id` and may be retried within its lifetime. This is intentional: a refusal has no side effect.
+The checks of the Safety Layer that need only the command and the protected set run before the replay record is written, so a command they refuse does not burn its `command_id` and may be retried within its lifetime. This is intentional: a refusal has no side effect. The checks of the process itself (immunity, identity, path, hash; §3.4.1, §3.4.4) run after that record. A kill that they refuse has used its `command_id`, although the answer is `REFUSED_SAFETY` too: another attempt needs a new command.
 
 Because Sentry only forwards `SignedCommand` bytes, a compromised Sentry can drop or delay commands but cannot alter or forge them.
 
@@ -1136,7 +1137,7 @@ message SignedIocBundle {
 }
 ```
 
-Turret reads the bundle from disk (`ioc_bundle`, default `/var/lib/watchtower/ioc.bundle`) on every `KILL_TEMP_MALWARE` and verifies it against the automation key before trusting any hash.
+Turret reads the bundle from disk (`ioc_bundle`, default `/var/lib/watchtower/ioc.bundle`) at the first `KILL_TEMP_MALWARE` and verifies it against the automation key before trusting any hash. It keeps the verified hashes in memory. At every further `KILL_TEMP_MALWARE` it checks the modification time, size and inode of the file, and reads and verifies it again if one of them has changed.
 
 ### 5.3 Human-in-the-Loop Flow
 
@@ -1325,7 +1326,10 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **The automation key can fill the ban capacity:** whoever has it can add `BAN_TEMP` entries until no more fit (§3.4.2). Further temporary bans for that address family then fail until some end or are lifted. `UNBAN` and `BAN_PERM` with an admin key still work, because permanent bans have sets of their own.
 - **Tunnel endpoint:** the public address of the management tunnel's other end is not protected automatically, only the subnet inside the tunnel. A ban on it cuts the tunnel. Put it in `whitelist_file`. Automatic protection is planned with the tunnel setup (v0.8.0).
 - **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover. A start with a full disk works the same way: the recorded bans are enforced, and commands fail until there is room.
-- **A process can dodge `KILL_PROCESS` by its path:** the command names the executable's path, and Turret refuses when it does not match. A process that keeps renaming its own executable, or whose path is longer than the 4096 bytes that `/proc` can show, is therefore not killed. The answer says so (`REFUSED_SAFETY` or `FAILED`), and it has to be stopped by hand.
+- **A process can dodge `KILL_PROCESS` by its path:** the command names the executable's path, and Turret refuses when it does not match. A process that keeps renaming its own executable, or whose path is longer than the 4096 bytes that `/proc` can show, is therefore not killed. The answer says so (`REFUSED_SAFETY` or `FAILED`), and it has to be stopped by hand. The same goes for a path that is not valid UTF-8, because no command can name it.
+- **Renaming in a loop also helps against `KILL_TEMP_MALWARE`:** if the file is renamed between the moment Turret reads its path and the moment it opens it there, the answer is `REFUSED_SAFETY`. A process that does this all the time is refused in part of the attempts. Later renames do not matter.
+- **`KILL_TEMP_MALWARE` does not apply to scripts:** the executable of a running script is its interpreter, for example `/usr/bin/python3`, which is not in a temp directory. The answer is `REFUSED_SAFETY`. An admin-signed `KILL_PROCESS` that names the interpreter works.
+- **An attacker can keep a kill from finishing:** a process that locks the inode of the malware file makes the `chmod` hang. The malware is killed, but the answer is `FAILED` after 30 seconds, and the file may stay executable. While 16 kills hang, Turret refuses all others (`FAILED`). Commands for the firewall are not affected. Ending the process that holds the lock ends the hanging kills.
 - **`KILL_TEMP_MALWARE` does not reach private temp directories:** a process whose `/tmp` is not the host's (systemd `PrivateTmp=`, containers, a mount namespace that a user created), or whose executable is on a mount below a temp directory, is refused with `REFUSED_SAFETY`, because Turret cannot tell its file from a system file by the path. Malware can bring this about on purpose. An admin-signed `KILL_PROCESS` works. A later phase will design an automatic answer.
 - **Kernel rootkits** and eBPF-aware evasion.
 - **Tier C visibility** misses short-lived processes and cannot attribute other users' connections to processes; operators should be told this, which is why the tier is shown everywhere.
