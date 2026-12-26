@@ -542,8 +542,8 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 }
 
 // Close flushes ban state that could not be persisted earlier and stops the
-// firewall's background work (its kernel contents stay in place). When
-// observe-only there is nothing to flush or stop. A command that comes later, or
+// firewall's background work (its kernel contents stay in place). Failing to
+// write is an error only if there is such state. When observe-only there is nothing to flush or stop. A command that comes later, or
 // waited meanwhile, is answered with FAILED and changes nothing; a kill that has
 // already begun goes on, but uses neither the state nor the firewall.
 func (e *Engine) Close() error {
@@ -554,7 +554,13 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.stopSync()
-	return errors.Join(e.save(), e.d.FW.Close())
+	unsaved := e.unsaved
+	err := e.save()
+	if err != nil && !unsaved {
+		e.d.Log.Warn("rewriting the ban state at the end failed; the file already holds every ban", "err", err)
+		err = nil
+	}
+	return errors.Join(err, e.d.FW.Close())
 }
 
 // save persists the store (pruning expired records); e.mu is held. Every
@@ -943,10 +949,10 @@ func describe(b *nft.Covering) string {
 // Either step failing leaves the state as it was, and a sync makes the firewall
 // follow if it did change something.
 func (e *Engine) unban(p netip.Prefix) outcome {
-	prev := maps.Clone(e.store.recs)
+	prev, unsaved := maps.Clone(e.store.recs), e.unsaved
 	e.store.deletePrefix(p)
 	if err := e.save(); err != nil {
-		e.store.recs = prev
+		e.store.recs, e.unsaved = prev, unsaved // the file is as it was, too
 		e.d.Log.Error("persist ban state", "err", err)
 		return failed("unban %s not applied: state not persisted: %v", p, err)
 	}
