@@ -37,14 +37,16 @@ var ErrUnsupported = errors.New("nft: not supported by this kernel")
 // installed and in use nevertheless. The error says what was lost.
 var ErrStateLost = errors.New("nft: table replaced, but not all of its entries could be kept")
 
-// ErrTooLarge is wrapped by an error that means a change needs a bigger
-// transaction than the kernel accepts from this process. Nothing was changed,
-// except by Replace, which then enforces what fits.
+// ErrTooLarge is wrapped by an error that means the bans need a bigger
+// transaction than the kernel accepts from this process. After Add or SetAllow
+// nothing has changed. After Replace and Reinstall what fits is enforced.
+// Unenforced returns it as the reason for what is left out.
 var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
 // ErrAllowStale is wrapped by an error that means recorded entries are kept out
-// of the kernel because the last SetAllow failed: they may cover an address that
-// is protected by now.
+// of the kernel because its allow list may be out of date: the last SetAllow
+// failed, or the answer to a Reinstall was lost. They may cover an address that is
+// protected by now. Unenforced returns it as a reason too.
 var ErrAllowStale = errors.New("nft: the allow list is out of date")
 
 // ErrOutcomeUnknown is wrapped by an error that means the kernel got a change,
