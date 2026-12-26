@@ -20,7 +20,7 @@ var (
 type flagGone struct{ error }
 
 func (flagGone) Is(target error) bool { return target == errPanicFlushed }
-func (g flagGone) Unwrap() error       { return g.error }
+func (g flagGone) Unwrap() error      { return g.error }
 
 // tableTrouble reports whether err means that another program removed or changed
 // the firewall table.

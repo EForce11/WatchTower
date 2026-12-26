@@ -153,7 +153,7 @@ func newAdmin(t *testing.T) *admin {
 	ok := capability.Check{Status: capability.StatusOK}
 	a.deps = engine.Deps{
 		Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, Log: discard,
-		Caps: capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok},
+		Caps:  capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok},
 		Panic: marker,
 	}
 	return a

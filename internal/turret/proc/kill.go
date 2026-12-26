@@ -129,6 +129,7 @@ func killTemp(a *attempt, pid int, iocs *ioc.Set, tempDirs []string) (exe, note 
 	if err := a.kill(fd, i.Exe); err != nil {
 		return "", "", fmt.Errorf("proc: signal %d: %w", pid, err)
 	}
+	step("signaled")
 	if names != "" {
 		return i.Exe, "the mode of the file was not changed: " + names, nil
 	}

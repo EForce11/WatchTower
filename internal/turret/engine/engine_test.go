@@ -1144,3 +1144,116 @@ func TestStartWithUnwritableState(t *testing.T) {
 		t.Fatal("lifted without recording")
 	}
 }
+
+// A copy of a command that was applied is a replay, however busy Turret is.
+func TestBusyDoesNotHideReplay(t *testing.T) {
+	for name, a := range map[string]synapsev1.Action{
+		"KILL_TEMP_MALWARE": synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "KILL_PROCESS": synapsev1.Action_ACTION_KILL_PROCESS,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			busy := false
+			kill, temp := e.deps.Kill, e.deps.KillTemp
+			e.deps.Kill = func(pid int, exe string, start uint64, begin func() error) error {
+				if busy {
+					return proc.ErrBusy
+				}
+				return kill(pid, exe, start, begin)
+			}
+			e.deps.KillTemp = func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error) {
+				if busy {
+					return "", "", proc.ErrBusy
+				}
+				return temp(pid, s, begin)
+			}
+			e.start()
+			e.expect(e.admin("k1", a, "pid:4242", 0), okRes)
+			busy = true
+			e.expect(e.admin("k1", a, "pid:4242", 0), replayRef)
+			e.expect(e.admin("k2", a, "pid:4242", 0), failedRes)
+			busy = false
+			e.expect(e.admin("k2", a, "pid:4242", 0), okRes) // it was not used up
+		})
+	}
+}
+
+// While the bundle does not answer, the last verified one counts.
+func TestIOCBundleThatHangs(t *testing.T) {
+	e := newEnv(t)
+	e.deps.Cfg.IOCBundlePath = filepath.Join(t.TempDir(), "bundle")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(e.deps.Cfg.IOCBundlePath, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hang atomic.Bool
+	release := make(chan struct{})
+	sets := make(chan *ioc.Set, 10)
+	e.deps.IOC = func() (*ioc.Set, error) {
+		if hang.Load() {
+			<-release
+		}
+		s := &ioc.Set{Version: 1}
+		sets <- s
+		return s, nil
+	}
+	var used *ioc.Set
+	e.deps.KillTemp = func(_ int, s *ioc.Set, begin func() error) (exe, note string, err error) {
+		used = s
+		return "/tmp/x", "", begin()
+	}
+	e.start()
+	kill := synapsev1.Action_ACTION_KILL_TEMP_MALWARE
+	hang.Store(true)
+	r := e.expect(e.auto("k0", kill, "pid:4242", 0), failedRes)
+	if !strings.Contains(r.GetDetail(), "no answer") {
+		t.Fatalf("detail = %q", r.GetDetail())
+	}
+	hang.Store(false)
+	release <- struct{}{}
+	<-sets
+
+	write("a")
+	e.expect(e.auto("k0", kill, "pid:4242", 0), okRes) // the id was not used up
+	first := <-sets
+	if used != first {
+		t.Fatal("another set")
+	}
+	write("other")
+	hang.Store(true)
+	for i := range 3 {
+		used = nil
+		e.expect(e.auto(fmt.Sprintf("k%d", i+1), kill, "pid:4242", 0), okRes)
+		if used != first {
+			t.Fatal("not the last verified set")
+		}
+	}
+	close(release)
+}
+
+// An address may be a protected one that Turret does not know of yet.
+func TestNoNewBansWhileProtectedSetIsIncomplete(t *testing.T) {
+	e := newEnv(t)
+	whole := testProtected(t, &e.deps.Cfg)
+	e.expect(e.admin("b1", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
+	if err := e.eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.deps.Protected = safety.Incomplete(whole, "/etc/resolv.conf")
+	e.start()
+	if !e.blocked("203.0.113.5") {
+		t.Fatal("a recorded ban is not enforced")
+	}
+	for i, a := range []synapsev1.Action{synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM, synapsev1.Action_ACTION_RATE_LIMIT} {
+		r := e.expect(e.admin(fmt.Sprintf("n%d", i), a, "203.0.113.9", 60), safetyRef)
+		if !strings.Contains(r.GetDetail(), "/etc/resolv.conf") {
+			t.Fatalf("detail = %q", r.GetDetail())
+		}
+	}
+	e.expect(e.admin("u", unbanAction, "203.0.113.5", 0), okRes)
+	if err := e.eng.SetProtected(whole); err != nil {
+		t.Fatal(err)
+	}
+	e.expect(e.admin("n0", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 60), okRes)
+}
