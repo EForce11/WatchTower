@@ -6,8 +6,6 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,7 +61,7 @@ func Probe() error {
 	select {
 	case err := <-err:
 		return err
-	case <-time.After(probeTimeout): // it uses /proc if that is not private
+	case <-time.After(probeTimeout):
 		return ErrNoAnswer
 	}
 }
@@ -97,6 +95,27 @@ var firstThread = func() bool { return unix.Gettid() == unix.Getpid() } // repla
 
 var unshare = unix.Unshare // replaced in tests
 
+// maxFiles is how many files the process may have open, see LimitFiles. A daemon
+// with all its connections needs less than a tenth.
+const maxFiles = 1024
+
+// LimitFiles makes sure that the descriptors of the files that this process opens
+// from now on are below maxFiles, so that a thread finds them all.
+func LimitFiles() error {
+	var l unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &l); err != nil {
+		return fmt.Errorf("read the limit of open files: %w", err)
+	}
+	if l.Cur <= maxFiles {
+		return nil
+	}
+	l.Cur = maxFiles
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &l); err != nil {
+		return fmt.Errorf("limit the open files: %w", err)
+	}
+	return nil
+}
+
 // leaveFiles gives the calling thread, which must be from ownThread, a descriptor
 // table of its own, and takes from it what belongs to the process, except for
 // keep. If there is no table of its own, nothing changes.
@@ -106,6 +125,9 @@ var unshare = unix.Unshare // replaced in tests
 // others lead to /dev/null now. If they were closed, the numbers could be used
 // again, and what the process does with one of its files on this thread would go
 // to another one.
+//
+// Nothing here may hang, because the thread still has the files. So it does not
+// list them in /proc, which others can keep locked.
 func leaveFiles(keep ...int) error {
 	if err := unshare(unix.CLONE_FILES); err != nil {
 		return fmt.Errorf("unshare(CLONE_FILES): %w", err)
@@ -115,31 +137,32 @@ func leaveFiles(keep ...int) error {
 		return fmt.Errorf("open %s: %w", os.DevNull, err)
 	}
 	defer unix.Close(null)
-	const dir = "thread-self/fd"
-	fds, err := procfs.Names(dir)
-	if err != nil {
-		return fmt.Errorf("list the descriptors: %w", err)
-	}
-	for _, name := range fds {
-		fd, err := strconv.Atoi(name)
-		if err != nil {
-			return fmt.Errorf("descriptor %q: %w", name, err)
-		}
-		if fd <= 2 || fd == null || slices.Contains(keep, fd) {
+	for fd := 3; fd < maxFiles; fd++ {
+		if fd == null || slices.Contains(keep, fd) {
 			continue
 		}
-		target, err := procfs.Readlink(dir + "/" + name)
-		if os.IsNotExist(err) { // the one that listed them
-			continue
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil { //nolint:gosec // not negative
+			continue // not open
 		}
+		anonymous, err := isAnonymous(fd)
 		if err != nil {
 			return fmt.Errorf("look at descriptor %d: %w", fd, err)
 		}
-		if !strings.HasPrefix(target, "anon_inode:") {
-			if err := unix.Dup3(null, fd, unix.O_CLOEXEC); err != nil {
-				return fmt.Errorf("replace descriptor %d: %w", fd, err)
-			}
+		if anonymous {
+			continue
+		}
+		if err := unix.Dup3(null, fd, unix.O_CLOEXEC); err != nil {
+			return fmt.Errorf("replace descriptor %d: %w", fd, err)
 		}
 	}
 	return nil
+}
+
+// isAnonymous reports whether fd is an anonymous inode of the kernel. These are
+// the only ones without a file type.
+func isAnonymous(fd int) (bool, error) {
+	var st unix.Statx_t
+	// Not Fstat, which can wait for the server of a remote file system.
+	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_TYPE, &st)
+	return st.Mode&unix.S_IFMT == 0, err
 }

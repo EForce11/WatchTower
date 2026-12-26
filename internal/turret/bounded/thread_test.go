@@ -151,6 +151,32 @@ func TestProbe(t *testing.T) {
 	}
 }
 
+// The thread looks only for descriptors below maxFiles.
+func TestLimitFiles(t *testing.T) {
+	var old unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &old); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := LimitFiles(); err != nil {
+		t.Fatal(err)
+	}
+	f := openFiles(t)
+	if fd, err := unix.FcntlInt(f.file.Fd(), unix.F_DUPFD_CLOEXEC, maxFiles-1); err == nil {
+		_ = unix.Close(fd)
+	} else {
+		t.Errorf("the last descriptor: %v", err)
+	}
+	if fd, err := unix.FcntlInt(f.file.Fd(), unix.F_DUPFD_CLOEXEC, maxFiles); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("got descriptor %d", fd)
+	}
+}
+
 func BenchmarkOnThread(b *testing.B) {
 	for b.Loop() {
 		done := make(chan struct{})

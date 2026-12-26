@@ -671,6 +671,9 @@ func newFloodWatcher(cfg *config.Config, caps *capability.Report, eng *engine.En
 // runDaemon serves until a signal arrives. The process holds the lock now, so
 // what can hang runs on threads without its files.
 func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Logger) error {
+	if err := bounded.LimitFiles(); err != nil {
+		return err
+	}
 	caps := newProber().Run()
 	applyCapabilities(cfg, &caps, log)
 	keys, err := bounded.Do(bounded.New("read the keys", startTimeout), func() (*verify.Keyring, error) {
