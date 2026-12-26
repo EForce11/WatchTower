@@ -128,16 +128,27 @@ func newPeer(t *testing.T) *peer {
 	p := newLinkedNS(t, "wta0", []string{"10.99.0.1/24", "fd99::1/64"},
 		"wtb0", []string{"10.99.0.2/24", "10.99.0.3/24", "fd99::2/64", "fd99::3/64"})
 	waitRoute(t, p, "10.99.0.1", "fd99::1")
+	waitRoute(t, nil, peerIPs...)
 	return p
 }
 
-// waitRoute waits until p gets an answer from every address: IPv6 on a new link
-// works only some time after the link is up. The refused port needs no server.
+var peerIPs = []string{"10.99.0.2", "10.99.0.3", "fd99::2", "fd99::3"}
+
+// waitRoute waits until p, or A if it is nil, gets an answer from every address:
+// IPv6 on a new link works only some time after the link is up, and the search
+// for a neighbor can take longer than dialTimeout. The refused port needs no
+// server.
 func waitRoute(t *testing.T, p *peer, ips ...string) {
 	t.Helper()
 	for _, ip := range ips {
 		eventually(t, 10*time.Second, "a route to "+ip, func() bool {
-			return errors.Is(p.dial(net.JoinHostPort(ip, "1")), unix.ECONNREFUSED)
+			return errors.Is(inNS(p, func() error {
+				c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "1"), dialTimeout)
+				if err == nil {
+					_ = c.Close()
+				}
+				return err
+			}), unix.ECONNREFUSED)
 		})
 	}
 }

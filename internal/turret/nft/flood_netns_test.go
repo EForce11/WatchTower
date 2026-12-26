@@ -946,7 +946,7 @@ func TestBansAndOffendersAreIndependent(t *testing.T) {
 // ---- forwarded traffic -----------------------------------------------------
 
 // newContainer creates netns C behind A (10.98.0.2, fd98::2), turns on
-// forwarding in A and waits until p reaches C. Call it before Ensure.
+// forwarding in A and waits until p and C reach each other. Call it before Ensure.
 func newContainer(t *testing.T, p *peer) *peer {
 	t.Helper()
 	c := newLinkedNS(t, "wtc0", []string{"10.98.0.1/24", "fd98::1/64"}, "wtd0", []string{"10.98.0.2/24", "fd98::2/64"})
@@ -956,6 +956,7 @@ func newContainer(t *testing.T, p *peer) *peer {
 		}
 	}
 	waitRoute(t, p, "10.98.0.2", "fd98::2")
+	waitRoute(t, c, peerIPs...)
 	return c
 }
 
