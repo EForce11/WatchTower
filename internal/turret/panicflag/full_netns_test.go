@@ -59,4 +59,12 @@ func TestSetOnFullDisk(t *testing.T) {
 	}
 	remove(started, true)
 	remove(Now()+time.Second, false)
+
+	// It is gone from its path, but has another name.
+	if err := errors.Join(os.Link(path, filepath.Join(dir, "other")), os.Remove(path)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.Raised(); got || !errors.Is(err, ErrGone) {
+		t.Errorf("Raised = %v, %v", got, err)
+	}
 }

@@ -91,37 +91,97 @@ func TestFlagSeesMarker(t *testing.T) {
 	}
 }
 
-// A file that others can write to, or that has another name, is not used: they
-// could remove the marker.
+// A file that others can write to is not used: they could remove the marker.
 func TestUnsafeFileIsReplaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	old, err := os.Create(path) // kept open, or the new file could get its inode number
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if err := old.Chmod(0o622); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Present(path); !errors.Is(err, errNotOurs) {
+		t.Fatalf("Present: %v", err)
+	}
+	if err := Set(path); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, true)
+	before, err := old.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(path); err != nil || os.SameFile(before, after) || before.Size() != 0 {
+		t.Fatalf("not replaced: %v", err)
+	}
+}
+
+// Without fs.protected_hardlinks others can give the file a second name. The
+// daemon must see the marker nevertheless, and lose it at its next start.
+func TestLinkedFileIsMarked(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "panic-flush")
-	for name, put := range map[string]func() error{
-		"writable": func() error { return errors.Join(os.WriteFile(path, nil, 0o600), os.Chmod(path, 0o622)) },
-		"linked": func() error {
-			return errors.Join(os.WriteFile(filepath.Join(dir, "other"), nil, 0o600), os.Link(filepath.Join(dir, "other"), path))
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			_ = os.Remove(path)
-			if err := put(); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := Present(path); !errors.Is(err, errNotOurs) {
-				t.Fatalf("Present: %v", err)
-			}
-			before, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := Set(path); err != nil {
-				t.Fatal(err)
-			}
-			mustPresent(t, path, true)
-			if after, err := os.Stat(path); err != nil || os.SameFile(before, after) {
-				t.Fatalf("not replaced: %v", err)
-			}
-		})
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := os.Link(path, filepath.Join(dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second one finds a marker
+		if err := Set(path); err != nil {
+			t.Fatal(err)
+		}
+		mustPresent(t, path, true)
+		if got, err := f.Raised(); !got || err != nil {
+			t.Fatalf("Raised = %v, %v", got, err)
+		}
+	}
+	if err := Clear(path, Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.Raised(); got || err != nil {
+		t.Fatalf("Raised after the next start = %v, %v", got, err)
+	}
+}
+
+// A link to a file with something else in it is replaced, and that file stays.
+func TestLinkToOtherFileIsReplaced(t *testing.T) {
+	dir := t.TempDir()
+	path, other := filepath.Join(dir, "panic-flush"), filepath.Join(dir, "other")
+	if err := errors.Join(os.WriteFile(other, []byte("precious"), 0o600), os.Link(other, path)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear(path, Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, false)
+	if err := errors.Join(os.Remove(path), os.Link(other, path), Set(path)); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, true)
+	if b, err := os.ReadFile(other); err != nil || string(b) != "precious" {
+		t.Fatalf("other = %q, %v", b, err)
+	}
+}
+
+// With a second name the file does not count as removed when its path is.
+func TestFlagNoticesThatItsPathIsAnotherFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "panic-flush")
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := errors.Join(os.Link(path, filepath.Join(dir, "other")), os.Remove(path), Set(path)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.Raised(); got || !errors.Is(err, ErrGone) {
+		t.Fatalf("Raised = %v, %v", got, err)
 	}
 }
 

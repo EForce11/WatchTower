@@ -194,6 +194,10 @@ func deleteTableAndWait(t *testing.T) {
 // and that the daemon does not restore the table.
 func panicFlushBesideDaemon(t *testing.T, p *peer, addr string) {
 	t.Helper()
+	// Without fs.protected_hardlinks the group of the socket can do this.
+	if err := os.Link(panicMarker, panicMarker+"-link"); err != nil {
+		t.Fatal(err)
+	}
 	if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
 		t.Fatalf("panic-flush code=%d stderr=%q", code, stderr)
 	}
