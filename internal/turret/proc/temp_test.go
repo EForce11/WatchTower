@@ -65,10 +65,10 @@ func TestKillTempMalwareChmodFollowsInodeNotPath(t *testing.T) {
 	sum := hashOf(t, bin)
 	decoy := copyBin(t, t.TempDir())
 	cmd, done := start(t, bin)
-	atStep(t, "signaled", func() error {
+	atStep(t, "chmod", func() error {
 		return errors.Join(os.Rename(bin, bin+"2"), os.Symlink(decoy, bin))
 	})
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir}); err != nil {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir}); err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
@@ -95,7 +95,7 @@ func TestKillTempMalwareLeavesHardLinkedFile(t *testing.T) {
 	kill := func(t *testing.T, want string) {
 		t.Helper()
 		cmd, done := start(t, bin)
-		_, note, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, system)), []string{dir})
+		_, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, system)), []string{dir})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestKillTempMalwareLeavesHardLinkedFile(t *testing.T) {
 			return errors.Join(os.Remove(bin), os.Rename(system, bin), os.Symlink(bin, system))
 		})
 		cmd, done := start(t, bin)
-		_, note, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, system)), []string{dir})
+		_, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, system)), []string{dir})
 		if err != nil || !strings.Contains(note, "moved or deleted") {
 			t.Errorf("note = %q, err = %v", note, err)
 		}
@@ -148,7 +148,7 @@ func TestKillTempMalwareRefusesSwappedParent(t *testing.T) {
 	atStep(t, "inspected", func() error {
 		return errors.Join(os.Rename(parent, moved), os.Symlink(moved, parent))
 	})
-	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
 	if !errors.Is(err, ErrNotTempPath) {
 		t.Errorf("err = %v, want %v", err, ErrNotTempPath)
 	}
@@ -165,7 +165,7 @@ func TestKillTempMalwareRenamedMeanwhile(t *testing.T) {
 	sum := hashOf(t, bin)
 	cmd, done := start(t, bin)
 	atStep(t, "verified", func() error { return os.Rename(bin, bin+"2") })
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir}); err != nil {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir}); err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
@@ -192,7 +192,7 @@ func TestKillTempMalwareRefusesAfterExec(t *testing.T) {
 		}
 		return errors.New("the process did not run the other program")
 	})
-	_, _, err = KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+	_, _, err = killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
 	if !errors.Is(err, ErrMismatch) {
 		t.Errorf("err = %v, want %v", err, ErrMismatch)
 	}
@@ -216,7 +216,7 @@ func TestKillTempMalwareRefusesOtherFileAtPath(t *testing.T) {
 			bin := copyBin(t, dir)
 			cmd, done := start(t, bin)
 			atStep(t, "inspected", func() error { return errors.Join(os.Rename(bin, bin+"2"), put(bin)) })
-			_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+			_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
 			if !errors.Is(err, ErrNotTempPath) {
 				t.Errorf("err = %v, want %v", err, ErrNotTempPath)
 			}
@@ -240,7 +240,7 @@ func TestKillTempMalwareInLinkedTempDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd, done := start(t, bin)
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{link + "/", "/nonexistent/"}); err != nil {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{link + "/", "/nonexistent/"}); err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)

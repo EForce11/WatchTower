@@ -135,13 +135,19 @@ func newEnv(t *testing.T) *env {
 		FW:        e.fw,
 		Caps:      fullCaps(),
 		IOC:       func() (*ioc.Set, error) { return &ioc.Set{}, nil },
-		Kill: func(pid int, exe string, start uint64) error {
+		Kill: func(pid int, exe string, start uint64, begin func() error) error {
+			if err := begin(); err != nil {
+				return err
+			}
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.kills = append(e.kills, killCall{pid, exe, start})
 			return e.killErr
 		},
-		KillTemp: func(pid int, _ *ioc.Set) (exe, note string, err error) {
+		KillTemp: func(pid int, _ *ioc.Set, begin func() error) (exe, note string, err error) {
+			if err := begin(); err != nil {
+				return "", "", err
+			}
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.temps = append(e.temps, pid)
@@ -307,6 +313,33 @@ func TestSignedRefusals(t *testing.T) {
 	e.expect(e.admin("k1", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
 }
 
+// A kill that found no place has done nothing, so its id is not used up.
+func TestBusyKillCanBeSentAgain(t *testing.T) {
+	e := newEnv(t)
+	kill, killTemp := e.deps.Kill, e.deps.KillTemp
+	e.deps.Kill = func(int, string, uint64, func() error) error { return proc.ErrBusy }
+	e.deps.KillTemp = func(int, *ioc.Set, func() error) (exe, note string, err error) { return "", "", proc.ErrBusy }
+	e.start()
+	reqs := []*synapsev1.TurretRequest{
+		e.admin("k1", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0),
+		e.auto("k2", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4243", 0),
+	}
+	for _, req := range reqs {
+		if r := e.expect(req, failedRes); !strings.Contains(r.GetDetail(), "busy") {
+			t.Errorf("detail = %q", r.GetDetail())
+		}
+	}
+	e.deps.Kill, e.deps.KillTemp = kill, killTemp
+	e.start()
+	for _, req := range reqs {
+		e.expect(req, okRes)
+		e.expect(req, replayRef)
+	}
+	if len(e.kills) != 1 || len(e.temps) != 1 {
+		t.Errorf("kills = %v, temp kills = %v", e.kills, e.temps)
+	}
+}
+
 func TestAdminKillProcess(t *testing.T) {
 	e := newEnv(t)
 	p := e.payload("k1", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0, 600)
@@ -353,12 +386,13 @@ func TestKillTempMalware(t *testing.T) {
 	e.deps.IOC = func() (*ioc.Set, error) { return nil, errors.New("no bundle") }
 	e.start()
 	e.expect(e.auto("k2", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), failedRes)
+	e.expect(e.auto("k1", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), replayRef)
 }
 
 // The mode of the file is left alone in some cases; the answer must say so.
 func TestKillTempMalwareNote(t *testing.T) {
 	e := newEnv(t)
-	e.killNote = "it has 2 hard links"
+	e.killNote = "the mode of the file was not changed: it has 2 hard links"
 	r := e.expect(e.auto("k", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), okRes)
 	if want := "killed pid 888 (/tmp/x); the mode of the file was not changed: it has 2 hard links"; r.GetDetail() != want {
 		t.Fatalf("detail = %q, want %q", r.GetDetail(), want)
@@ -780,7 +814,7 @@ func TestHandleNeverPanics(t *testing.T) {
 
 func TestHandleRecoversFromPanic(t *testing.T) {
 	e := newEnv(t)
-	e.deps.Kill = func(int, string, uint64) error { panic("boom") }
+	e.deps.Kill = func(int, string, uint64, func() error) error { panic("boom") }
 	e.start()
 	r := e.eng.Handle(e.admin("k1", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0))
 	if r.GetResult() != failedRes || r.GetDetail() != "internal error" {
@@ -836,7 +870,7 @@ func TestTTLClampReported(t *testing.T) {
 
 func TestPanicResponseKeepsID(t *testing.T) {
 	e := newEnv(t)
-	e.deps.Kill = func(int, string, uint64) error { panic("boom") }
+	e.deps.Kill = func(int, string, uint64, func() error) error { panic("boom") }
 	e.start()
 	if r := e.eng.Handle(e.admin("k1", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0)); r.GetId() != "k1" {
 		t.Fatalf("id = %q", r.GetId())

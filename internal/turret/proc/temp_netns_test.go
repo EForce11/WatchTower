@@ -40,7 +40,7 @@ func ownMounts() *syscall.SysProcAttr {
 // mustRefuseTemp checks that the process lives on and system keeps its mode.
 func (p target) mustRefuseTemp(t *testing.T, system, tempDir string) {
 	t.Helper()
-	_, _, err := KillTempMalware(p.pid, iocSet(t, hashOf(t, system)), []string{tempDir})
+	_, _, err := killTempMalware(p.pid, iocSet(t, hashOf(t, system)), []string{tempDir})
 	if !errors.Is(err, ErrNotTempPath) {
 		t.Errorf("err = %v, want %v", err, ErrNotTempPath)
 	}

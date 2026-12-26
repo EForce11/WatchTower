@@ -79,7 +79,7 @@ func TestMain(m *testing.M) {
 }
 
 func sleepAndExit() {
-	time.Sleep(30 * time.Second)
+	time.Sleep(2 * time.Minute)
 	os.Exit(0)
 }
 
@@ -173,6 +173,16 @@ func assertAlive(t *testing.T, done chan error) {
 	}
 }
 
+func atOnce() error { return nil }
+
+func killProcess(pid int, exe string, start uint64, serviceUIDs []int) error {
+	return Kill(pid, exe, start, serviceUIDs, atOnce)
+}
+
+func killTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
+	return KillTempMalware(pid, iocs, tempDirs, atOnce)
+}
+
 func TestInspect(t *testing.T) {
 	sp := helperPath(t)
 	cmd, _ := start(t, sp)
@@ -253,10 +263,10 @@ func TestProtectedName(t *testing.T) {
 
 func TestKillImmuneByIdentity(t *testing.T) {
 	for _, pid := range []int{1, os.Getpid()} {
-		if err := Kill(pid, "/x", 1, nil); !errors.Is(err, ErrImmune) {
+		if err := killProcess(pid, "/x", 1, nil); !errors.Is(err, ErrImmune) {
 			t.Errorf("Kill(%d) = %v", pid, err)
 		}
-		if _, _, err := KillTempMalware(pid, nil, DefaultTempDirs); !errors.Is(err, ErrImmune) {
+		if _, _, err := killTempMalware(pid, nil, DefaultTempDirs); !errors.Is(err, ErrImmune) {
 			t.Errorf("KillTempMalware(%d) = %v", pid, err)
 		}
 	}
@@ -269,7 +279,7 @@ func TestKill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(cmd.Process.Pid, i.Exe, i.StartTime, nil); err != nil {
+	if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
@@ -299,7 +309,7 @@ func TestKillWithoutFirstThread(t *testing.T) {
 	if i.Kernel || i.Exe != bin {
 		t.Errorf("info = %+v, want exe %s", i, bin)
 	}
-	if err := Kill(pid, bin, i.StartTime, nil); err != nil {
+	if err := killProcess(pid, bin, i.StartTime, nil); err != nil {
 		t.Fatalf("Kill: %v", err)
 	}
 	assertKilled(t, done)
@@ -316,7 +326,7 @@ func TestInspectKernelThread(t *testing.T) {
 	if !i.Kernel {
 		t.Fatalf("info = %+v", i)
 	}
-	if err := Kill(2, "", i.StartTime, nil); !errors.Is(err, ErrImmune) {
+	if err := killProcess(2, "", i.StartTime, nil); !errors.Is(err, ErrImmune) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -328,11 +338,11 @@ func TestKillMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(cmd.Process.Pid, i.Exe, i.StartTime+1, nil); !errors.Is(err, ErrMismatch) {
+	if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime+1, nil); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("wrong start: err = %v", err)
 	}
 	assertAlive(t, done)
-	if err := Kill(cmd.Process.Pid, "/nope/sleep", i.StartTime, nil); !errors.Is(err, ErrMismatch) {
+	if err := killProcess(cmd.Process.Pid, "/nope/sleep", i.StartTime, nil); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("wrong exe: err = %v", err)
 	}
 	assertAlive(t, done)
@@ -343,7 +353,7 @@ func TestKillImmuneSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(os.Getpid(), i.Exe, i.StartTime, nil); !errors.Is(err, ErrImmune) {
+	if err := killProcess(os.Getpid(), i.Exe, i.StartTime, nil); !errors.Is(err, ErrImmune) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -424,7 +434,7 @@ func TestKillTempMalware(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	got, note, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
+	got, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +455,7 @@ func TestKillTempMalwareNotInIOC(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
 	if !errors.Is(err, ErrNotInIOC) {
 		t.Fatalf("err = %v", err)
 	}
@@ -457,7 +467,7 @@ func TestKillTempMalwareNotTempPath(t *testing.T) {
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
 	other := t.TempDir()
-	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
 	if !errors.Is(err, ErrNotTempPath) {
 		t.Fatalf("err = %v", err)
 	}
@@ -477,7 +487,7 @@ func TestKillTempMalwareDeleted(t *testing.T) {
 	if err := os.Remove(bin); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
 	if !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
@@ -486,7 +496,7 @@ func TestKillTempMalwareDeleted(t *testing.T) {
 
 func TestKillTempMalwareRejectsBadTempDirs(t *testing.T) {
 	for _, d := range []string{"/", "tmp/", ""} {
-		if _, _, err := KillTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
+		if _, _, err := killTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
 			t.Errorf("dir %q accepted", d)
 		}
 	}
@@ -514,7 +524,7 @@ func TestKillTempMalwareMemfd(t *testing.T) {
 	if i, err := Inspect(cmd.Process.Pid); err != nil || !i.Memfd {
 		testenv.Skip(t, fmt.Sprintf("exe not memfd-backed: %+v %v", i, err))
 	}
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
 	assertAlive(t, done)

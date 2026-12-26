@@ -21,7 +21,9 @@ import (
 
 // Server limits.
 const (
-	MaxConns     = 8
+	// MaxConns must stay well above the number of commands that can wait for a
+	// kill (see package proc), or commands for the firewall find no connection.
+	MaxConns     = 16
 	ReadTimeout  = 10 * time.Second
 	writeTimeout = 5 * time.Second
 	// drainTimeout is how long Serve waits at the end for handlers that still
