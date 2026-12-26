@@ -70,3 +70,38 @@ func TestCloseWhileCommandWaits(t *testing.T) {
 		t.Error("banned")
 	}
 }
+
+// Close on a full or broken disk is an error only if something is not saved.
+func TestCloseWithNothingUnsaved(t *testing.T) {
+	ban := func(e *env, id, ip string) *synapsev1.TurretRequest {
+		return e.auto(id, synapsev1.Action_ACTION_BAN_TEMP, ip, 600)
+	}
+	for name, tc := range map[string]struct {
+		before func(e *env)
+		lost   bool
+	}{
+		"saved": {func(*env) {}, false},
+		"unban that was not applied": {func(e *env) {
+			e.expect(e.auto("u", synapsev1.Action_ACTION_UNBAN, "203.0.113.5", 0), failedRes)
+		}, false},
+		"ban that was not saved": {func(e *env) {
+			e.expect(ban(e, "b2", "203.0.113.6"), okRes)
+		}, true},
+		"failed unban after it": {func(e *env) {
+			e.expect(ban(e, "b2", "203.0.113.6"), okRes)
+			e.expect(e.auto("u", synapsev1.Action_ACTION_UNBAN, "203.0.113.5", 0), failedRes)
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.expect(ban(e, "b1", "203.0.113.5"), okRes)
+			if err := os.Rename(e.state, e.state+".away"); err != nil { // nothing can be written now
+				t.Fatal(err)
+			}
+			tc.before(e)
+			if err := e.eng.Close(); (err != nil) != tc.lost {
+				t.Errorf("err = %v, want one: %v", err, tc.lost)
+			}
+		})
+	}
+}
