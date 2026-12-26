@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,19 +31,19 @@ func init() {
 // atStep runs f when KillTempMalware gets to the step.
 func atStep(t *testing.T, name string, f func() error) {
 	t.Helper()
-	reached := false
+	var reached atomic.Bool
 	step = func(s string) {
 		if s != name {
 			return
 		}
-		reached = true
+		reached.Store(true)
 		if err := f(); err != nil {
 			t.Error(err)
 		}
 	}
 	t.Cleanup(func() {
 		step = func(string) {}
-		if !reached {
+		if !reached.Load() {
 			t.Errorf("KillTempMalware did not get to the step %q", name)
 		}
 	})
@@ -179,6 +180,7 @@ func TestKillTempMalwareRefusesAfterExec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitExe(t, cmd.Process.Pid, bin)
 	atStep(t, "verified", func() error {
 		if err := os.WriteFile(flag, nil, 0o600); err != nil {
 			return err

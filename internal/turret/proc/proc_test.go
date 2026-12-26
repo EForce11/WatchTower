@@ -85,7 +85,30 @@ func sleepAndExit() {
 
 func startE(t *testing.T, path string) (cmd *exec.Cmd, done chan error, err error) {
 	t.Helper()
-	return startRole(t, path, roleSleep, nil)
+	cmd, done, err = startRole(t, path, roleSleep, nil)
+	if err == nil {
+		waitExe(t, cmd.Process.Pid, path)
+	}
+	return cmd, done, err
+}
+
+// waitExe waits until a process that was started with path runs it: Start can
+// return while the child still has the executable of the test.
+func waitExe(t *testing.T, pid int, path string) {
+	t.Helper()
+	want, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		exe, err := os.Stat(procDir(pid) + "/exe")
+		if err == nil && os.SameFile(exe, want) {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("pid %d does not run %s: %v", pid, path, err)
+		}
+	}
 }
 
 func startRole(t *testing.T, path, role string, attr *syscall.SysProcAttr) (cmd *exec.Cmd, done chan error, err error) {
