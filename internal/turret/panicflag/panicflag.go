@@ -115,16 +115,20 @@ func (f *Flag) moved(st *syscall.Stat_t) bool {
 	return unix.Fstat(fd, &now) == nil && (now.Dev != st.Dev || now.Ino != st.Ino)
 }
 
-// Clear removes a marker that is from before started, a time of Now. A newer one
-// stays: it was meant for the caller.
+// Clear removes a marker unless it was written between started, a time of Now,
+// and now: that one was meant for the caller. A time that is still to come is from
+// an earlier boot, after which the file was not removed.
 func (f *Flag) Clear(started time.Duration) error {
 	unlock, err := lock(f.f) // so that what is removed is what was read
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if raised, err := f.Raised(); err != nil || !raised || written(f.f) > started {
+	if raised, err := f.Raised(); err != nil || !raised {
 		return err
+	}
+	if at := written(f.f); at > started && at <= Now() {
+		return nil
 	}
 	if err := f.f.Truncate(0); err != nil {
 		return fmt.Errorf("panic-flush marker: remove: %w", err)
