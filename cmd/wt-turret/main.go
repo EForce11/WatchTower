@@ -289,13 +289,14 @@ type movedState struct {
 // is locked out gets in again. So the marker has a time limit. If it comes about
 // later, in the moment before this process ends, a running daemon heeds it.
 func markAndFlush() (markErr, err error) {
+	path := panicMarker
 	call := bounded.NewShared("panic-flush marker", markerTimeout)
 	for range 3 {
-		_, markErr = bounded.Do(call, func() (struct{}, error) { return struct{}{}, panicflag.Set(panicMarker) })
+		_, markErr = bounded.Do(call, func() (struct{}, error) { return struct{}{}, panicflag.Set(path) })
 		if err = flush(); err != nil || markErr != nil {
 			return markErr, err
 		}
-		ok, err := bounded.Do(call, func() (bool, error) { return panicflag.Present(panicMarker) })
+		ok, err := bounded.Do(call, func() (bool, error) { return panicflag.Present(path) })
 		if ok {
 			return nil, nil
 		}
@@ -397,31 +398,43 @@ func openRuntimeDirs(socketPath string, gid int) (*panicflag.Flag, error) {
 // it: only its owner may read it, because whoever can do that can keep it locked
 // (docs/architecture.md §3.4). The group may pass through to the socket.
 func prepareRuntimeDir(dir string, gid int) error {
-	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	fd, err := unix.Open(dir, flags, 0)
-	if errors.Is(err, unix.ENOENT) { // only then: Mkdir needs the lock of the directory above
+	open := func(how int) (int, error) {
+		return unix.Open(dir, how|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	}
+	// If all is well, nothing here needs the lock of a directory. Creating one needs
+	// that of the directory above, changing it its own, and on btrfs even opening it
+	// for reading does.
+	fd, err := open(unix.O_PATH)
+	if errors.Is(err, unix.ENOENT) {
 		if err := os.Mkdir(dir, 0o710); err != nil && !errors.Is(err, os.ErrExist) { //nolint:gosec // see above
 			return err
 		}
-		fd, err = unix.Open(dir, flags, 0)
+		fd, err = open(unix.O_PATH)
 	}
 	if err != nil {
 		return fmt.Errorf("open %s: %w", dir, err)
 	}
-	defer unix.Close(fd)
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	err = unix.Fstat(fd, &st)
+	_ = unix.Close(fd)
+	if err != nil {
 		return err
 	}
-	if os.Geteuid() == 0 && (st.Uid != 0 || int(st.Gid) != gid) {
+	owner := os.Geteuid() == 0 && (st.Uid != 0 || int(st.Gid) != gid)
+	if !owner && st.Mode&0o7777 == 0o710 {
+		return nil
+	}
+	if fd, err = open(unix.O_RDONLY); err != nil {
+		return fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer unix.Close(fd)
+	if owner {
 		if err := unix.Fchown(fd, 0, gid); err != nil {
 			return fmt.Errorf("chown %s: %w", dir, err)
 		}
 	}
-	if st.Mode&0o7777 != 0o710 {
-		if err := unix.Fchmod(fd, 0o710); err != nil {
-			return fmt.Errorf("chmod %s: %w", dir, err)
-		}
+	if err := unix.Fchmod(fd, 0o710); err != nil {
+		return fmt.Errorf("chmod %s: %w", dir, err)
 	}
 	return nil
 }
@@ -516,7 +529,7 @@ func serve(args []string, stderr io.Writer) int {
 	// it ends, nothing keeps the next start from working. The limit counts for each.
 	start := bounded.NewShared("start", startTimeout)
 	cfg, err := bounded.Do(start, func() (config.Config, error) {
-		time.Now().Local().Zone() // reads /etc/localtime, which the first log entry would do
+		_ = time.Now().Local().String() // reads /etc/localtime, which the first log entry would do
 		return config.Load(*cfgPath)
 	})
 	if err != nil {

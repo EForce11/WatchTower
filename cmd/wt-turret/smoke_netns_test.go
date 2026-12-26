@@ -51,10 +51,7 @@ func TestServeSmoke(t *testing.T) {
 	dir := t.TempDir()
 	stubMarker(t)
 	removeTableAfter(t)
-	bin := filepath.Join(dir, "wt-turret")
-	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin := buildDaemon(t)
 	cfgPath, sock, key := writeServeConfig(t, dir)
 	base, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -126,10 +123,7 @@ func TestServeSmoke(t *testing.T) {
 func TestPanicFlushWhileDaemonStarts(t *testing.T) {
 	dir := t.TempDir()
 	stubMarker(t)
-	bin := filepath.Join(dir, "wt-turret")
-	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin := buildDaemon(t)
 	cfgPath, sock, _ := writeServeConfig(t, dir)
 	removeTableAfter(t)
 	for i := range 40 {
@@ -158,6 +152,16 @@ func TestPanicFlushWhileDaemonStarts(t *testing.T) {
 			t.Fatalf("panic-flush %v after the start: serve ended with %v\n%s", delay, err, logs.String())
 		}
 	}
+}
+
+// buildDaemon returns the real binary, which uses the panicMarker of the test.
+func buildDaemon(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "wt-turret")
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return bin
 }
 
 // removeTableAfter deletes the table at the end of the test. The daemon leaves it
