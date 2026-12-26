@@ -96,3 +96,16 @@ func TestLogOfCutOffRequestIsShort(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// Requests that were answered are no longer on record.
+func TestAnsweredRequestIsForgotten(t *testing.T) {
+	s := start(t, []int{os.Getuid()})
+	if _, err := roundTrip(t, dial(t, s.path), "a"); err != nil {
+		t.Fatal(err)
+	}
+	s.s.mu.Lock()
+	defer s.s.mu.Unlock()
+	if len(s.s.busy) != 0 {
+		t.Errorf("%d requests on record", len(s.s.busy))
+	}
+}
