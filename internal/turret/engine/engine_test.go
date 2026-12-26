@@ -52,21 +52,22 @@ type killCall struct {
 }
 
 type env struct {
-	t       *testing.T
-	clk     *clock
-	fw      *nft.Fake
-	eng     *Engine
-	deps    Deps
-	autoKey ed25519.PrivateKey
-	admKey  ed25519.PrivateKey
-	autoPub ed25519.PublicKey
-	admPub  ed25519.PublicKey
-	kills   []killCall
-	temps   []int
-	killErr error
-	mu      sync.Mutex
-	state   string
-	replayP string
+	t        *testing.T
+	clk      *clock
+	fw       *nft.Fake
+	eng      *Engine
+	deps     Deps
+	autoKey  ed25519.PrivateKey
+	admKey   ed25519.PrivateKey
+	autoPub  ed25519.PublicKey
+	admPub   ed25519.PublicKey
+	kills    []killCall
+	temps    []int
+	killErr  error
+	killNote string
+	mu       sync.Mutex
+	state    string
+	replayP  string
 }
 
 func pemOf(t *testing.T, pub ed25519.PublicKey) []byte {
@@ -140,11 +141,11 @@ func newEnv(t *testing.T) *env {
 			e.kills = append(e.kills, killCall{pid, exe, start})
 			return e.killErr
 		},
-		KillTemp: func(pid int, _ *ioc.Set) (string, error) {
+		KillTemp: func(pid int, _ *ioc.Set) (exe, note string, err error) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.temps = append(e.temps, pid)
-			return "/tmp/x", e.killErr
+			return "/tmp/x", e.killNote, e.killErr
 		},
 		Now: e.clk.Now,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -352,6 +353,30 @@ func TestKillTempMalware(t *testing.T) {
 	e.deps.IOC = func() (*ioc.Set, error) { return nil, errors.New("no bundle") }
 	e.start()
 	e.expect(e.auto("k2", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), failedRes)
+}
+
+// The mode of the file is left alone in some cases; the answer must say so.
+func TestKillTempMalwareNote(t *testing.T) {
+	e := newEnv(t)
+	e.killNote = "it has 2 hard links"
+	r := e.expect(e.auto("k", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), okRes)
+	if want := "killed pid 888 (/tmp/x); the mode of the file was not changed: it has 2 hard links"; r.GetDetail() != want {
+		t.Fatalf("detail = %q, want %q", r.GetDetail(), want)
+	}
+}
+
+// A path is any bytes, but a protobuf string must be valid UTF-8: the answer to
+// a kill would be lost.
+func TestAnswerWithInvalidUTF8(t *testing.T) {
+	e := newEnv(t)
+	e.killErr = errors.New("open /tmp/\xff")
+	r := e.expect(e.auto("k", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0), failedRes)
+	if _, err := proto.Marshal(r); err != nil {
+		t.Fatal(err)
+	}
+	if want := "kill: open /tmp/\uFFFD"; r.GetDetail() != want {
+		t.Fatalf("detail = %q, want %q", r.GetDetail(), want)
+	}
 }
 
 func TestIsolateNotImplemented(t *testing.T) {

@@ -132,7 +132,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 1. **Pure Go, static binaries.** `CGO_ENABLED=0` for every shipped binary. (eBPF programs are compiled to BPF bytecode at build time with `bpf2go` and embedded; the loader is pure Go `cilium/ebpf`. This needs `clang` on the build machine only. Likewise, the Web Console is built with Node.js in CI/release and embedded as static files; no Node.js runs in production.)
 2. **Single data store.** PostgreSQL 14+ with TimescaleDB on Core. No Redis, no message brokers.
 3. **Bounded self-inflicted risk.** Every automated action is reversible and has a TTL. Self-preservation rules (§3.4.1) cannot be overridden by any command, signed or not. A single command removes every WatchTower firewall rule (`wt-turret panic-flush`).
-4. **No agent modifies system files.** Sentry is read-only. Turret's only filesystem write outside its own state directory is `chmod 0600` on a verified malware binary inside a temp directory.
+4. **No agent modifies system files.** Sentry is read-only. Turret's only filesystem write outside its own state directory is `chmod 0600` on a verified malware binary inside a temp directory (§3.4.1), done through an open file and never by path.
 5. **Deterministic authority.** Only the deterministic Policy Engine decides what may happen. The LLM (if enabled) explains and recommends from an allow-list; its "confidence" never gates an action.
 6. **Least privilege per process.** The component that parses attacker-controlled input (Sentry) has the least privilege. The component with privilege (Turret) has no network listener and parses only signed or locally-authenticated messages.
 
@@ -442,6 +442,8 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 **Privileges:** root (or `CAP_NET_ADMIN` + `CAP_KILL` + `CAP_SYS_PTRACE` (to read `/proc/<pid>/exe` of other users) + `CAP_DAC_READ_SEARCH` + `CAP_FOWNER`).
 **Socket:** `/run/watchtower/turret.sock`, `0660 root:watchtower`. Peer UID verified with `SO_PEERCRED`. **No network listeners.**
 **Runtime directory:** `/run/watchtower` must belong to root, because the `panic-flush` marker (§3.4.2) is in it: whoever can write there could remove the marker, or put anything in its place. A future service unit must therefore not create it for another user, for example with `RuntimeDirectory=watchtower` together with `User=watchtower` in the unit of Sentry.
+**State directory:** `/var/lib/watchtower` must belong to root and be writable only for root. `bans.json` and the replay record are in its subdirectory `turret`, so whoever can write to `/var/lib/watchtower` could replace that subdirectory. With a new `bans.json` or replay record they could lift bans at the next start or make old commands valid again. The installer must create it that way, and Sentry needs a directory of its own elsewhere.
+**Mount namespace:** Turret must see the `/tmp`, `/var/tmp` and `/dev/shm` of the host. Its service unit must therefore not set `PrivateTmp=`, or `KILL_TEMP_MALWARE` refuses everything.
 **Design goal:** small, boring, heavily tested. Turret parses one message type, `SignedCommand` (cryptographically authenticated). Apart from the kernel Flood Guard (§3.4.3), Turret never acts without a valid signed command.
 
 > **Phase 1 scope note:** `ISOLATE_HOST` / `RELEASE_HOST` and the WebAuthn signature scheme are deferred to a later phase. Phase 1 Turret verifies Ed25519 signatures only and answers the isolation actions with `FAILED` ("not implemented").
@@ -467,7 +469,12 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
      - Its executable has a protected name under a fixed system prefix (`/usr/bin/`, `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/bin/`, `/sbin/`, `/opt/watchtower/`).
      - Its real uid is 0 as Turret sees it. For `wt-sentry` and `wt-core` a uid in `allowed_uids` will do as well. Anybody can start the installed programs and make them run other code, for example with `LD_PRELOAD` or a debugger.
      - Its executable is the installed one: the same file (device and inode) that Turret finds at that path, or the process is in the mount namespace of Turret or PID 1. The path alone proves nothing, because in a mount namespace of their own, users can put anything at it. The second case is for a program that an upgrade has replaced and that still runs. A program that has its own mount namespace, like a hardened systemd unit, is not immune between the upgrade and its restart.
-3. **`KILL_TEMP_MALWARE` re-verification:** Turret reads `/proc/<pid>/exe` itself, `filepath.Clean` + `EvalSymlinks`, requires a prefix of `/tmp/`, `/var/tmp/` or `/dev/shm/`, computes SHA-256 itself and requires it to be in the **Core-signed** IOC bundle on disk. Any hash in the command is ignored. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
+3. **`KILL_TEMP_MALWARE` re-verification:** Turret decides from what it finds itself; any hash in the command is ignored. In this order:
+   - It opens `/proc/<pid>/exe`. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
+   - The path of the executable must be inside `/tmp/`, `/var/tmp/` or `/dev/shm/`. If one of these is itself a symbolic link on the host, the directory behind it counts.
+   - The path comes from the mount namespace of the process, where any user can bind-mount a system program at `/tmp/x`. So Turret opens the same path in its own view, without following symbolic links or mounts below the temp directory, and it must be the same file (device and inode) as the running one. Otherwise the answer is `REFUSED_SAFETY`, and nothing is killed or changed. This also refuses a process with a private `/tmp` (§9).
+   - Turret computes the SHA-256 of that open file, which may have at most 512 MiB (else `FAILED`), and requires it to be in the **Core-signed** IOC bundle on disk.
+   - Just before the signal, the process must still be the same and still run that file.
 
 #### 3.4.2 Enforcement (`internal/turret/nft`)
 
@@ -586,7 +593,7 @@ The one automatic local response. It exists because waiting for Core during a fl
 - PID 1, kernel threads and the running Turret itself are always immune. Kernel threads are recognized by a flag that the kernel sets (`PF_KTHREAD`), not by a missing executable: a process whose first thread has ended has none either.
 - `wt-turret`, `wt-core`, `wt-sentry`, the `sshd` that listens (its parent is PID 1), `wg` and `wireguard-go` are immune under the conditions in §3.4.1. `wg-quick` is normally a shell script, so its process is the shell and is not recognized.
 - If Turret cannot inspect a process or tell whether it is immune, it does not kill it and answers `FAILED` with the reason.
-- `KILL_TEMP_MALWARE` additionally sets the binary to `0600` (no execute) for forensics; it is not deleted.
+- `KILL_TEMP_MALWARE` additionally sets the binary to `0600` (no execute) for forensics; it is not deleted. It does so only if the file has a single hard link and its path was still there just before the signal. Where `fs.protected_hardlinks` is off, users can link a system program into `/tmp`, and the mode belongs to the file, not to the link. In that case the process is killed, the mode stays, and the answer says why.
 
 #### 3.4.5 Host Isolation (`ISOLATE_HOST`)
 
@@ -603,6 +610,8 @@ Turret checks what it can actually do itself, at startup and on demand. It does 
 | nf_tables usable, with permission | create a probe table without hooks, then delete it; each step must be accepted by the kernel | **observe-only**: no table is installed; every network action returns `FAILED "enforcement unavailable: <reason>"` |
 | Flood Guard expressions (dynamic set, `limit`, `ct state`, `ct status`, `ct direction`, `ct count`) | install the probe table with one rule of each kind | Flood Guard forced to `off`, with the reason; the per-source rate limit rules are not installed and `RATE_LIMIT` returns `FAILED "rate limiting unavailable: <reason>"`; bans still work, and stored rate limits are kept for a later start |
 | `pidfd_open` / `pidfd_send_signal` (Linux ≥ 5.3) | `pidfd_open(getpid())` | `KILL_PROCESS` / `KILL_TEMP_MALWARE` return `REFUSED_SAFETY "unsupported on this kernel"`. There is no fallback to `kill(2)`, because that would reintroduce PID reuse. |
+
+`KILL_TEMP_MALWARE` opens the executable with `openat2` (Linux ≥ 5.6). Without it, Turret opens the path one component at a time with `O_NOFOLLOW` and compares the mount number after each step, which is as strict. So this is not a degraded mode, and `doctor` has no check for it.
 
 The result is logged at startup and printed by `wt-turret doctor`, which runs every check and exits `0` (full), `1` (degraded) or `2` (cannot run). If a Turret listens on the default socket while its table is missing or the `panic-flush` marker exists, `doctor` says so in an extra line; this does not change the exit code. From Phase 3 it is also reported to Core with the heartbeat. Turret never fails silently into a weaker mode: every degraded capability is named.
 
@@ -1317,6 +1326,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Tunnel endpoint:** the public address of the management tunnel's other end is not protected automatically, only the subnet inside the tunnel. A ban on it cuts the tunnel. Put it in `whitelist_file`. Automatic protection is planned with the tunnel setup (v0.8.0).
 - **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover. A start with a full disk works the same way: the recorded bans are enforced, and commands fail until there is room.
 - **A process can dodge `KILL_PROCESS` by its path:** the command names the executable's path, and Turret refuses when it does not match. A process that keeps renaming its own executable, or whose path is longer than the 4096 bytes that `/proc` can show, is therefore not killed. The answer says so (`REFUSED_SAFETY` or `FAILED`), and it has to be stopped by hand.
+- **`KILL_TEMP_MALWARE` does not reach private temp directories:** a process whose `/tmp` is not the host's (systemd `PrivateTmp=`, containers, a mount namespace that a user created), or whose executable is on a mount below a temp directory, is refused with `REFUSED_SAFETY`, because Turret cannot tell its file from a system file by the path. Malware can bring this about on purpose. An admin-signed `KILL_PROCESS` works. A later phase will design an automatic answer.
 - **Kernel rootkits** and eBPF-aware evasion.
 - **Tier C visibility** misses short-lived processes and cannot attribute other users' connections to processes; operators should be told this, which is why the tier is shown everywhere.
 - **Encrypted application traffic** is visible only through application logs; there is no TLS interception or packet capture.

@@ -80,17 +80,15 @@ func protectedName(i Info, serviceUIDs []int) bool {
 // the mount namespace of Turret or PID 1. The latter is for a program that an
 // upgrade has replaced: its file is no longer at the path.
 func installed(i Info, exe *os.File) (bool, error) {
-	var runs, here unix.Stat_t
-	if err := unix.Fstat(int(exe.Fd()), &runs); err != nil { //nolint:gosec // fd fits int
-		return false, fmt.Errorf("stat the executable: %w", err)
-	}
-	switch err := unix.Stat(i.Exe, &here); {
+	switch here, err := openPath(i.Exe); {
 	case err == nil:
-		if runs.Dev == here.Dev && runs.Ino == here.Ino {
-			return true, nil
+		same, err := sameFile(exe, here)
+		_ = here.Close()
+		if err != nil || same {
+			return same, err
 		}
 	case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR):
-		return false, fmt.Errorf("stat %s: %w", i.Exe, err)
+		return false, err
 	}
 	mounts, err := os.Readlink(i.dir + "/ns/mnt")
 	if err != nil {
