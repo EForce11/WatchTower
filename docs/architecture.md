@@ -473,7 +473,7 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
    - It opens `/proc/<pid>/exe`. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
    - The path of the executable must be inside `/tmp/`, `/var/tmp/` or `/dev/shm/`. If one of these is itself a symbolic link on the host, the directory behind it counts.
    - The path comes from the mount namespace of the process, where any user can bind-mount a system program at `/tmp/x`. So Turret opens the same path in its own view, without following symbolic links or mounts below the temp directory, and it must be the same file (device and inode) as the running one. Otherwise the answer is `REFUSED_SAFETY`, and nothing is killed or changed. This also refuses a process with a private `/tmp` (§9).
-   - Turret computes the SHA-256 of that open file, which may have at most 512 MiB (else `FAILED`), and requires it to be in the **Core-signed** IOC bundle on disk. It never reads more than that, even if the file grows meanwhile, and it does not wait for another process that has a lease on the file (`FAILED`).
+   - Turret computes the SHA-256 of that open file, which may have at most 512 MiB (else `FAILED`), and requires it to be in the **Core-signed** IOC bundle on disk. It stops reading just beyond that limit, even if the file grows meanwhile, and it does not wait for another process that has a lease on the file (`FAILED`).
    - Just before the signal, the process must still be the same and still run that file.
 
 #### 3.4.2 Enforcement (`internal/turret/nft`)
@@ -1112,7 +1112,7 @@ message WebAuthnAssertion {
 
 Turret verification order: (1) `key_id` known and allowed for this action (§3.4.1 table); (2) signature over `payload` bytes; (3) parse payload; (4) `agent_id` matches; (5) `now` within `[issued_at − 30 s, expires_at]`; (6) `command_id` not in the seen-ID cache (kept until `expires_at`, persisted across restarts); (7) Safety Layer. Every refusal is reported back to Core and audited.
 
-The checks of the Safety Layer that need only the command and the protected set run before the replay record is written, so a command they refuse does not burn its `command_id` and may be retried within its lifetime. This is intentional: a refusal has no side effect. The checks of the process itself (immunity, identity, path, hash; §3.4.1, §3.4.4) run after that record. A kill that they refuse has used its `command_id`, although the answer is `REFUSED_SAFETY` too: another attempt needs a new command.
+The checks of the Safety Layer run before the replay record is written, except those that look at the target process. So a command they refuse does not burn its `command_id` and may be retried within its lifetime. This is intentional: a refusal has no side effect. The checks of the process (immunity, identity, path, hash; §3.4.1, §3.4.4) run after that record. A kill that they refuse has used its `command_id`, although the answer is `REFUSED_SAFETY` too: another attempt needs a new command.
 
 Because Sentry only forwards `SignedCommand` bytes, a compromised Sentry can drop or delay commands but cannot alter or forge them.
 
