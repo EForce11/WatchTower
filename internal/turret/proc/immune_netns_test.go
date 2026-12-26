@@ -5,6 +5,7 @@ package proc
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -218,6 +219,42 @@ func TestRootProgramsAreImmune(t *testing.T) {
 		}
 		p.mustLive(t)
 	}
+}
+
+// Every user can make looks into the kernel's cache of names fail by chance. A
+// protected program with a mount namespace of its own must not be killed for that.
+func TestChanceDoesNotEndImmunity(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	p := startInstalled(t, "sshd", &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS})
+	for _, percent := range []int{90, 97} {
+		withOpenat2(t, func(dir int, path string, how *unix.OpenHow) (int, error) {
+			if rand.IntN(100) < percent {
+				return -1, unix.EAGAIN
+			}
+			return unix.Openat2(dir, path, how)
+		})
+		for range 50 {
+			p.mustLive(t)
+			if t.Failed() {
+				return
+			}
+		}
+	}
+	withOpenat2(t, func(int, string, *unix.OpenHow) (int, error) { return -1, unix.EAGAIN })
+	if err := killProcess(p.pid, p.path, p.start, nil); !errors.Is(err, unix.EAGAIN) {
+		t.Errorf("Kill without any answer: %v", err)
+	}
+	assertAlive(t, p.done)
+}
+
+// A path that this host does not have protects nobody.
+func TestPathOnlyInContainerIsNotImmune(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	startHidden(t, "sshd", &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}).mustDie(t)
 }
 
 // Root in a container has uid 0 too, but its programs are other files.

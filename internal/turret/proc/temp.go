@@ -69,7 +69,7 @@ func findTemp(path string, tempDirs []string) (*os.File, error) {
 		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
 			reason = "this host has no file at %q"
 		case errors.Is(err, unix.EAGAIN):
-			reason = "no file that runs is at %q on this host, or there is a mount below the temp directory"
+			reason = "no file that runs is at %q on this host, or there is a mount below the temp directory, or mounts are changing all the time"
 		case errors.Is(err, unix.ELOOP):
 			reason = "there is a symbolic link in %q"
 		case errors.Is(err, unix.EXDEV):
@@ -117,8 +117,9 @@ func openIn(dir, path string) (*os.File, error) {
 // that another process keeps locked, and looking there would hang. But the kernel
 // has the path of a running file in its cache, whatever the file system and
 // however little memory there is: the process holds on to the file and to all
-// directories above it. So looking there is enough, and EAGAIN means that the
-// file which runs is not at this path, or behind a mount.
+// directories above it. So looking there is enough. EAGAIN means that the file
+// which runs is not at this path, or behind a mount, or that others changed mounts
+// at each look. Nothing is killed then.
 func openBeneath(dir *os.File, rest string) (*os.File, error) {
 	const resolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV
 	at := int(dir.Fd()) //nolint:gosec // fd fits int
