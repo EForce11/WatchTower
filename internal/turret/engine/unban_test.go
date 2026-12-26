@@ -132,6 +132,22 @@ func (f *tightFirewall) Unenforced() (n int, reason error) {
 }
 func (f *tightFirewall) OnExpiry(fn func(error)) { f.onExpiry = fn }
 
+// A ban that leaves others without room is known right away, not only when the
+// next expiry looks.
+func TestBanReportsUnenforcedBans(t *testing.T) {
+	e := newEnv(t)
+	e.fw.LeaveOut([]nft.Entry{{Kind: nft.KindBan, Prefix: pfx("203.0.113.9/32"), Deadline: e.clk.Now().Add(time.Hour)}})
+	res := e.expect(e.auto("b1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60), okRes)
+	if !strings.Contains(res.GetDetail(), "1 recorded ban(s) are not enforced now") {
+		t.Errorf("detail = %q", res.GetDetail())
+	}
+	e.eng.mu.Lock()
+	defer e.eng.mu.Unlock()
+	if e.eng.syncErr == "" || e.eng.retry == nil {
+		t.Error("no sync is due")
+	}
+}
+
 // keptTable restarts on the merged kernel state of two bans, .4 and .5, with
 // room for only one of them.
 func (e *env) keptTable() *tightFirewall {

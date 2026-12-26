@@ -154,6 +154,15 @@ func (rs recordSet) add(sp span, deadline time.Time) {
 	rs[sp] = deadline
 }
 
+// without returns the records that are not in out.
+func (rs recordSet) without(out recordSet) recordSet {
+	rest := maps.Clone(rs)
+	for sp := range out {
+		delete(rest, sp)
+	}
+	return rest
+}
+
 func (rs recordSet) prune(now time.Time) {
 	maps.DeleteFunc(rs, func(_ span, deadline time.Time) bool { return !live(deadline, now) })
 }

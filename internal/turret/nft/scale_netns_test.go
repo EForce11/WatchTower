@@ -671,3 +671,40 @@ func TestRebuildLogsComparisonError(t *testing.T) {
 		t.Fatalf("log = %s", logs.String())
 	}
 }
+
+// A longer deadline for a ban under a wider one takes more ranges. If they do
+// not fit, no ban that is enforced may give way.
+func TestExtendingABanPushesNoOtherOut(t *testing.T) {
+	fw := ensured(t)
+	SetHooks(Hooks{Limit: 124 + 2*52}) // two ranges
+	t.Cleanup(func() { SetHooks(Hooks{}) })
+	wide, inner, single := mp("203.0.0.0/16"), mp("203.0.113.0/30"), mp("203.0.113.1/32")
+	if err := fw.Replace([]Entry{
+		{Kind: KindBan, Prefix: wide, Deadline: time.Now().Add(2 * time.Hour)},
+		{Kind: KindBan, Prefix: inner, Deadline: time.Now().Add(time.Hour)},
+		{Kind: KindBan, Prefix: single, Deadline: time.Now().Add(90 * time.Minute)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := setElems(t, "ban4")
+	if err := fw.Add(KindBan, inner, 24*time.Hour); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Add = %v, want ErrTooLarge", err)
+	}
+	if after := setElems(t, "ban4"); len(after) != len(before) || !bytes.Equal(after[0].Key, before[0].Key) {
+		t.Errorf("the kernel held %v, now %v", before, after)
+	}
+	if n := unenforced(fw); n != 0 {
+		t.Errorf("%d bans are not enforced", n)
+	}
+	// Refused means that nothing is recorded either.
+	SetHooks(Hooks{})
+	if err := fw.Remove(wide); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(setElems(t, "ban4")); n != 6 { // the single address and what is on both sides of it
+		t.Fatalf("%d elements without the wide ban, want 6", n)
+	}
+	if err := fw.Add(KindBan, inner, 24*time.Hour); err != nil { // there is room now
+		t.Fatal(err)
+	}
+}

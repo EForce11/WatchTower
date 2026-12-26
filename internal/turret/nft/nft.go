@@ -709,34 +709,58 @@ func (f *nftFW) ensureLoaded(c *nftables.Conn) (*nftables.Table, error) {
 // unchanged. ErrOutcomeUnknown drops all records: they are read from the kernel
 // before the next change.
 func (f *nftFW) rewrite(c *nftables.Conn, t *nftables.Table, names ...string) (done []string, err error) {
-	limit, err := sendLimit()
+	r, err := f.render(c, t, names...)
 	if err != nil {
 		return nil, err
 	}
-	now, ahead := f.clock()
-	parts := make([]setContent, 0, len(names))
-	total := 0
+	return f.writeAll(c, r)
+}
+
+// rendered is the new content of sets, with the time it was computed at.
+type rendered struct {
+	parts []setContent
+	now   time.Time
+	ahead time.Duration // see clock
+	limit int           // bytes that fit into a transaction
+}
+
+// render is the part of rewrite that changes nothing yet.
+func (f *nftFW) render(c *nftables.Conn, t *nftables.Table, names ...string) (r rendered, err error) {
+	if r.limit, err = sendLimit(); err != nil {
+		return r, err
+	}
+	r.now, r.ahead = f.clock()
 	for _, name := range names {
 		p := setContent{name: name}
 		if p.set, err = f.set(c, t, name); err != nil {
-			return nil, err
+			return r, err
 		}
-		p.elems, p.left, p.size = f.fitting(recordSpec(name), now, limit)
-		total += p.size
-		parts = append(parts, p)
+		p.elems, p.left, p.size = f.fitting(recordSpec(name), r.now, r.limit)
+		r.parts = append(r.parts, p)
 	}
-	if total <= limit {
-		err = f.write(c, now, ahead, parts...)
+	return r, nil
+}
+
+// writeAll is the other part, see rewrite.
+func (f *nftFW) writeAll(c *nftables.Conn, r rendered) (done []string, err error) {
+	total := 0
+	names := make([]string, 0, len(r.parts))
+	for _, p := range r.parts {
+		total += p.size
+		names = append(names, p.name)
+	}
+	if total <= r.limit {
+		err = f.write(c, r.now, r.ahead, r.parts...)
 		if err == nil {
 			return names, nil
 		}
-		if len(parts) == 1 || !errors.Is(err, ErrTooLarge) {
+		if len(r.parts) == 1 || !errors.Is(err, ErrTooLarge) {
 			return nil, err
 		}
 	}
 	err = nil
-	for _, p := range parts {
-		werr := f.write(c, now, ahead, p)
+	for _, p := range r.parts {
+		werr := f.write(c, r.now, r.ahead, p)
 		switch {
 		case werr == nil:
 			done = append(done, p.name)
@@ -910,11 +934,7 @@ func (f *nftFW) leftOutReason() error {
 
 // enforced returns what the kernel blocks through a set.
 func (f *nftFW) enforced(name string, now time.Time) []segment {
-	in := maps.Clone(f.recs[name])
-	for sp := range f.left[name] {
-		delete(in, sp)
-	}
-	return in.segments(now)
+	return f.recs[name].without(f.left[name]).segments(now)
 }
 
 // notBlocked returns the wanted records that are left out already, or cover
@@ -1017,24 +1037,49 @@ func (f *nftFW) Add(k Kind, p netip.Prefix, ttl time.Duration) error {
 		undo()
 		return err
 	}
-	if _, err := f.rewrite(c, t, name); err != nil {
+	r, err := f.render(c, t, name)
+	if err != nil {
 		undo()
 		return err
 	}
-	if now := f.now(); len(f.left[name]) > 0 && !covered(f.enforced(name, now), sp, rs[sp]) {
-		// Only a prefix that was recorded before can be left out: a new one had
-		// to have room.
-		left, wasLeft = f.left[name], true
+	if out := r.parts[0].left; len(out) > 0 {
+		// Only a prefix that was recorded before gets here: a new one had to have
+		// room for everything.
+		will := rs.without(out).segments(r.now)
+		longer := rs[sp]
 		undo()
-		return fmt.Errorf("%w: %s is recorded, but there is no room to enforce it", ErrTooLarge, np)
+		if !covered(will, sp, longer) {
+			return fmt.Errorf("%w: %s is recorded, but there is no room to enforce it for that long", ErrTooLarge, np)
+		}
+		if n := f.pushedOut(name, will, r.now); n > 0 {
+			return fmt.Errorf("%w: %s would last longer, but %d other bans or rate limits would end early", ErrTooLarge, np, n)
+		}
+		rs.add(sp, deadline)
+		delete(left, sp)
+	}
+	if _, err := f.writeAll(c, r); err != nil {
+		undo()
+		return err
 	}
 	return nil
+}
+
+// pushedOut counts the entries of a set that are enforced now, but would not be
+// for as long, or at all, if the kernel held only will.
+func (f *nftFW) pushedOut(name string, will []segment, now time.Time) (n int) {
+	is := f.enforced(name, now)
+	for sp, deadline := range f.recs[name] {
+		if live(deadline, now) && covered(is, sp, deadline) && !covered(will, sp, deadline) {
+			n++
+		}
+	}
+	return n
 }
 
 // hasRoom returns an error unless the records of the set, and whatever is left
 // of them after any removal or expiry, fit into one transaction. The record sp
 // was just added, or changed from the deadline old if had is set. A change that
-// needs no more room than before is always accepted.
+// needs no more room than before gets no error.
 func (f *nftFW) hasRoom(name string, sp span, old time.Time, had bool) error {
 	limit, err := sendLimit()
 	if err != nil {
