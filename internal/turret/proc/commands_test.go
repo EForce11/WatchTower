@@ -132,7 +132,7 @@ func newTurret(t *testing.T, allowed []int, malware ...[32]byte) *turret {
 	ok := capability.Check{Status: capability.StatusOK}
 	tr.eng, err = engine.New(engine.Deps{
 		Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, Log: log, FW: nft.NewFakeAt(time.Now),
-		Caps:  capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok},
+		Caps:  capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok, Procfs: ok},
 		Panic: marker,
 	})
 	if err != nil {

@@ -7,6 +7,26 @@ import (
 	"testing"
 )
 
+// Before Linux 5.8 a new instance is /proc again.
+func TestNotShared(t *testing.T) {
+	proc, err := os.Open("/proc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := notShared(int(proc.Fd())); err == nil {
+		t.Error("/proc counts as private")
+	}
+	if err := notShared(int(other.Fd())); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestReads(t *testing.T) {
 	pid := strconv.Itoa(os.Getpid())
 	want, err := os.Executable()

@@ -20,45 +20,61 @@ func TestRunMapsChecks(t *testing.T) {
 	}{
 		{
 			name: "all pass",
-			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass},
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass},
 			want: Report{
 				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
 				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
 				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
 				Isolation:  Check{Name: "thread_isolation", Status: StatusOK},
+				Procfs:     Check{Name: "private_procfs", Status: StatusOK},
 			},
 			lvl: StatusOK,
 		},
 		{
 			name: "flood fails",
-			p:    Prober{NFT: pass, Flood: fail("no connlimit"), Pidfd: pass, Isolation: pass},
+			p:    Prober{NFT: pass, Flood: fail("no connlimit"), Pidfd: pass, Isolation: pass, Procfs: pass},
 			want: Report{
 				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
 				FloodExprs: Check{Name: "flood_exprs", Status: StatusDegraded, Reason: "no connlimit"},
 				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
 				Isolation:  Check{Name: "thread_isolation", Status: StatusOK},
+				Procfs:     Check{Name: "private_procfs", Status: StatusOK},
 			},
 			lvl: StatusDegraded,
 		},
 		{
 			name: "pidfd fails",
-			p:    Prober{NFT: pass, Flood: pass, Pidfd: fail("not implemented"), Isolation: pass},
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: fail("not implemented"), Isolation: pass, Procfs: pass},
 			want: Report{
 				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
 				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
 				Pidfd:      Check{Name: "pidfd", Status: StatusDegraded, Reason: "not implemented"},
 				Isolation:  Check{Name: "thread_isolation", Status: StatusOK},
+				Procfs:     Check{Name: "private_procfs", Status: StatusOK},
 			},
 			lvl: StatusDegraded,
 		},
 		{
 			name: "isolation fails",
-			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: fail("not permitted")},
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: fail("not permitted"), Procfs: pass},
 			want: Report{
 				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
 				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
 				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
 				Isolation:  Check{Name: "thread_isolation", Status: StatusDegraded, Reason: "not permitted"},
+				Procfs:     Check{Name: "private_procfs", Status: StatusOK},
+			},
+			lvl: StatusDegraded,
+		},
+		{
+			name: "no procfs of its own",
+			p:    Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: fail("not permitted")},
+			want: Report{
+				NFTables:   Check{Name: "nf_tables", Status: StatusOK},
+				FloodExprs: Check{Name: "flood_exprs", Status: StatusOK},
+				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
+				Isolation:  Check{Name: "thread_isolation", Status: StatusOK},
+				Procfs:     Check{Name: "private_procfs", Status: StatusDegraded, Reason: "not permitted"},
 			},
 			lvl: StatusDegraded,
 		},
@@ -67,13 +83,14 @@ func TestRunMapsChecks(t *testing.T) {
 			p: Prober{
 				NFT:   fail("no permission"),
 				Flood: func() error { t.Error("flood probe ran without nf_tables"); return nil },
-				Pidfd: pass, Isolation: pass,
+				Pidfd: pass, Isolation: pass, Procfs: pass,
 			},
 			want: Report{
 				NFTables:   Check{Name: "nf_tables", Status: StatusUnavailable, Reason: "no permission"},
 				FloodExprs: Check{Name: "flood_exprs", Status: StatusDegraded, Reason: "not checked: nf_tables unavailable: no permission"},
 				Pidfd:      Check{Name: "pidfd", Status: StatusOK},
 				Isolation:  Check{Name: "thread_isolation", Status: StatusOK},
+				Procfs:     Check{Name: "private_procfs", Status: StatusOK},
 			},
 			lvl: StatusUnavailable,
 		},
@@ -100,7 +117,7 @@ func TestRunReasonIsOneLine(t *testing.T) {
 	r := Prober{
 		NFT:   pass,
 		Flood: func() error { return errors.Join(errors.New("first"), errors.New("second")) },
-		Pidfd: pass, Isolation: pass,
+		Pidfd: pass, Isolation: pass, Procfs: pass,
 	}.Run()
 	if r.FloodExprs.Reason != "first; second" {
 		t.Fatalf("reason = %q", r.FloodExprs.Reason)
