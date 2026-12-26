@@ -76,7 +76,7 @@ func realEngine(t *testing.T) (*engine.Engine, *nft.Fake, ed25519.PrivateKey) {
 	}
 	t.Cleanup(func() { _ = marker.Close() })
 	ok := capability.Check{Status: capability.StatusOK}
-	caps := capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok, Procfs: ok}
+	caps := capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok, Procfs: ok, KillRights: ok}
 	eng, err := engine.New(engine.Deps{Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, FW: fw, Caps: caps, Panic: marker})
 	if err != nil {
 		t.Fatal(err)

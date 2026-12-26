@@ -46,11 +46,12 @@ type Report struct {
 	NFTables, FloodExprs, Pidfd Check
 	Isolation                   Check // of the threads that can hang, see package bounded
 	Procfs                      Check // an instance of its own, see package procfs
+	KillRights                  Check // the privileges for processes of other users
 }
 
 // Checks returns the checks in display order.
 func (r Report) Checks() []Check { //nolint:gocritic // value receiver is the specified API
-	return []Check{r.NFTables, r.FloodExprs, r.Pidfd, r.Isolation, r.Procfs}
+	return []Check{r.NFTables, r.FloodExprs, r.Pidfd, r.Isolation, r.Procfs, r.KillRights}
 }
 
 // Complete reports whether every check has a result.
@@ -82,8 +83,9 @@ type Prober struct {
 	Flood func() error // only run when NFT succeeded
 	Pidfd func() error
 	// Isolation runs on a thread of its own, so nothing of the process changes.
-	Isolation func() error
-	Procfs    func() error
+	Isolation  func() error
+	Procfs     func() error
+	KillRights func() error
 }
 
 // DefaultProber returns the checks against the running kernel.
@@ -93,8 +95,9 @@ func DefaultProber() Prober {
 		Flood: func() error { return probeFlood(nil) },
 		Pidfd: probePidfd,
 
-		Isolation: probeIsolation,
-		Procfs:    probeProcfs,
+		Isolation:  probeIsolation,
+		Procfs:     probeProcfs,
+		KillRights: probeKillRights,
 	}
 }
 
@@ -104,8 +107,9 @@ func (p Prober) Run() Report {
 		NFTables: result("nf_tables", StatusUnavailable, p.NFT()),
 		Pidfd:    result("pidfd", StatusDegraded, p.Pidfd()),
 
-		Isolation: result("thread_isolation", StatusDegraded, p.Isolation()),
-		Procfs:    result("private_procfs", StatusDegraded, p.Procfs()),
+		Isolation:  result("thread_isolation", StatusDegraded, p.Isolation()),
+		Procfs:     result("private_procfs", StatusDegraded, p.Procfs()),
+		KillRights: result("kill_rights", StatusDegraded, p.KillRights()),
 	}
 	var floodErr error
 	if r.NFTables.OK() {
@@ -146,6 +150,35 @@ func probeProcfs() error {
 		return fmt.Errorf("kills work, but every user can make them hang until their time is over, and keep new default gateways from being noticed, by locking directories of /proc: %w", err)
 	}
 	return nil
+}
+
+func probeKillRights() error {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData // the second one is for capabilities from 32 on
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capget: %w", err)
+	}
+	return killRights(data[0].Effective)
+}
+
+// killRights names what is missing in the effective capabilities to kill processes
+// of other users.
+func killRights(effective uint32) error {
+	has := func(c int) bool { return effective&(1<<c) != 0 }
+	var missing []error
+	if !has(unix.CAP_KILL) {
+		missing = append(missing, errors.New("without CAP_KILL only processes of the own user can be killed"))
+	}
+	if !has(unix.CAP_SYS_PTRACE) {
+		missing = append(missing, errors.New("without CAP_SYS_PTRACE the program of a process of another user cannot be read, so the kill fails"))
+	}
+	if !has(unix.CAP_DAC_READ_SEARCH) && !has(unix.CAP_DAC_OVERRIDE) {
+		missing = append(missing, errors.New("without CAP_DAC_READ_SEARCH malware that others cannot read is not killed"))
+	}
+	if !has(unix.CAP_FOWNER) {
+		missing = append(missing, errors.New("without CAP_FOWNER the file of killed malware stays executable"))
+	}
+	return errors.Join(missing...)
 }
 
 func probeNFT(installed func()) error { return withProbeTable(nil, installed) }
