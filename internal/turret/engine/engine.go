@@ -3,7 +3,7 @@
 package engine
 
 import (
-	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,9 +20,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
+	"github.com/EForce11/WatchTower/internal/turret/fewlogs"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -34,30 +40,61 @@ const maxTTL = 100 * 365 * 24 * time.Hour
 
 const stateFile = "bans.json"
 
-// Deps are the engine's collaborators. Keys, Replay, Protected, Limiter and
-// FW are required; the rest default to the production implementations.
+// syncRetry is how often the engine tries to enforce all recorded bans while
+// the firewall does not hold them. A variable for tests.
+var syncRetry = time.Minute
+
+// Deps are the engine's collaborators. Keys, Replay, Protected and Caps are
+// required, and FW is too unless Caps says nf_tables is unavailable: then the
+// engine is observe-only and never uses FW. The rest default to the production
+// implementations.
 type Deps struct {
 	Cfg       config.Config
 	Keys      *verify.Keyring
 	Replay    *replay.Cache // opened with the same clock as Now
 	Protected *safety.Protected
-	Limiter   *safety.ReflexLimiter
 	FW        nft.Firewall
+	Caps      capability.Report
 	IOC       func() (*ioc.Set, error)
-	Kill      func(pid int, exe string, start uint64) error
-	KillTemp  func(pid int, s *ioc.Set) (string, error)
-	Now       func() time.Time
-	Log       *slog.Logger
+	// Kill and KillTemp call begin before they do anything, unless they refuse
+	// because of too many other kills, and return its error.
+	Kill     func(pid int, exe string, start uint64, begin func() error) error
+	KillTemp func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error)
+	Now      func() time.Time
+	Log      *slog.Logger
+	// Panic is where panic-flush leaves its marker. It is required with FW.
+	Panic *panicflag.Flag
 }
 
 // Engine handles Turret requests. It is safe for concurrent use.
 type Engine struct {
-	d    Deps
-	prot atomic.Pointer[safety.Protected]
+	d Deps
+	// Log entries that whoever may use the socket can cause as often as they want.
+	// None of these can use up the entries of another one.
+	unsigned *fewlogs.Logger // no valid signature
+	invalid  *fewlogs.Logger // signed, but not a valid command, or not any more
+	replays  *fewlogs.Logger
+	prot     atomic.Pointer[safety.Protected]
 
-	mu    sync.Mutex // guards store and orders limiter + firewall + persist
-	store *banStore
+	// closed is set by Close, with mu held.
+	closed atomic.Bool
 
+	mu         sync.Mutex // guards the fields below and orders firewall + persist
+	store      *banStore  // nil when observe-only
+	unsaved    bool       // the last save failed
+	retry      *time.Timer
+	retryEvery time.Duration
+	syncErr    string // why the firewall does not hold exactly the store; "" if it does
+	allowStale bool   // the firewall may not have the current allow list
+
+	// See checkTable.
+	tableDown      bool      // the table is not ours, and that was logged
+	tableFailed    time.Time // of the last check that did not end with our table in place
+	tableFailedLog time.Time // when that was last logged
+	panicLogged    bool      // that enforcement is off because of panic-flush
+	mustFlush      bool      // a table was put back during a panic-flush and is still there
+
+	iocCall  *bounded.Call
 	iocMu    sync.Mutex // guards the verified IOC set cache
 	iocSet   *ioc.Set
 	iocStamp fileStamp
@@ -84,34 +121,65 @@ func stampOf(path string) (fileStamp, bool) {
 
 // iocSetCached returns the verified IOC set, re-loading (and re-verifying)
 // only when the bundle file changed, so a flood of KILL_TEMP_MALWARE requests
-// cannot force a signature check per request.
+// cannot force a signature check per request. If the file system does not answer
+// in time, the last verified set counts.
 func (e *Engine) iocSetCached() (*ioc.Set, error) {
 	e.iocMu.Lock()
 	defer e.iocMu.Unlock()
-	st, ok := stampOf(e.d.Cfg.IOCBundlePath)
-	if ok && e.iocSet != nil && st == e.iocStamp {
-		return e.iocSet, nil
+	type loaded struct {
+		set   *ioc.Set
+		stamp fileStamp
+		known bool // the stamp
 	}
-	set, err := e.d.IOC()
+	have := loaded{e.iocSet, e.iocStamp, e.iocSet != nil}
+	l, err := bounded.Do(e.iocCall, func() (l loaded, err error) {
+		l.stamp, l.known = stampOf(e.d.Cfg.IOCBundlePath)
+		if l.known && have.known && l.stamp == have.stamp {
+			return have, nil
+		}
+		l.set, err = e.d.IOC()
+		return l, err
+	})
+	if errors.Is(err, bounded.ErrNoAnswer) && have.known {
+		e.d.Log.Warn("using the IOC bundle as it was last read", "err", err)
+		return have.set, nil
+	}
+	e.iocSet = nil
 	if err != nil {
-		e.iocSet = nil
 		return nil, err
 	}
-	if ok {
-		e.iocSet, e.iocStamp = set, st
-	} else {
-		e.iocSet = nil
+	if l.known {
+		e.iocSet, e.iocStamp = l.set, l.stamp
 	}
-	return set, nil
+	return l.set, nil
 }
 
+// iocTimeout is how long a kill waits for the IOC bundle.
+const iocTimeout = 2 * time.Second
+
+// maxReplayLogs is how many different commands can be logged per minute as already
+// processed. For each of them there was a decision before, so these entries are
+// not many more than those.
+const maxReplayLogs = 1000
+
 // New validates deps, loads persisted bans, prepares the firewall, installs
-// the allow list and re-applies unexpired bans.
+// the allow list and re-applies unexpired bans. When observe-only it only
+// validates deps: bans.json is neither read nor written, so it is intact for
+// the next start with a working firewall.
 //
-//nolint:gocritic // signature fixed by the Task 6 contract; called once
+//nolint:gocritic // passed by value on purpose; called once
 func New(d Deps) (*Engine, error) {
-	if d.Keys == nil || d.Replay == nil || d.Protected == nil || d.Limiter == nil || d.FW == nil {
-		return nil, errors.New("engine: Keys, Replay, Protected, Limiter and FW are required")
+	if d.Keys == nil || d.Replay == nil || d.Protected == nil {
+		return nil, errors.New("engine: Keys, Replay and Protected are required")
+	}
+	if !d.Caps.Complete() {
+		return nil, errors.New("engine: Caps is required: run the capability checks first")
+	}
+	if d.Caps.NFTables.OK() && d.FW == nil {
+		return nil, errors.New("engine: FW is required when nf_tables is available")
+	}
+	if d.Caps.NFTables.OK() && d.Panic == nil {
+		return nil, errors.New("engine: Panic is required when nf_tables is available")
 	}
 	if d.Cfg.StateDir == "" {
 		return nil, errors.New("engine: state_dir is required")
@@ -120,30 +188,239 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	now := d.Now()
-	statePath := filepath.Join(d.Cfg.StateDir, stateFile)
-	_, statErr := os.Stat(statePath)
-	haveState := statErr == nil
-	store, err := loadStore(statePath, now)
-	if err != nil {
+	e := &Engine{d: d, retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
+	e.unsigned = fewlogs.New(d.Log, "requests without a valid signature", fewlogs.Burst)
+	e.invalid = fewlogs.New(d.Log, "signed commands that are not valid", fewlogs.Burst)
+	e.replays = fewlogs.New(d.Log, "commands that were already processed", maxReplayLogs)
+	e.prot.Store(d.Protected)
+	if e.observeOnly() {
+		return e, nil
+	}
+	if err := e.initFirewall(); err != nil {
 		return nil, err
 	}
-	e := &Engine{d: d, store: store}
-	e.prot.Store(d.Protected)
-	if err := d.FW.Ensure(); err != nil {
-		return nil, fmt.Errorf("engine: firewall ensure: %w", err)
+	return e, nil
+}
+
+// observeOnly reports whether network enforcement is unavailable. Neither the
+// firewall nor the ban store may be used then.
+func (e *Engine) observeOnly() bool { return !e.d.Caps.NFTables.OK() }
+
+// initFirewall loads the ban state and brings the firewall in line with it.
+func (e *Engine) initFirewall() error {
+	now := e.d.Now()
+	statePath := filepath.Join(e.d.Cfg.StateDir, stateFile)
+	_, statErr := os.Stat(statePath)
+	haveState := statErr == nil
+	store, err := loadStore(statePath, now, e.d.Log)
+	if err != nil {
+		return err
 	}
-	if err := d.FW.SetAllow(d.Protected.Prefixes()); err != nil {
-		return nil, fmt.Errorf("engine: set allow list: %w", err)
+	e.store = store
+	e.warnProtectedBans(nil, e.d.Protected)
+	e.mu.Lock() // the firewall may report trouble once OnExpiry is set
+	defer e.mu.Unlock()
+	e.d.FW.OnExpiry(e.expiryTrouble)
+	if e.flushedDuringStart() {
+		return nil
+	}
+	err = e.installFirewall(haveState)
+	// panic-flush writes its marker before it deletes the table. If it did both
+	// before the last step above, the table is there again, or that step failed.
+	// Ending with an error would not help: a supervisor would start the daemon
+	// again, which would enforce again.
+	if e.flushedDuringStart() {
+		if err != nil && !errors.Is(err, errPanicFlushed) {
+			e.d.Log.Warn("setting up the firewall ended early because of panic-flush", "err", err)
+		}
+		e.stopSync()
+		return nil
+	}
+	return err
+}
+
+// flushedDuringStart reports whether panic-flush was used since the start began,
+// which is when the caller of New removed older markers, and removes the table
+// then. If that fails CheckTable tries again.
+func (e *Engine) flushedDuringStart() bool {
+	e.mustFlush = true // until panicFlushed finds no marker or removes the table
+	return e.panicFlushed() != nil
+}
+
+// installFirewall puts the table with the allow list and the recorded bans in
+// place; e.mu is held.
+func (e *Engine) installFirewall(haveState bool) error {
+	if err := e.d.FW.Ensure(); errors.Is(err, nft.ErrStateLost) {
+		// The firewall works; refusing to start would protect less.
+		e.d.Log.Error("firewall table was replaced and lost entries", "err", err, "restored_from_bans_json", haveState)
+	} else if err != nil {
+		return fmt.Errorf("engine: firewall ensure: %w", err)
+	}
+	if err := e.d.FW.SetAllow(e.d.Protected.Prefixes()); err != nil {
+		return fmt.Errorf("engine: set allow list: %w", err)
 	}
 	// bans.json is authoritative once it exists; without it (first run or
-	// lost state) whatever Ensure imported from the kernel is kept.
-	if haveState {
-		if err := e.replaceFromStore(now); err != nil {
-			return nil, err
+	// lost state) what Ensure found in the kernel becomes the state.
+	if !haveState && !e.importKernel() {
+		return nil
+	}
+	err := e.sync()
+	if errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
+		return nil // sync logged it and tries again; not starting would protect even less
+	}
+	if err != nil {
+		e.stopSync()
+	}
+	return err
+}
+
+// sync makes the firewall hold exactly the recorded bans. If that fails it is
+// logged, once per reason, and tried again later; e.mu is held.
+//
+// The allow list goes first: a recorded ban that is not in the kernel yet may
+// cover an address that became protected since. If that fails the firewall keeps
+// such bans out, but still gets the recorded prefixes back, which UNBAN needs.
+func (e *Engine) sync() error {
+	var allowErr error
+	if e.allowStale {
+		if allowErr = e.setAllow(e.prot.Load()); allowErr != nil {
+			allowErr = fmt.Errorf("engine: set allow list: %w", allowErr)
 		}
 	}
-	return e, nil
+	err := errors.Join(allowErr, e.replaceFromStore(e.d.Now()))
+	if tableTrouble(err) {
+		restored, terr := e.checkTable()
+		switch {
+		case restored:
+			return nil
+		case errors.Is(terr, errPanicFlushed):
+			e.stopSync()
+			return terr
+		case terr != nil: // logged there
+			e.syncLater(terr)
+			return terr
+		}
+	}
+	if err != nil {
+		e.notEnforced(err)
+		if e.retry != nil {
+			e.retry.Reset(e.retryEvery)
+		}
+		return err
+	}
+	if e.syncErr != "" {
+		e.d.Log.Info("all bans are enforced again")
+	}
+	e.stopSync()
+	return nil
+}
+
+// notEnforced logs err, once per reason, and arranges for a sync; e.mu is held.
+// It leaves a sync that is already due alone, so that repeated trouble cannot
+// postpone it forever.
+func (e *Engine) notEnforced(err error) {
+	if e.closed.Load() {
+		return
+	}
+	if err.Error() != e.syncErr {
+		e.d.Log.Error("not all bans are enforced; trying again", "err", err, "every", e.retryEvery, "saved_in_bans_json", !e.unsaved)
+	}
+	e.syncErr = err.Error()
+	if e.retry == nil {
+		e.retry = time.AfterFunc(e.retryEvery, e.syncAgain)
+	}
+}
+
+// syncLater arranges for a sync after the full interval, without logging why.
+func (e *Engine) syncLater(err error) {
+	e.stopSync()
+	if !e.closed.Load() {
+		e.syncErr = err.Error()
+		e.retry = time.AfterFunc(e.retryEvery, e.syncAgain)
+	}
+}
+
+// expiryTrouble is called by the firewall when an expiry failed or left bans
+// that do not fit.
+func (e *Engine) expiryTrouble(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if tableTrouble(err) {
+		if restored, terr := e.checkTable(); restored || terr != nil {
+			return // CheckTable tries again
+		}
+	}
+	if e.syncErr == "" {
+		e.notEnforced(err)
+	}
+}
+
+func (e *Engine) stopSync() {
+	e.syncErr = ""
+	if e.retry != nil {
+		e.retry.Stop()
+		e.retry = nil
+	}
+}
+
+func (e *Engine) syncAgain() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Load() || e.syncErr == "" {
+		return
+	}
+	if e.unsaved {
+		if err := e.save(); err != nil {
+			e.d.Log.Error("persist ban state", "err", err)
+		}
+	}
+	_ = e.sync() // logged there
+}
+
+// importKernel records and saves the bans and rate limits Ensure found in the
+// kernel, except on addresses that are protected now, and reports whether
+// there were any. The firewall must be brought in line afterwards.
+func (e *Engine) importKernel() bool {
+	found := e.d.FW.Imported()
+	if len(found) == 0 {
+		return false
+	}
+	for _, ent := range found {
+		var exp int64
+		if ent.Kind != nft.KindPerm {
+			exp = ceilUnix(ent.Deadline)
+		}
+		for _, p := range e.unprotected(ent.Prefix, ent.Kind) {
+			e.store.put(recKey{p, ent.Kind}, exp)
+		}
+	}
+	e.d.Log.Warn("no bans.json: imported the bans and rate limits found in the kernel", "found", len(found), "records", len(e.store.recs))
+	if err := e.save(); err != nil {
+		// The next start imports them again, but only what the kernel holds then.
+		// If the sync after this fails too, some may exist only in this process
+		// until a save succeeds.
+		e.d.Log.Error("persist ban state: bans that are not enforced are lost if Turret stops before a save succeeds", "err", err)
+	}
+	return true
+}
+
+// unprotected returns the parts of p that overlap no protected range, and logs
+// the others. The kernel merges neighboring bans, so dropping all of p could
+// lift bans that have nothing to do with the protected address.
+func (e *Engine) unprotected(p netip.Prefix, k nft.Kind) []netip.Prefix {
+	hit, bad := e.prot.Load().Overlaps(p)
+	if !bad {
+		return []netip.Prefix{p}
+	}
+	if hit.Bits() <= p.Bits() { // all of p is protected
+		e.d.Log.Warn("ban found in the kernel not imported: the address is protected", "kind", k.String(), "prefix", p.String(), "protected", hit.String())
+		return nil
+	}
+	b := p.Addr().AsSlice()
+	b[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+	upper, _ := netip.AddrFromSlice(b)
+	return append(e.unprotected(netip.PrefixFrom(p.Addr(), p.Bits()+1), k),
+		e.unprotected(netip.PrefixFrom(upper, p.Bits()+1), k)...)
 }
 
 // fillDefaults installs production implementations for unset optional deps.
@@ -159,23 +436,25 @@ func fillDefaults(d *Deps) {
 		d.IOC = func() (*ioc.Set, error) { return ioc.Load(path, keys) }
 	}
 	if d.Kill == nil {
-		d.Kill = proc.Kill
+		d.Kill = func(pid int, exe string, start uint64, begin func() error) error {
+			return proc.Kill(pid, exe, start, d.Cfg.AllowedUIDs, begin)
+		}
 	}
 	if d.KillTemp == nil {
-		d.KillTemp = func(pid int, s *ioc.Set) (string, error) {
-			return proc.KillTempMalware(pid, s, proc.DefaultTempDirs)
+		d.KillTemp = func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error) {
+			return proc.KillTempMalware(pid, s, proc.DefaultTempDirs, begin)
 		}
 	}
 }
 
-// replaceFromStore makes the firewall hold exactly the persisted records.
-func (e *Engine) replaceFromStore(now time.Time) error {
+// entries returns the recorded bans that are not over.
+func (e *Engine) entries(now time.Time) ([]nft.Entry, error) {
 	recs := e.store.sorted()
 	entries := make([]nft.Entry, 0, len(recs))
 	for _, r := range recs {
 		k, err := parseRecord(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ent := nft.Entry{Kind: k.kind, Prefix: k.prefix}
 		if k.kind != nft.KindPerm {
@@ -185,6 +464,15 @@ func (e *Engine) replaceFromStore(now time.Time) error {
 			}
 		}
 		entries = append(entries, ent)
+	}
+	return entries, nil
+}
+
+// replaceFromStore makes the firewall hold exactly the persisted records.
+func (e *Engine) replaceFromStore(now time.Time) error {
+	entries, err := e.entries(now)
+	if err != nil {
+		return err
 	}
 	if err := e.d.FW.Replace(entries); err != nil {
 		return fmt.Errorf("engine: restore bans: %w", err)
@@ -202,22 +490,75 @@ func (e *Engine) SetProtected(p *safety.Protected) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.prot.Store(p)
-	return e.d.FW.SetAllow(p.Prefixes())
+	old := e.prot.Swap(p)
+	if e.observeOnly() {
+		return nil
+	}
+	e.warnProtectedBans(old, p)
+	err := e.setAllow(p)
+	if tableTrouble(err) {
+		// After a panic-flush there is no allow list to update; the next start
+		// installs the current one. Trying again would not help before that.
+		if restored, terr := e.checkTable(); restored || errors.Is(terr, errPanicFlushed) {
+			return nil
+		}
+	}
+	return err
 }
 
-// cmd is a request after origin resolution, common to both paths.
+// warnProtectedBans logs which recorded bans affect addresses that are protected
+// in p, but were not in old, which can be nil: the allow list wins over them.
+// Some protected addresses come from the network, so this can be an attack.
+func (e *Engine) warnProtectedBans(old, p *safety.Protected) {
+	known := map[netip.Prefix]bool{}
+	if old != nil {
+		for _, q := range old.Prefixes() {
+			known[q] = true
+		}
+	}
+	added := slices.DeleteFunc(p.Prefixes(), func(q netip.Prefix) bool { return known[q] })
+	if len(added) == 0 {
+		return
+	}
+	entries, err := e.entries(e.d.Now())
+	if err != nil {
+		return // reported when they are enforced
+	}
+	for _, q := range added {
+		var first *nft.Entry
+		n := 0
+		for i := range entries {
+			if !entries[i].Prefix.Overlaps(q) {
+				continue
+			}
+			n++
+			if n == 1 {
+				first = &entries[i]
+			}
+		}
+		if n > 0 {
+			e.d.Log.Warn("a ban has no effect on an address that is protected now", "protected", q.String(), "ban", first.Prefix.String(), "kind", first.Kind.String(), "more", n-1)
+		}
+	}
+}
+
+func (e *Engine) setAllow(p *safety.Protected) error {
+	err := e.d.FW.SetAllow(p.Prefixes())
+	e.allowStale = err != nil
+	return err
+}
+
+// cmd is a verified signed command.
 type cmd struct {
 	id      string
 	origin  safety.Origin
 	action  synapsev1.Action
 	target  string
 	ttl     time.Duration
-	clamped bool  // ttl was clamped to maxTTL
-	pid     int32 // reflex only
+	clamped bool // ttl was clamped to maxTTL
 	exe     string
 	start   int64
-	record  func() error // replay recording (signed only)
+	record  func() error // replay recording
 }
 
 func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
@@ -232,23 +573,38 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 }
 
 // Close flushes ban state that could not be persisted earlier and stops the
-// firewall's background work (its kernel contents stay in place).
+// firewall's background work (its kernel contents stay in place). Failing to
+// write is an error only if there is such state. When observe-only there is
+// nothing to flush or stop. A command that comes later, or waited meanwhile, is
+// answered with FAILED and changes nothing; a kill that has already begun goes
+// on, but uses neither the state nor the firewall.
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return errors.Join(e.save(), e.d.FW.Close())
+	e.closed.Store(true)
+	if e.observeOnly() {
+		return nil
+	}
+	e.stopSync()
+	unsaved := e.unsaved
+	err := e.save()
+	if err != nil && !unsaved {
+		e.d.Log.Warn("rewriting the ban state at the end failed; the file already holds every ban", "err", err)
+		err = nil
+	}
+	return errors.Join(err, e.d.FW.Close())
 }
 
 // save persists the store (pruning expired records); e.mu is held. Every
 // save writes the full state, so a failed one is repaired by the next.
 func (e *Engine) save() error {
-	return e.store.persist(e.d.Now())
+	err := e.store.persist(e.d.Now())
+	e.unsaved = err != nil
+	return err
 }
 
 func originName(o safety.Origin) string {
 	switch o {
-	case safety.OriginReflex:
-		return "reflex"
 	case safety.OriginAutomation:
 		return "automation"
 	case safety.OriginAdmin:
@@ -258,7 +614,8 @@ func originName(o safety.Origin) string {
 	}
 }
 
-// Handle processes one request. It never panics.
+// Handle processes one request. Only signed commands are accepted; anything
+// else is refused without side effects. It never panics.
 func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretResponse) {
 	id := requestID(req)
 	defer func() {
@@ -267,60 +624,50 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 			resp = reply(id, synapsev1.TurretResult_TURRET_RESULT_FAILED, "internal error")
 		}
 	}()
-	switch {
-	case req.GetReflex() != nil:
-		return e.handleReflex(req.GetReflex())
-	case req.GetSigned() != nil:
-		return e.handleSigned(req.GetSigned())
-	default:
-		e.d.Log.Warn("turret decision", "origin", "unknown", "result", "FAILED", "reason", "empty request")
-		return reply("", synapsev1.TurretResult_TURRET_RESULT_FAILED, "empty request")
+	sc := req.GetSigned()
+	if sc == nil {
+		const reason = "unsigned requests are not accepted"
+		e.unsigned.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
+		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY, reason)
 	}
+	return e.handleSigned(sc)
 }
 
 // requestID extracts the id without verifying anything; it is only used to
 // label a panic response. Signed payloads are decoded best-effort.
 func requestID(req *synapsev1.TurretRequest) string {
-	if r := req.GetReflex(); r != nil {
-		return r.GetRequestId()
-	}
 	if sc := req.GetSigned(); sc != nil {
 		var p synapsev1.CommandPayload
-		if proto.Unmarshal(sc.GetPayload(), &p) == nil {
+		if proto.Unmarshal(sc.GetPayload(), &p) == nil && malformed(&p) == "" {
 			return p.GetCommandId()
 		}
 	}
 	return ""
 }
 
+// reply makes detail valid UTF-8, without which it cannot be sent: it can have
+// the path of an executable in it, and that is any bytes.
 func reply(id string, r synapsev1.TurretResult, detail string) *synapsev1.TurretResponse {
-	return &synapsev1.TurretResponse{Id: id, Result: r, Detail: detail}
-}
-
-func (e *Engine) handleReflex(r *synapsev1.ReflexRequest) *synapsev1.TurretResponse {
-	ttl, clamped := ttlOf(r.GetTtlSeconds())
-	c := &cmd{
-		id:      r.GetRequestId(),
-		origin:  safety.OriginReflex,
-		action:  r.GetAction(),
-		target:  r.GetTarget(),
-		ttl:     ttl,
-		clamped: clamped,
-		pid:     r.GetPid(),
-	}
-	return e.finish(c, e.dispatch(c))
+	return &synapsev1.TurretResponse{Id: id, Result: r, Detail: strings.ToValidUTF8(detail, "\uFFFD")}
 }
 
 func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResponse {
 	v, err := e.d.Keys.Verify(sc, e.d.Cfg.AgentID, e.d.Now())
-	if err != nil {
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
+	if err != nil && v.Class == 0 {
+		e.unsigned.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, err.Error())
 	}
 	p := v.Payload
-	if p.GetCommandId() == "" {
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", "missing command_id")
-		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, "missing command_id")
+	var reason string
+	if err != nil {
+		reason = err.Error()
+	} else {
+		reason = malformed(p)
+	}
+	if err != nil || reason != "" {
+		sum := sha256.Sum256(sc.GetPayload())
+		e.invalid.WarnOnce(string(sum[:]), "turret decision", "origin", originName(safety.OriginFor(v.Class)), "result", "REFUSED_SIGNATURE", "reason", reason)
+		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, reason)
 	}
 	id, exp := p.GetCommandId(), time.Unix(p.GetExpiresAt(), 0)
 	ttl, clamped := ttlOf(p.GetTtlSeconds())
@@ -338,6 +685,25 @@ func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResp
 	return e.finish(c, e.dispatch(c))
 }
 
+// maxField is the longest command_id and target in bytes. An id is a UUID, and
+// the longest target is an IPv6 prefix. A signed command can have up to 64 KiB,
+// and every id goes to the disk again with each command until it expires.
+const maxField = 64
+
+// malformed returns why a command is refused before anything of it is recorded,
+// logged or sent back. The other strings in it are only compared.
+func malformed(p *synapsev1.CommandPayload) string {
+	switch {
+	case p.GetCommandId() == "":
+		return "missing command_id"
+	case len(p.GetCommandId()) > maxField:
+		return fmt.Sprintf("command_id longer than %d bytes", maxField)
+	case len(p.GetTarget()) > maxField:
+		return fmt.Sprintf("target longer than %d bytes", maxField)
+	}
+	return ""
+}
+
 type outcome struct {
 	result synapsev1.TurretResult
 	detail string
@@ -351,33 +717,46 @@ func failed(format string, args ...any) outcome {
 	return outcome{synapsev1.TurretResult_TURRET_RESULT_FAILED, fmt.Sprintf(format, args...)}
 }
 
+func replayed() outcome {
+	return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY, "command already processed"}
+}
+
 func applied(format string, args ...any) outcome {
 	return outcome{synapsev1.TurretResult_TURRET_RESULT_APPLIED, fmt.Sprintf(format, args...)}
 }
 
 func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
-	lvl := slog.LevelInfo
-	if o.result != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
-		lvl = slog.LevelWarn
-	}
-	e.d.Log.Log(context.Background(), lvl, "turret decision",
+	const msg = "turret decision"
+	args := []any{
 		"origin", originName(c.origin), "action", c.action.String(), "target", c.target,
-		"id", c.id, "result", o.result.String(), "reason", o.detail)
+		"id", c.id, "result", o.result.String(), "reason", o.detail,
+	}
+	switch o.result {
+	case synapsev1.TurretResult_TURRET_RESULT_APPLIED:
+		e.d.Log.Info(msg, args...)
+	case synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY:
+		e.replays.WarnOnce(c.id, msg, args...)
+	default:
+		e.d.Log.Warn(msg, args...)
+	}
 	return reply(c.id, o.result, o.detail)
 }
 
-// commit records the replay id (signed commands). It runs after all checks
-// and before any side effect, so a crash can never replay an applied command.
+// commit records the replay id. It runs before any side effect, so a crash can
+// never replay an applied command, and after the safety checks of this package,
+// so a command they refuse can be sent again. What package proc and the firewall
+// check comes later: a kill or ban that fails there has used its id.
+// It also refuses a command that has expired since its signature was checked,
+// for example while it waited for e.mu, which network actions hold here.
 func (e *Engine) commit(c *cmd) (outcome, bool) {
-	if c.record == nil {
-		return outcome{}, true
-	}
 	err := c.record()
 	switch {
 	case err == nil:
 		return outcome{}, true
 	case errors.Is(err, replay.ErrSeen):
-		return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY, "command already processed"}, false
+		return replayed(), false
+	case errors.Is(err, replay.ErrExpired):
+		return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, err.Error()}, false
 	default:
 		return failed("replay cache: %v", err), false
 	}
@@ -387,6 +766,9 @@ func (e *Engine) dispatch(c *cmd) outcome {
 	if d := safety.Check(c.origin, c.action, c.ttl); !d.Allowed {
 		return outcome{d.Result, d.Reason}
 	}
+	if o, ok := e.checkCapability(c); !ok {
+		return o
+	}
 	switch c.action {
 	case synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM,
 		synapsev1.Action_ACTION_RATE_LIMIT, synapsev1.Action_ACTION_UNBAN:
@@ -394,66 +776,87 @@ func (e *Engine) dispatch(c *cmd) outcome {
 	case synapsev1.Action_ACTION_KILL_PROCESS, synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
 		return e.killAction(c)
 	default:
-		return failed("not implemented in v0.4.0")
+		return failed("not implemented")
 	}
+}
+
+// checkCapability refuses actions this host cannot carry out. Like a safety
+// refusal it has no side effect, so the command_id is not recorded; a command
+// that was already processed is still reported as a replay.
+func (e *Engine) checkCapability(c *cmd) (outcome, bool) {
+	var o outcome
+	switch c.action {
+	case synapsev1.Action_ACTION_BAN_TEMP, synapsev1.Action_ACTION_BAN_PERM,
+		synapsev1.Action_ACTION_RATE_LIMIT, synapsev1.Action_ACTION_UNBAN:
+		switch {
+		case e.observeOnly():
+			o = failed("enforcement unavailable: %s", e.d.Caps.NFTables.Reason)
+		case c.action == synapsev1.Action_ACTION_RATE_LIMIT && !e.d.Caps.FloodExprs.OK():
+			o = failed("rate limiting unavailable: %s", e.d.Caps.FloodExprs.Reason)
+		default:
+			return outcome{}, true
+		}
+	case synapsev1.Action_ACTION_KILL_PROCESS, synapsev1.Action_ACTION_KILL_TEMP_MALWARE:
+		if e.d.Caps.Pidfd.OK() {
+			return outcome{}, true
+		}
+		// No fallback to kill(2): it would reintroduce PID reuse.
+		o = refused("unsupported on this kernel")
+	default:
+		return outcome{}, true
+	}
+	if e.d.Replay.Seen(c.id) {
+		return replayed(), false
+	}
+	return o, false
 }
 
 func isSingle(p netip.Prefix) bool { return p.Bits() == p.Addr().BitLen() }
 
 func (e *Engine) netAction(c *cmd) outcome {
-	prefix, err := safety.ParseNetTarget(c.target, c.origin)
+	parse := safety.ParseNetTarget
+	if c.action == synapsev1.Action_ACTION_UNBAN {
+		parse = safety.ParseUnbanTarget
+	}
+	prefix, err := parse(c.target)
 	if err != nil {
 		return refused("%v", err)
 	}
 	if c.action == synapsev1.Action_ACTION_RATE_LIMIT && !isSingle(prefix) {
 		return refused("rate limit requires a single address")
 	}
-	// The protected check, limiter and firewall change form one critical
+	// The protected check and firewall change form one critical
 	// section with SetProtected, so a refresh cannot install a set covering
 	// the target between the check and the ban.
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed.Load() { // the server does not wait for every handler
+		return failed("%v", errClosed)
+	}
 	// UNBAN is allowed to touch protected ranges so stale bans can be lifted.
 	if c.action != synapsev1.Action_ACTION_UNBAN {
-		if hit, bad := e.prot.Load().Overlaps(prefix); bad {
+		prot := e.prot.Load()
+		if hit, bad := prot.Overlaps(prefix); bad {
 			return refused("target %s overlaps protected range %s", prefix, hit)
 		}
+		if missing := prot.Missing(); len(missing) > 0 {
+			return refused("not all protected addresses are known yet, so %s may be one of them: no answer from %s", prefix, strings.Join(missing, ", "))
+		}
 	}
-	if c.action == synapsev1.Action_ACTION_UNBAN && e.store.hasPerm(prefix) && c.origin != safety.OriginAdmin {
-		return refused("permanent ban requires admin to lift")
+	if c.action == synapsev1.Action_ACTION_UNBAN {
+		return e.unbanAction(c, prefix)
 	}
 	if o, ok := e.commit(c); !ok {
 		return o
 	}
-	if c.action == synapsev1.Action_ACTION_UNBAN {
-		return e.unban(prefix)
-	}
-	if c.origin == safety.OriginReflex {
-		var ok bool
-		if prefix, ok = e.admitReflex(prefix, c.action); !ok {
-			return outcome{synapsev1.TurretResult_TURRET_RESULT_REFUSED_BUDGET, "reflex budget exhausted"}
-		}
-	}
 	return e.ban(c, prefix)
 }
 
-// admitReflex accounts a reflex action with the limiter and returns the
-// prefix to act on; e.mu is held. The limiter only widens to a prefix that does not touch
-// a protected range, so what it records is what is applied. Rate limits
-// always act on the single address and never widen.
-func (e *Engine) admitReflex(single netip.Prefix, a synapsev1.Action) (netip.Prefix, bool) {
-	if a == synapsev1.Action_ACTION_RATE_LIMIT {
-		return single, e.d.Limiter.AdmitSingle(single.Addr())
-	}
-	prot := e.prot.Load()
-	return e.d.Limiter.Admit(single.Addr(), func(p netip.Prefix) bool {
-		_, hit := prot.Overlaps(p)
-		return !hit
-	})
+func expiryUnix(now time.Time, ttl time.Duration) int64 {
+	return ceilUnix(now.Add(ttl))
 }
 
-func expiryUnix(now time.Time, ttl time.Duration) int64 {
-	t := now.Add(ttl)
+func ceilUnix(t time.Time) int64 {
 	exp := t.Unix()
 	if t.Nanosecond() > 0 {
 		exp++ // round up: never shorten
@@ -477,9 +880,17 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 		ttl = 0
 	}
 	now := e.d.Now()
-	if err := e.d.FW.Add(kind, p, ttl); err != nil {
-		if c.origin == safety.OriginReflex {
-			e.d.Limiter.Release(p)
+	err := e.d.FW.Add(kind, p, ttl)
+	if tableTrouble(err) {
+		if _, terr := e.checkTable(); terr != nil {
+			err = terr
+		} else {
+			err = e.d.FW.Add(kind, p, ttl)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, nft.ErrOutcomeUnknown) {
+			e.notEnforced(err)
 		}
 		return failed("firewall: %v", err)
 	}
@@ -492,70 +903,218 @@ func (e *Engine) ban(c *cmd, p netip.Prefix) outcome {
 	if c.clamped && kind != nft.KindPerm {
 		note = " (ttl clamped to 100y)"
 	}
-	if err := e.save(); err != nil {
+	err = e.save()
+	left := e.noteUnenforced()
+	if err != nil {
 		e.d.Log.Error("persist ban state", "err", err)
-		return applied("%s %s%s applied; state not persisted: %v", kind, p, note, err)
+		return applied("%s %s%s applied; state not persisted: %v%s", kind, p, note, err, left)
 	}
-	return applied("%s %s%s", kind, p, note)
+	return applied("%s %s%s%s", kind, p, note, left)
 }
 
-// unban removes p from the firewall and the state; e.mu is held.
-// unban persists the removal before touching the firewall. bans.json is
-// authoritative on restart, so lifting a ban the state file still holds would
-// let the next start re-apply it after the caller was told it was removed.
-// Either step failing leaves state and kernel as they were.
-func (e *Engine) unban(p netip.Prefix) outcome {
-	prev := maps.Clone(e.store.recs)
-	e.store.deletePrefix(p)
-	if err := e.save(); err != nil {
-		e.store.recs = prev
-		e.d.Log.Error("persist ban state", "err", err)
-		return failed("unban %s not applied: state not persisted: %v", p, err)
-	}
-	if err := e.d.FW.Remove(p); err != nil {
-		e.store.recs = prev
-		if perr := e.save(); perr != nil {
-			e.d.Log.Error("restore ban state after failed unban", "err", perr)
-		}
-		return failed("firewall: %v", err)
-	}
-	return applied("unban %s", p)
-}
-
-func (e *Engine) killAction(c *cmd) outcome {
-	pid := int(c.pid)
-	if c.origin != safety.OriginReflex {
-		var err error
-		if pid, err = safety.ParsePIDTarget(c.target); err != nil {
-			return refused("%v", err)
-		}
-	} else if pid <= 1 {
-		return refused("invalid pid %d", pid)
-	}
-	if c.action == synapsev1.Action_ACTION_KILL_PROCESS && c.start < 0 {
-		return refused("invalid target_start_time")
+// unbanAction lifts the ban on p unless another one would go on blocking it;
+// e.mu is held.
+//
+// Invariant: from any state, UNBAN commands with an admin key can lift every
+// ban. The refusal names the widest ban around p. Nothing covers that one, so
+// lifting it is never refused, and never fails for lack of room: the firewall
+// enforces what fits of the bans it uncovers. Then the same holds for p.
+func (e *Engine) unbanAction(c *cmd, p netip.Prefix) outcome {
+	blocking, reason, err := e.blocking(p)
+	if c.origin != safety.OriginAdmin && slices.ContainsFunc(blocking, func(b nft.Covering) bool { return b.Kind == nft.KindPerm }) {
+		return refused("permanent ban requires admin to lift")
 	}
 	if o, ok := e.commit(c); !ok {
 		return o
 	}
+	switch {
+	case err != nil:
+		return failed("firewall: %v", err)
+	case reason != "":
+		return failed("%s not lifted: %s", p, reason)
+	}
+	return e.unban(p)
+}
+
+// blocking returns every ban that covers p, recorded or only in the firewall,
+// one for exactly p included. The reason is not empty if removing the one for
+// exactly p would leave p blocked.
+func (e *Engine) blocking(p netip.Prefix) (all []nft.Covering, reason string, err error) {
+	recorded := e.store.overlap(p, e.d.Now())
+	fw, err := e.d.FW.Overlap(p)
+	if err == nil && fw.Merged {
+		// Gives the firewall the recorded prefixes. If it fails that is logged there.
+		if e.sync() != nil && errors.Is(e.d.FW.Verify(), nft.ErrNoTable) {
+			err = nft.ErrNoTable // what the firewall read from it is history
+		} else {
+			fw, err = e.d.FW.Overlap(p)
+		}
+	}
+	if errors.Is(err, nft.ErrNoTable) {
+		fw, err = nft.Overlap{}, nil // the kernel blocks nothing; the records count
+	}
+	all = slices.Concat(recorded.Covering, fw.Covering)
+	if err != nil {
+		return all, "", err
+	}
+	if fw.Merged {
+		return all, "the kernel's bans do not match the recorded ones yet; try again", nil
+	}
+	if w := widestOther(all, p); w != nil {
+		return all, fmt.Sprintf("still blocked by %s; unban %s instead", describe(w), w.Prefixes[0]), nil
+	}
+	return all, "", nil
+}
+
+// widestOther returns the widest ban that is not for exactly p, a permanent one
+// if there are two for that prefix. The prefixes must not be merged ones.
+func widestOther(all []nft.Covering, p netip.Prefix) *nft.Covering {
+	var widest *nft.Covering
+	for i := range all {
+		b := &all[i]
+		if b.Prefixes[0] == p {
+			continue
+		}
+		if widest == nil || b.Prefixes[0].Bits() < widest.Prefixes[0].Bits() ||
+			(b.Prefixes[0] == widest.Prefixes[0] && b.Deadline.IsZero()) {
+			widest = b
+		}
+	}
+	return widest
+}
+
+func describe(b *nft.Covering) string {
+	end := "never expires"
+	if !b.Deadline.IsZero() {
+		end = "expires " + b.Deadline.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("%s %s (%s)", b.Kind, b.Prefixes[0], end)
+}
+
+// unban removes p from the state and then from the firewall; e.mu is held.
+// bans.json is authoritative on restart, so lifting a ban the state file still
+// holds would let the next start re-apply it after the caller was told it was
+// removed.
+// Either step failing leaves the state as it was, and a sync makes the firewall
+// follow if it did change something.
+func (e *Engine) unban(p netip.Prefix) outcome {
+	prev, unsaved := maps.Clone(e.store.recs), e.unsaved
+	e.store.deletePrefix(p)
+	if err := e.save(); err != nil {
+		e.store.recs, e.unsaved = prev, unsaved // the file is as it was, too
+		e.d.Log.Error("persist ban state", "err", err)
+		return failed("unban %s not applied: state not persisted: %v", p, err)
+	}
+	off, err := e.removeFromFirewall(p)
+	if err != nil {
+		e.store.recs = prev
+		if perr := e.save(); perr != nil {
+			e.d.Log.Error("restore ban state after failed unban", "err", perr)
+		}
+		if !tableTrouble(err) { // checkTable takes care of that
+			e.notEnforced(err)
+		}
+		return failed("firewall: %v", err)
+	}
+	detail := fmt.Sprintf("unban %s", p)
+	if n := e.store.overlap(p, e.d.Now()).Inside; n > 0 {
+		detail += fmt.Sprintf("; %d narrower ban(s) inside it stay recorded and enforced, or will be when there is room: unban them too to lift them", n)
+	}
+	if off != nil {
+		return applied("%s; nothing is enforced now: %v", detail, off)
+	}
+	return applied("%s%s", detail, e.noteUnenforced())
+}
+
+// noteUnenforced arranges for a sync if the firewall leaves out recorded bans,
+// and says so for the answer to a command; e.mu is held.
+func (e *Engine) noteUnenforced() string {
+	n, reason := e.d.FW.Unenforced()
+	if n == 0 {
+		return ""
+	}
+	e.notEnforced(fmt.Errorf("%w: %d bans and rate limits are not enforced", reason, n))
+	return fmt.Sprintf("; %d recorded ban(s) are not enforced now", n)
+}
+
+// removeFromFirewall lifts p, which the store holds no more. Without a table
+// nothing blocks p, so that is a success even if the table cannot be restored;
+// off then says why.
+func (e *Engine) removeFromFirewall(p netip.Prefix) (off, err error) {
+	err = e.d.FW.Remove(p)
+	if !tableTrouble(err) {
+		return nil, err
+	}
+	restored, terr := e.checkTable()
+	if restored { // from the store
+		return nil, nil
+	}
+	// Again: another program may have put a table with p in it back by now.
+	if err = e.d.FW.Remove(p); terr != nil && errors.Is(err, nft.ErrNoTable) {
+		return terr, nil
+	}
+	return nil, err
+}
+
+func (e *Engine) killAction(c *cmd) outcome {
+	pid, err := safety.ParsePIDTarget(c.target)
+	if err != nil {
+		return refused("%v", err)
+	}
+	if c.action == synapsev1.Action_ACTION_KILL_PROCESS && c.start < 0 {
+		return refused("invalid target_start_time")
+	}
+	if e.closed.Load() {
+		return failed("%v", errClosed)
+	}
+	// The command is recorded only once there is a place for its kill, so one that
+	// is refused because Turret is busy can be sent again.
+	var notBegun *outcome
+	begin := func() error {
+		if o, ok := e.commit(c); !ok {
+			notBegun = &o
+			return errNotBegun
+		}
+		return nil
+	}
+	o := e.kill(c, pid, begin)
+	if notBegun != nil {
+		return *notBegun
+	}
+	return o
+}
+
+var errNotBegun = errors.New("the command was not recorded")
+
+func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 	if c.action == synapsev1.Action_ACTION_KILL_PROCESS {
-		if err := e.d.Kill(pid, c.exe, uint64(c.start)); err != nil { //nolint:gosec // checked >= 0 above
-			return killErr(err)
+		if err := e.d.Kill(pid, c.exe, uint64(c.start), begin); err != nil { //nolint:gosec // the caller checked that it is >= 0
+			return e.killErr(c, err)
 		}
 		return applied("killed pid %d", pid)
 	}
 	set, err := e.iocSetCached()
 	if err != nil {
+		if e.d.Replay.Seen(c.id) {
+			return replayed()
+		}
 		return failed("ioc bundle: %v", err)
 	}
-	path, err := e.d.KillTemp(pid, set)
+	path, note, err := e.d.KillTemp(pid, set, begin)
 	if err != nil {
-		return killErr(err)
+		return e.killErr(c, err)
 	}
-	return applied("killed pid %d (%s)", pid, path)
+	if note != "" {
+		note = "; " + note
+	}
+	return applied("killed pid %d (%s)%s", pid, path, note)
 }
 
-func killErr(err error) outcome {
+func (e *Engine) killErr(c *cmd, err error) outcome {
+	// Nobody has looked at the id then. "Try again" would be wrong for a used one.
+	if errors.Is(err, proc.ErrBusy) && e.d.Replay.Seen(c.id) {
+		return replayed()
+	}
 	for _, safe := range []error{proc.ErrImmune, proc.ErrNotTempPath, proc.ErrNotInIOC, proc.ErrMemfdOrDeleted, proc.ErrMismatch} {
 		if errors.Is(err, safe) {
 			return refused("%v", err)

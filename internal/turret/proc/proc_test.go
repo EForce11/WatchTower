@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -42,18 +44,79 @@ func start(t *testing.T, path string) (*exec.Cmd, chan error) { //nolint:gocriti
 // once when copied to a temp dir under another name.
 const helperEnv = "WT_PROC_HELPER"
 
-func TestMain(m *testing.M) {
-	if os.Getenv(helperEnv) == "sleep" {
-		time.Sleep(30 * time.Second)
-		os.Exit(0)
+// What a helper does, see also helperRoles.
+const (
+	roleSleep      = "sleep"
+	roleLeaderless = "leaderless" // its first thread ends, the others go on
+)
+
+// helperRoles has more roles by the part before ":"; they get the rest.
+var helperRoles = map[string]func(arg string) error{}
+
+func init() {
+	if os.Getenv(helperEnv) == roleLeaderless {
+		runtime.LockOSThread() // main then runs on the first thread
 	}
-	os.Exit(m.Run())
+}
+
+func TestMain(m *testing.M) {
+	role, arg, _ := strings.Cut(os.Getenv(helperEnv), ":")
+	switch {
+	case role == "":
+		os.Exit(m.Run())
+	case role == roleLeaderless:
+		go sleepAndExit()
+		_, _, _ = unix.Syscall(unix.SYS_EXIT, 0, 0, 0)
+	case role == roleSleep:
+		sleepAndExit()
+	case helperRoles[role] != nil:
+		if err := helperRoles[role](arg); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+	}
+	os.Exit(0)
+}
+
+func sleepAndExit() {
+	time.Sleep(2 * time.Minute)
+	os.Exit(0)
 }
 
 func startE(t *testing.T, path string) (cmd *exec.Cmd, done chan error, err error) {
 	t.Helper()
+	cmd, done, err = startRole(t, path, roleSleep, nil)
+	if err == nil {
+		waitExe(t, cmd.Process.Pid, path)
+	}
+	return cmd, done, err
+}
+
+// waitExe waits until a process that was started with path runs it: Start can
+// return while the child still has the executable of the test.
+func waitExe(t *testing.T, pid int, path string) {
+	t.Helper()
+	want, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		exe, err := os.Stat(procDir(pid) + "/exe")
+		if err == nil && os.SameFile(exe, want) {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("pid %d does not run %s: %v", pid, path, err)
+		}
+	}
+}
+
+func startRole(t *testing.T, path, role string, attr *syscall.SysProcAttr) (cmd *exec.Cmd, done chan error, err error) {
+	t.Helper()
 	cmd = exec.Command(path)
-	cmd.Env = append(os.Environ(), helperEnv+"=sleep")
+	cmd.SysProcAttr = attr
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(), helperEnv+"="+role)
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
@@ -110,6 +173,16 @@ func assertAlive(t *testing.T, done chan error) {
 	}
 }
 
+func atOnce() error { return nil }
+
+func killProcess(pid int, exe string, start uint64, serviceUIDs []int) error {
+	return Kill(pid, exe, start, serviceUIDs, atOnce)
+}
+
+func killTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
+	return KillTempMalware(pid, iocs, tempDirs, atOnce)
+}
+
 func TestInspect(t *testing.T) {
 	sp := helperPath(t)
 	cmd, _ := start(t, sp)
@@ -120,46 +193,81 @@ func TestInspect(t *testing.T) {
 	if i.Exe != sp || i.StartTime == 0 || i.PID != cmd.Process.Pid || i.PPID != os.Getpid() {
 		t.Fatalf("info = %+v (want exe %s)", i, sp)
 	}
-	if i.Deleted || i.Memfd || i.Kernel || Immune(i, os.Getpid()) {
+	if i.Deleted || i.Memfd || i.Kernel || i.UID != os.Getuid() {
 		t.Fatalf("unexpected flags: %+v", i)
 	}
 }
 
 func TestParseStat(t *testing.T) {
-	ppid, st, err := parseStat("123 (a) b (c d) S 77 1 1 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 1 2")
-	if err != nil || ppid != 77 || st != 987654 {
-		t.Fatalf("ppid=%d st=%d err=%v", ppid, st, err)
+	st, err := parseStat("123 (a) b (c d) S 77 1 1 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 1 2")
+	if err != nil || st != (stat{ppid: 77, flags: 4194560, start: 987654}) {
+		t.Fatalf("%+v err=%v", st, err)
 	}
-	if _, _, err := parseStat("garbage"); err == nil {
+	if _, err := parseStat("garbage"); err == nil {
 		t.Fatal("expected error")
 	}
 }
 
-func TestImmune(t *testing.T) {
-	self := 4242
+// A user who starts a setuid program is still its real user.
+func TestRealUID(t *testing.T) {
+	for status, want := range map[string]int{
+		"Name:\tsu\nUid:\t1000\t0\t0\t0\nGid:\t7\t7\t7\t7\n":      1000,
+		"Name:\tUid:\\n\nUid:\t1001\t1002\t1003\t1004\nGid:\t7\n": 1001,
+		"Name:\tx\nUid:\t1000\n":                                  -1,
+		"Name:\tx\n":                                              -1,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := realUID(dir)
+		if want < 0 && err == nil || want >= 0 && (err != nil || got != want) {
+			t.Errorf("%q: uid = %d, err = %v, want %d", status, got, err, want)
+		}
+	}
+}
+
+func TestProtectedName(t *testing.T) {
+	const service = 990
 	cases := []struct {
 		name string
 		i    Info
 		want bool
 	}{
-		{"init", Info{PID: 1}, true},
-		{"self", Info{PID: self}, true},
-		{"kthreadd", Info{PID: 2}, true},
-		{"kernel child", Info{PID: 99, PPID: 2}, true},
-		{"kernel flag", Info{PID: 99, Kernel: true}, true},
-		{"turret", Info{PID: 99, PPID: 5, Exe: "/usr/sbin/wt-turret"}, true},
-		{"wg", Info{PID: 99, PPID: 5, Exe: "/usr/bin/wg"}, true},
-		{"tmp wg", Info{PID: 99, PPID: 5, Exe: "/tmp/x/wg"}, false},
-		{"tmp sentry", Info{PID: 99, PPID: 5, Exe: "/tmp/x/wt-sentry"}, false},
-		{"sshd ppid1", Info{PID: 99, PPID: 1, Exe: "/usr/sbin/sshd"}, true},
-		{"tmp sshd ppid1", Info{PID: 99, PPID: 1, Exe: "/tmp/x/sshd"}, false},
-		{"sshd ppid500", Info{PID: 99, PPID: 500, Exe: "/usr/sbin/sshd"}, false},
-		{"usrfoo prefix", Info{PID: 99, PPID: 5, Exe: "/usr/binx/wg"}, false},
-		{"other", Info{PID: 99, PPID: 5, Exe: "/tmp/x"}, false},
+		{"turret", Info{PPID: 5, Exe: "/usr/sbin/wt-turret"}, true},
+		{"turret of a user", Info{PPID: 5, UID: 1000, Exe: "/usr/sbin/wt-turret"}, false},
+		{"turret of the service", Info{PPID: 5, UID: service, Exe: "/usr/sbin/wt-turret"}, false},
+		{"sentry", Info{PPID: 1, UID: service, Exe: "/usr/bin/wt-sentry"}, true},
+		{"sentry of root", Info{PPID: 1, Exe: "/usr/bin/wt-sentry"}, true},
+		{"sentry of a user", Info{PPID: 1, UID: 1000, Exe: "/usr/bin/wt-sentry"}, false},
+		{"core", Info{PPID: 1, UID: service, Exe: "/opt/watchtower/bin/wt-core"}, true},
+		{"wg", Info{PPID: 5, Exe: "/usr/bin/wg"}, true},
+		{"wg of a user", Info{PPID: 5, UID: 1000, Exe: "/usr/bin/wg"}, false},
+		{"tmp wg", Info{PPID: 5, Exe: "/tmp/x/wg"}, false},
+		{"tmp sentry", Info{PPID: 5, UID: service, Exe: "/tmp/x/wt-sentry"}, false},
+		{"sshd ppid1", Info{PPID: 1, Exe: "/usr/sbin/sshd"}, true},
+		{"sshd ppid1 of a user", Info{PPID: 1, UID: 1000, Exe: "/usr/sbin/sshd"}, false},
+		{"tmp sshd ppid1", Info{PPID: 1, Exe: "/tmp/x/sshd"}, false},
+		{"sshd ppid500", Info{PPID: 500, Exe: "/usr/sbin/sshd"}, false},
+		{"usrfoo prefix", Info{PPID: 5, Exe: "/usr/binx/wg"}, false},
+		{"child of an ordinary PID 2", Info{PPID: 2, Exe: "/usr/bin/x"}, false},
+		{"other", Info{PPID: 5, Exe: "/usr/bin/x"}, false},
 	}
 	for _, c := range cases {
-		if got := Immune(c.i, self); got != c.want {
-			t.Errorf("%s: Immune = %v, want %v", c.name, got, c.want)
+		c.i.PID = 99
+		if got := protectedName(c.i, []int{service}); got != c.want {
+			t.Errorf("%s: protectedName = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestKillImmuneByIdentity(t *testing.T) {
+	for _, pid := range []int{1, os.Getpid()} {
+		if err := killProcess(pid, "/x", 1, nil); !errors.Is(err, ErrImmune) {
+			t.Errorf("Kill(%d) = %v", pid, err)
+		}
+		if _, _, err := killTempMalware(pid, nil, DefaultTempDirs); !errors.Is(err, ErrImmune) {
+			t.Errorf("KillTempMalware(%d) = %v", pid, err)
 		}
 	}
 }
@@ -171,10 +279,56 @@ func TestKill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(cmd.Process.Pid, i.Exe, i.StartTime); err != nil {
+	if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
+}
+
+// A process whose first thread has ended has no /proc/<pid>/exe, like a kernel
+// thread. Any user can make one.
+func TestKillWithoutFirstThread(t *testing.T) {
+	bin := copyBin(t, t.TempDir())
+	cmd, done, err := startRole(t, bin, roleLeaderless, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the first thread did not end")
+		}
+	}
+	i, err := Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Kernel || i.Exe != bin {
+		t.Errorf("info = %+v, want exe %s", i, bin)
+	}
+	if err := killProcess(pid, bin, i.StartTime, nil); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	assertKilled(t, done)
+}
+
+func TestInspectKernelThread(t *testing.T) {
+	if b, err := os.ReadFile("/proc/2/comm"); err != nil || string(b) != "kthreadd\n" {
+		testenv.Skip(t, "no kernel threads in this PID namespace")
+	}
+	i, err := Inspect(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !i.Kernel {
+		t.Fatalf("info = %+v", i)
+	}
+	if err := killProcess(2, "", i.StartTime, nil); !errors.Is(err, ErrImmune) {
+		t.Fatalf("err = %v", err)
+	}
 }
 
 func TestKillMismatch(t *testing.T) {
@@ -184,11 +338,11 @@ func TestKillMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(cmd.Process.Pid, i.Exe, i.StartTime+1); !errors.Is(err, ErrMismatch) {
+	if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime+1, nil); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("wrong start: err = %v", err)
 	}
 	assertAlive(t, done)
-	if err := Kill(cmd.Process.Pid, "/nope/sleep", i.StartTime); !errors.Is(err, ErrMismatch) {
+	if err := killProcess(cmd.Process.Pid, "/nope/sleep", i.StartTime, nil); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("wrong exe: err = %v", err)
 	}
 	assertAlive(t, done)
@@ -199,30 +353,34 @@ func TestKillImmuneSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Kill(os.Getpid(), i.Exe, i.StartTime); !errors.Is(err, ErrImmune) {
+	if err := killProcess(os.Getpid(), i.Exe, i.StartTime, nil); !errors.Is(err, ErrImmune) {
 		t.Fatalf("err = %v", err)
 	}
 }
 
 func copyBin(t *testing.T, dir string) string {
 	t.Helper()
-	src, err := os.Open(helperPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
 	dst := filepath.Join(dir, "evil")
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(out, src); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
+	if err := copyFile(helperPath(t), dst); err != nil {
 		t.Fatal(err)
 	}
 	return dst
+}
+
+func copyFile(from, to string) error {
+	src, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		return err
+	}
+	return dst.Close()
 }
 
 func hashOf(t *testing.T, path string) [32]byte {
@@ -276,13 +434,13 @@ func TestKillTempMalware(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	got, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
+	got, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir + "/"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertKilled(t, done)
-	if got != bin {
-		t.Fatalf("exe = %q, want %q", got, bin)
+	if got != bin || note != "" {
+		t.Fatalf("exe = %q, note = %q, want %q", got, note, bin)
 	}
 	st, err := os.Stat(bin)
 	if err != nil {
@@ -297,7 +455,7 @@ func TestKillTempMalwareNotInIOC(t *testing.T) {
 	dir := t.TempDir()
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sha256.Sum256([]byte("other"))), []string{dir + "/"})
 	if !errors.Is(err, ErrNotInIOC) {
 		t.Fatalf("err = %v", err)
 	}
@@ -309,7 +467,7 @@ func TestKillTempMalwareNotTempPath(t *testing.T) {
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
 	other := t.TempDir()
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{other + "/"})
 	if !errors.Is(err, ErrNotTempPath) {
 		t.Fatalf("err = %v", err)
 	}
@@ -329,45 +487,16 @@ func TestKillTempMalwareDeleted(t *testing.T) {
 	if err := os.Remove(bin); err != nil {
 		t.Fatal(err)
 	}
-	_, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, copyBin(t, t.TempDir()))), []string{dir + "/"})
 	if !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
 	assertAlive(t, done)
 }
 
-func TestKillTempMalwareChmodFollowsInodeNotPath(t *testing.T) {
-	dir := t.TempDir()
-	bin := copyBin(t, dir)
-	keep := filepath.Join(dir, "keep")
-	if err := os.Link(bin, keep); err != nil {
-		t.Fatal(err)
-	}
-	decoy := filepath.Join(t.TempDir(), "decoy")
-	if err := os.WriteFile(decoy, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd, done := start(t, bin)
-	afterSignalHook = func(exe string) {
-		_ = os.Remove(exe)
-		_ = os.Symlink(decoy, exe)
-	}
-	t.Cleanup(func() { afterSignalHook = nil })
-	if _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, keep)), []string{dir + "/"}); err != nil {
-		t.Fatal(err)
-	}
-	assertKilled(t, done)
-	if st, err := os.Stat(decoy); err != nil || st.Mode().Perm() != 0o644 {
-		t.Fatalf("decoy mode changed: %v %v", st, err)
-	}
-	if st, err := os.Stat(keep); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("original inode mode: %v %v", st, err)
-	}
-}
-
 func TestKillTempMalwareRejectsBadTempDirs(t *testing.T) {
 	for _, d := range []string{"/", "tmp/", ""} {
-		if _, err := KillTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
+		if _, _, err := killTempMalware(os.Getpid(), iocSet(t), []string{d}); err == nil {
 			t.Errorf("dir %q accepted", d)
 		}
 	}
@@ -395,7 +524,7 @@ func TestKillTempMalwareMemfd(t *testing.T) {
 	if i, err := Inspect(cmd.Process.Pid); err != nil || !i.Memfd {
 		testenv.Skip(t, fmt.Sprintf("exe not memfd-backed: %+v %v", i, err))
 	}
-	if _, err := KillTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t), DefaultTempDirs); !errors.Is(err, ErrMemfdOrDeleted) {
 		t.Fatalf("err = %v", err)
 	}
 	assertAlive(t, done)
@@ -417,3 +546,9 @@ func TestInspectLiveFileNamedDeleted(t *testing.T) {
 		t.Fatalf("misflagged: %+v", i)
 	}
 }
+
+func procDir(pid int) string { return fmt.Sprintf("/proc/%d", pid) }
+
+func fdPath(f *os.File) string { return "/proc/" + fdLink(f) }
+
+func openPath(path string) (*os.File, error) { return os.OpenFile(path, unix.O_PATH, 0) }

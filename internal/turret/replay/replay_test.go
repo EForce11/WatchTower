@@ -1,7 +1,10 @@
 package replay
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,7 +21,7 @@ func fixed(t time.Time) func() time.Time { return func() time.Time { return t } 
 
 func TestRecordSeenAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.json")
-	c, err := Open(path, fixed(now))
+	c, err := Open(path, fixed(now), slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +38,7 @@ func TestRecordSeenAndReopen(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("stat: %v %v", st, err)
 	}
-	c2, err := Open(path, fixed(now))
+	c2, err := Open(path, fixed(now), slog.Default())
 	if err != nil || !c2.Seen("a") {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -43,14 +46,14 @@ func TestRecordSeenAndReopen(t *testing.T) {
 
 func TestOpenPrunesExpired(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.json")
-	c, _ := Open(path, fixed(now))
+	c, _ := Open(path, fixed(now), slog.Default())
 	if err := c.Record("a", now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Record("b", now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	c2, err := Open(path, fixed(now.Add(2*time.Minute)))
+	c2, err := Open(path, fixed(now.Add(2*time.Minute)), slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +71,7 @@ func TestCorruptFileFailsClosed(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path, fixed(now)); err == nil {
+	if _, err := Open(path, fixed(now), slog.Default()); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -79,14 +82,14 @@ func TestLeftoverTmpIgnored(t *testing.T) {
 	if err := os.WriteFile(path+".stale.tmp", []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Open(path, fixed(now))
+	c, err := Open(path, fixed(now), slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Record("a", now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	c2, err := Open(path, fixed(now))
+	c2, err := Open(path, fixed(now), slog.Default())
 	if err != nil || !c2.Seen("a") {
 		t.Fatal(err)
 	}
@@ -97,13 +100,13 @@ func TestNullFileIsCorrupt(t *testing.T) {
 	if err := os.WriteFile(path, []byte("null"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path, fixed(now)); err == nil {
+	if _, err := Open(path, fixed(now), slog.Default()); err == nil {
 		t.Fatal("expected error")
 	}
 }
 
 func TestRecordRejectsDuplicate(t *testing.T) {
-	c, _ := Open(filepath.Join(t.TempDir(), "replay.json"), fixed(now))
+	c, _ := Open(filepath.Join(t.TempDir(), "replay.json"), fixed(now), slog.Default())
 	exp := now.Add(time.Hour)
 	if err := c.Record("a", exp); err != nil {
 		t.Fatal(err)
@@ -114,7 +117,7 @@ func TestRecordRejectsDuplicate(t *testing.T) {
 }
 
 func TestConcurrentRecordExactlyOnce(t *testing.T) {
-	c, _ := Open(filepath.Join(t.TempDir(), "replay.json"), fixed(now))
+	c, _ := Open(filepath.Join(t.TempDir(), "replay.json"), fixed(now), slog.Default())
 	exp := now.Add(time.Hour)
 	const n = 16
 	var wg sync.WaitGroup
@@ -145,7 +148,7 @@ func TestRecordPersistFailureLeavesCacheUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "replay.json")
-	c, _ := Open(path, fixed(now))
+	c, _ := Open(path, fixed(now), slog.Default())
 	exp := now.Add(time.Hour)
 	if err := c.Record("old", exp); err != nil {
 		t.Fatal(err)
@@ -166,7 +169,7 @@ func TestRecordPersistFailureLeavesCacheUnchanged(t *testing.T) {
 
 func TestFileModeAfterSecondWrite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.json")
-	c, _ := Open(path, fixed(now))
+	c, _ := Open(path, fixed(now), slog.Default())
 	exp := now.Add(time.Hour)
 	for _, id := range []string{"a", "b"} {
 		if err := c.Record(id, exp); err != nil {
@@ -180,10 +183,12 @@ func TestFileModeAfterSecondWrite(t *testing.T) {
 
 func TestRecordPrunesExpired(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.json")
-	c, _ := Open(path, fixed(now))
+	cur := now.Add(-2 * time.Hour)
+	c, _ := Open(path, func() time.Time { return cur }, slog.Default())
 	if err := c.Record("stale", now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	cur = now
 	if err := c.Record("fresh", now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -193,9 +198,31 @@ func TestRecordPrunesExpired(t *testing.T) {
 	}
 }
 
+// An id that has expired is forgotten, so it must not be accepted as a new one.
+func TestRecordRefusesExpired(t *testing.T) {
+	exp := now.Add(time.Minute)
+	cur := exp
+	path := filepath.Join(t.TempDir(), "replay.json")
+	c, _ := Open(path, func() time.Time { return cur }, slog.Default())
+	if err := c.Record("a", exp); err != nil { // the last moment, as in verify
+		t.Fatal(err)
+	}
+	for _, late := range []time.Duration{time.Millisecond, time.Second, time.Hour} {
+		cur = exp.Add(late)
+		for _, id := range []string{"a", "new"} {
+			if err := c.Record(id, exp); !errors.Is(err, ErrExpired) && !errors.Is(err, ErrSeen) {
+				t.Errorf("%s, %v late: %v", id, late, err)
+			}
+		}
+	}
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "new") {
+		t.Fatalf("recorded: %s", b)
+	}
+}
+
 func TestClockDrivesExpiry(t *testing.T) {
 	cur := now
-	c, err := Open(filepath.Join(t.TempDir(), "replay.json"), func() time.Time { return cur })
+	c, err := Open(filepath.Join(t.TempDir(), "replay.json"), func() time.Time { return cur }, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,5 +242,34 @@ func TestClockDrivesExpiry(t *testing.T) {
 	}
 	if err := c.Record("a", now.Add(time.Hour)); err != nil {
 		t.Fatalf("re-record after expiry: %v", err)
+	}
+}
+
+// A name this long leaves no room for the suffix of the temporary file, so the
+// rewrite fails like on a full disk, for root as well.
+var unwritableName = strings.Repeat("r", 250)
+
+func TestOpenGoesOnWithoutTheRewrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), unwritableName)
+	body := fmt.Sprintf(`{"old":%d,"live":%d}`, now.Add(-time.Hour).Unix(), now.Add(time.Hour).Unix())
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	c, err := Open(path, fixed(now), slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatalf("a full disk keeps Turret from starting: %v", err)
+	}
+	if c.Seen("old") || !c.Seen("live") {
+		t.Fatal("want only the expired id dropped")
+	}
+	if !strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("log = %q", logs.String())
+	}
+	if err := c.Record("new", now.Add(time.Hour)); err == nil || c.Seen("new") {
+		t.Fatalf("Record: err = %v, seen = %v; want it refused", err, c.Seen("new"))
+	}
+	if err := c.Record("live", now.Add(time.Hour)); !errors.Is(err, ErrSeen) {
+		t.Fatalf("a recorded id: err = %v", err)
 	}
 }

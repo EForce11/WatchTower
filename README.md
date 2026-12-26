@@ -32,7 +32,7 @@ What sets it apart from per-host tools like Fail2Ban:
 - **Deterministic authority:** a rule-based policy engine decides every action. AI is optional and advisory only.
 - **Bounded risk:** every automated action has a TTL. Destructive actions (kill process, isolate host, permanent ban) need an administrator's signature that Core cannot produce.
 
-> **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not, so WatchTower does not protect anything yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.4). See the [Roadmap](#roadmap).
+> **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not. On its own, Turret detects nothing except floods, and by default it only records those, so WatchTower does not protect a host yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.4). See the [Roadmap](#roadmap).
 
 ---
 
@@ -67,9 +67,16 @@ For full architecture details, see [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
+### ✅ Done (unreleased, Phase 1.5: Core-only decisions and Flood Guard)
+- Turret acts only on signed commands; the unsigned local path is gone
+- Kernel **Flood Guard**: per-source meters for new TCP connections, packets outside established connections, and concurrent connections. The default mode is `audit`: offenders are logged and written to `flood-events.jsonl`, and nothing is dropped
+- Bans and rate limits also cover forwarded traffic, such as containers; the Flood Guard also covers published container ports
+- `wt-turret doctor` and named degraded modes for hosts that lack a kernel feature or a privilege
+- 50 000 separate bans per address family tested
+
 ### ✅ Done (v0.4.0, Phase 1: `wt-turret`)
 - Root enforcement daemon on a Unix socket (`SO_PEERCRED`), single-instance lock, `panic-flush` rollback
-- Safety layer: self-preservation ranges, overlap refusal, origin×action policy, Reflex budget and /24 limiter
+- Safety layer: self-preservation ranges, overlap refusal, origin×action policy
 - Ed25519-signed commands with a persistent replay cache; Core-signed IOC bundle
 - nftables enforcement with bans that never shorten and survive restarts; PID-reuse-safe kills
 - Real-kernel tests in unprivileged network namespaces, also in CI
@@ -91,7 +98,7 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 ### 🔲 Planned
 | Phase | Focus | Target |
 |-------|-------|--------|
-| 1.5 | Core decides every response; kernel Flood Guard; container traffic covered | v0.5.0 |
+| 1.5 | Core decides every response; kernel Flood Guard; container traffic covered (implemented, not released) | v0.5.0 |
 | 2 | `wt-sentry`: normalized events, journald, Sigma engine, FIM, event spool | v0.6.0 |
 | 3 | `wt-core` + simple installation: correlation, scoring, **fleet immunity** (**first usable release**) | v0.7.0 |
 | 4 | `wt-cli`, human-in-the-loop approvals, Tailscale/WireGuard setup, backup | v0.8.0 |
@@ -112,6 +119,19 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 | Go | 1.26+ | Build toolchain |
 | buf | v1.50.0 | Lint and generate protobuf (`make dev-deps`) |
 | make | Any | Build automation |
+
+`wt-turret` needs Linux and root. What works depends on the kernel, not on the distribution:
+
+| Host | `wt-turret` can |
+|------|-----------------|
+| Linux 5.8+ with nf_tables (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
+| Linux 5.3–5.7 (Ubuntu 20.04) | do everything, but every local user can make kills hang until their time limit, and `doctor` reports `private_procfs` as missing |
+| Linux 4.18–5.2 (Debian 10, RHEL/Rocky 8) | ban, but not kill processes |
+| Containers without `CAP_NET_ADMIN` in their own network namespace | only observe: it enforces nothing |
+
+An unprivileged LXC container normally has `CAP_NET_ADMIN` in its own network namespace, so `wt-turret` can enforce there, but fewer bans fit (with the usual kernel settings about 8 000 IPv4 or 5 500 IPv6 bans). Run `wt-turret doctor` inside the container to see what works.
+
+These are expectations; CI tests only the kernel of its Ubuntu runner. The binary is static and does not need the `nft` tool. The Flood Guard enables connection tracking on the host, also in `audit`.
 
 ### Install
 
@@ -158,18 +178,82 @@ make verify
 make test-netns
 ```
 
+### Turret
+
+After building, first check what the host supports. This needs no configuration and leaves Turret's own table alone:
+
+```bash
+sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
+```
+
+There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.
+
+**1. Key pairs**, on another machine. The private keys do not belong on the protected host: whoever has one can sign commands, for example bans. Core will manage the automation key later. The admin key is for permanent bans and `KILL_PROCESS`; you can add it later.
+
+```bash
+for k in automation admin; do
+  openssl genpkey -algorithm ed25519 -out $k.key
+  openssl pkey -in $k.key -pubout -out $k.pub
+done
+```
+
+Copy only `automation.pub` and `admin.pub` to the protected host.
+
+**2. User, directories and files**, on the protected host. The uid of the user `watchtower` is the only one that may use Turret's socket, unless you set `allowed_uids`.
+
+```bash
+sudo useradd --system --user-group --no-create-home --shell /sbin/nologin watchtower
+sudo install -d -o root -g watchtower -m 0710 /etc/watchtower
+sudo install -d -m 0700 /etc/watchtower/admin_keys.d /var/lib/watchtower
+sudo install -m 0600 configs/turret.yaml /etc/watchtower/turret.yaml
+sudo install -m 0644 automation.pub /etc/watchtower/automation.pub
+sudo install -m 0644 admin.pub /etc/watchtower/admin_keys.d/admin.pub    # every *.pub here is an admin key
+sudo touch /etc/watchtower/whitelist.txt
+sudo install -m 0755 wt-turret /usr/local/sbin/wt-turret
+```
+
+- Keep the mode of `/etc/watchtower` and the whitelist file, even if it is empty. Otherwise a local user can keep the directory locked, and Turret then refuses new bans after a start ([§9](docs/architecture.md)).
+- Use `install` for the binary, not `mv`. On systems with SELinux a moved file keeps the label of your home directory, and systemd cannot start it (`203/EXEC`). `sudo restorecon /usr/local/sbin/wt-turret` repairs that.
+
+**3. Configure and start.** Set `agent_id` and `core_endpoint` in `/etc/watchtower/turret.yaml`, and put the addresses that must never be blocked into the whitelist file. Then:
+
+```bash
+sudo /usr/local/sbin/wt-turret serve --config /etc/watchtower/turret.yaml
+```
+
+Give the absolute path: on RHEL and its relatives `sudo` does not search `/usr/local/sbin`. For a systemd unit see the notes in [§3.4](docs/architecture.md).
+
+Until Core exists (Phase 3), nothing sends it commands, so the Flood Guard is the only part that acts by itself.
+
+**Review before you enforce.** In the default `audit` mode the Flood Guard drops nothing. A flood can therefore fill the connection tracking table of the kernel, and then new connections fail for everybody, whitelisted addresses included ([§9](docs/architecture.md)). Let it run for a while, then see which sources it would have blocked, and on which meter (`syn`, `pkt` or `conn`). This command needs `jq`:
+
+```bash
+sudo jq -r 'select(.kind == "offender_started") | "\(.source) \(.meter)"' \
+  /var/lib/watchtower/turret/flood-events.jsonl | sort | uniq -c | sort -rn
+```
+
+Without `jq`, `sudo grep offender_started /var/lib/watchtower/turret/flood-events.jsonl` shows the same events, one JSON object per line. Older events are in `flood-events.jsonl.1`. Look for addresses you know: a reverse proxy, a monitoring or backup host, or an address shared by many users. Containers appear only if they flood the host itself or a published port: the connections they open to other machines are not metered. Add trusted addresses to `whitelist_file` (Turret then never bans them either), or raise the thresholds under `flood_guard`. Then change `mode` in the existing `flood_guard` block (a second block keeps the config from loading) and restart Turret. Bans survive the restart:
+
+```yaml
+flood_guard:
+  mode: enforce    # was: audit
+  # leave the other keys as they are
+```
+
+A blocked source is released `block_for` (default 60 seconds) after its flood ends.
+
 ### Turret emergency rollback
 
 `wt-turret` bans through its own nftables table and re-applies the persisted bans (`<state_dir>/bans.json`) on every start. If a ban ever locks you out (no config needed):
 
 ```bash
 sudo systemctl stop wt-turret            # or stop the process
-sudo ./wt-turret panic-flush --clear-state
+sudo /usr/local/sbin/wt-turret panic-flush --clear-state    # the absolute path always works
 # fix the cause of the lockout, then start wt-turret again
 sudo systemctl start wt-turret
 ```
 
-`--clear-state` also renames `bans.json` to `bans.json.flushed-<unix seconds>` (kept for forensics; `--state-dir DIR` overrides the default `/var/lib/watchtower/turret`). Without it the table is removed but the bans come back on the next start. Stop the daemon first: while it runs, its firewall calls fail because the table is gone.
+`--clear-state` also renames `bans.json` to `bans.json.flushed-<unix seconds>` (kept for forensics; `--state-dir DIR` overrides the default `/var/lib/watchtower/turret`). Without it the table is removed but the bans come back on the next start. Stop the daemon first: a running daemon writes `bans.json` again. If you do run `panic-flush` beside it, the daemon enforces nothing until it is restarted. Do not use `nft delete table` instead: a running daemon restores a table that disappears without `panic-flush`.
 
 ---
 
@@ -180,13 +264,16 @@ WatchTower/
 ├── cmd/
 │   ├── wt-core/         # Central server
 │   ├── wt-sentry/       # Monitoring agent
+│   ├── wt-turret/       # Enforcement daemon (root)
 │   └── wt-cli/          # Management CLI (stub)
 ├── proto/               # Protobuf sources (watchtower/synapse/v1)
 ├── internal/
 │   ├── config/          # Configuration loading
 │   ├── core/store/      # SQL migrator and database bootstrap
 │   ├── rules/           # Rule layout and WES mapping validation
-│   └── sentry/          # Log watcher, pattern matcher, metrics
+│   ├── sentry/          # Log watcher, pattern matcher, metrics
+│   ├── testenv/         # Test helper for environment-dependent skips
+│   └── turret/          # Safety layer, signatures, nftables, Flood Guard, doctor
 ├── pkg/
 │   └── synapse/v1/      # Generated protobuf/gRPC code and IPC framing
 ├── deployments/
@@ -195,11 +282,10 @@ WatchTower/
 ├── configs/             # Example configuration files
 ├── test/
 │   └── integration/     # End-to-end integration tests
-├── docs/                # Architecture (v3.4), CI guide and archived revisions
-└── scripts/             # Developer helper scripts
+└── docs/                # Architecture (v3.4), CI guide and archived revisions
 ```
 
-The target layout (`cmd/wt-turret` and the remaining packages) and the plan for each existing package are in [§8 of the architecture document](docs/architecture.md#8-migration-from-the-current-codebase).
+The target layout and the plan for each existing package are in [§8 of the architecture document](docs/architecture.md#8-migration-from-the-current-codebase).
 
 ---
 

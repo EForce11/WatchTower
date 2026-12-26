@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -42,8 +43,8 @@ var kindByName = map[string]nft.Kind{
 
 // loadStore reads the state file, dropping records that expired before now.
 // A missing file is an empty store; a corrupt one is an error (fail closed).
-// If records were dropped the file is rewritten.
-func loadStore(path string, now time.Time) (*banStore, error) {
+// If records were dropped the file is rewritten; a failure of that is only logged.
+func loadStore(path string, now time.Time, log *slog.Logger) (*banStore, error) {
 	s := &banStore{path: path, recs: map[recKey]int64{}}
 	b, err := os.ReadFile(path) //nolint:gosec // operator-configured state path
 	if errors.Is(err, os.ErrNotExist) {
@@ -70,7 +71,9 @@ func loadStore(path string, now time.Time) (*banStore, error) {
 	}
 	if pruned {
 		if err := s.persist(now); err != nil {
-			return nil, err
+			// A full disk must not keep the recorded bans from being enforced. The
+			// file still holds all of them.
+			log.Error("rewriting the ban state without its expired records failed; going on", "file", path, "err", err)
 		}
 	}
 	return s, nil
@@ -105,17 +108,29 @@ func (s *banStore) put(k recKey, exp int64) {
 	s.recs[k] = exp
 }
 
-func (s *banStore) hasPerm(p netip.Prefix) bool {
-	_, ok := s.recs[recKey{p, nft.KindPerm}]
-	return ok
+// overlap returns the recorded bans that affect p at now.
+func (s *banStore) overlap(p netip.Prefix, now time.Time) nft.Overlap {
+	var o nft.Overlap
+	for k, exp := range s.recs {
+		switch {
+		case k.kind == nft.KindRateLimit || (exp != 0 && exp <= now.Unix()) || !k.prefix.Overlaps(p):
+		case k.prefix.Bits() <= p.Bits():
+			c := nft.Covering{Kind: k.kind, Prefixes: []netip.Prefix{k.prefix}}
+			if exp != 0 {
+				c.Deadline = time.Unix(exp, 0)
+			}
+			o.Covering = append(o.Covering, c)
+		default:
+			o.Inside++
+		}
+	}
+	return o
 }
 
 // deletePrefix removes every record with exactly this prefix.
 func (s *banStore) deletePrefix(p netip.Prefix) {
-	for k := range s.recs {
-		if k.prefix == p {
-			delete(s.recs, k)
-		}
+	for _, k := range kindByName {
+		delete(s.recs, recKey{p, k})
 	}
 }
 

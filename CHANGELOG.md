@@ -9,8 +9,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Phase 1.5 (Core-only decisions and the kernel Flood Guard).
+
+**Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
+
+**Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know.
+
+### Added
+- Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered. The connection meter does not count a source while it is listed, and it counts at most 250 new connections per second over all sources, so neither one source with very many connections nor many sources together can keep a CPU core busy. During a flood of new connections it can therefore miss sources; the other two meters are not affected
+- Offender events (`offender_started`, `offender_ended`) in the log and in `<state_dir>/flood-events.jsonl`, which is rotated at 10 MiB with one previous file kept
+- `wt-turret doctor` checks what the kernel and the current privileges allow. `thread_isolation` is missing, for example, in a container with the default seccomp profile of Docker: kills work there, but one that hangs in the kernel when Turret ends keeps a new Turret from starting. `private_procfs` is missing without `CAP_SYS_ADMIN` or before Linux 5.8: every user can then make kills hang until their time limit. `kill_rights` names each missing privilege for killing processes of other users (`CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`) with its effect. It exits with 0 (full), 1 (degraded) or 2 (cannot enforce). It also says if a running daemon has no firewall table
+- Degraded modes, each named in the log: observe-only without nf_tables or `CAP_NET_ADMIN`; no Flood Guard and no `RATE_LIMIT` without the needed kernel expressions; no process kill without pidfd
+- 50 000 separate bans per address family are tested; without root in the initial user namespace (for example in a container) the limit is lower. A ban that does not fit, or would push out another one, is answered with `FAILED`, and recorded bans that do not fit are logged, kept in `bans.json` and enforced as room appears
+- A warning in the log when an address becomes protected although a recorded ban affects it, naming both
+
 ### Changed
+- **Breaking:** Turret accepts only signed commands. Every unsigned request is refused
+- Bans and rate limits now also cover all forwarded traffic, in both directions. Before, a banned address could still reach containers. The Flood Guard also covers connections to published container ports, but not the connections that containers open to other machines, so a container with very many of them is not cut off
+- `RATE_LIMIT` is per source: each address has its own 2 packets per second. Before, all limited addresses shared one budget
+- `UNBAN` answers `FAILED` when a wider ban still blocks the address, changes nothing, and names the ban to lift instead. Before, it answered `APPLIED` although the address stayed blocked. `UNBAN` of a range says how many narrower bans remain inside it. If a permanent ban covers the address, the automation key gets `REFUSED_SAFETY`.
+- Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace. In `audit` a flood can fill its table, and then new connections fail for protected addresses too (`docs/architecture.md` §9)
+- Log entries that a client of the socket can cause as often as it wants are limited: per minute at most 20 about connections, 20 about requests without a valid signature, 20 about signed commands that are expired or otherwise not valid, and one for each command that was already processed (at most 1000), followed by the number of those left out. All other decisions on signed commands are logged
+- `wt-turret serve` limits itself to 1024 open files
+- Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
+- `wt-turret` leaves its socket file in place when it ends; the next start replaces it
+- Turret sets the mode of its state directory to `0700`. It does not start if others can read the directory and it holds files but no `turret.lock`
+- `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. This also works while the daemon is starting, from the moment its process exists. A daemon that a script starts after `panic-flush` has ended enforces again. With `--clear-state` it warns if the daemon is still running
 - Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
+
+### Removed
+- The Reflex path: unsigned requests from Sentry, their budget and the per-prefix limiter, with the settings `reflex_budget` and `prefix_limiter`
+- `TURRET_RESULT_REFUSED_BUDGET` and the `reflex` field of `TurretRequest` from the protobuf contract; their numbers and names are reserved
+
+### Fixed
+These bugs were in v0.4.0:
+- **Security:** `KILL_TEMP_MALWARE` could change the mode of a system program to `0600`, for example of `sshd`. It took a local user who ran the program under a path in `/tmp` with a bind mount in a mount namespace of their own, and an IOC bundle with the hash of that program, which a compromised Core can sign. Turret now requires the file at that path in its own view to be the one that runs, and it does not change the mode of a file with more than one hard link. A process with a private `/tmp` is refused, as is an executable on a mount below a temp directory
+- **Security:** malware could make `KILL_TEMP_MALWARE` run for hours without an answer: by ending its process and making its file endless when Turret opened it, or by locking the file. Eight such commands kept Turret from taking any other command, and from ending on `SIGTERM`. Turret now reads at most 512 MiB, gives up after 30 seconds with `FAILED` if it has not killed the process by then, and does not wait for a lease on the file
+- **Security:** kills that run long or hang no longer hold up other commands. At most 2 `KILL_TEMP_MALWARE` and 2 `KILL_PROCESS` run at once, each with places of their own; a further one is answered with `FAILED` and "busy", and the same signed command can be sent again. Turret takes 16 connections instead of 8, more than commands can wait for a kill
+- `KILL_TEMP_MALWARE` answered `FAILED` although it had killed the process, if the mode of the file could not be changed. It now answers `APPLIED` and says that the mode was not changed, or may still change if the `chmod` takes longer than 2 seconds
+- After Turret was killed while a kill hung in the kernel, a new one did not start (`another wt-turret is running`)
+- **Security:** a `command_id` could have up to 64 KiB and was written to the disk with every later command. A `command_id` or `target` longer than 64 bytes is now refused
+- The shutdown of `wt-turret serve` had no time limit. It now waits at most 5 seconds for commands that still run and logs the ones it cuts off. Then it waits at most 30 seconds for its background jobs and for saving its state; if that is not enough, it exits with 1, and `bans.json` is as it was last saved. A command that comes after the state was saved changes nothing
+- `wt-turret serve` exited with 1 on a full disk although every ban was saved
+- **Security:** any local user could make Turret hang by keeping a directory locked, for example `/run`, `/run/systemd`, `/tmp` or `/proc`: its start, the refresh of the protected addresses together with the check of the firewall table, and kills. A compromised Sentry could do the same with `/run/watchtower`. Each of these calls now has a time limit and a safe result, see "File system access" in §3.4 of the architecture. `/run/watchtower` now has mode `0710` instead of `0750`, and Turret corrects it at every start. New bans are refused while a file with protected addresses has not answered since the start
+- `KILL_TEMP_MALWARE` did not kill malware that renamed its own file after Turret had checked the path. Malware that renames its file in a loop is still refused in part of the attempts
+- The answer to a kill was lost if the path of the executable was not valid UTF-8
+- **Security:** an ordinary user could make a process immune against `KILL_PROCESS`: by running it as `/usr/local/bin/wt-turret` in a mount namespace of their own, by putting other code into an installed `wg`, `sshd` or `wt-*`, or by letting the first thread of the process end, which also worked against `KILL_TEMP_MALWARE`. Immunity by name now also needs uid 0 (or, for `wt-sentry` and `wt-core`, a uid in `allowed_uids`) and the installed file, and kernel threads are recognized by a flag that only the kernel can set
+- A copy of a signed command could be applied a second time if it arrived just before the command expired and then had to wait
+- On hosts with systemd-resolved the real DNS resolvers were not protected, so a ban could cut off name resolution. Turret now also reads `/run/systemd/resolve/resolv.conf`
+- Large ban sets were silently cut in the kernel while Turret reported success: of 2000 bans, only 740 were enforced
+- A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced
+- Bans were lost when the firewall table had to be rebuilt without a `bans.json`, and bans found in the kernel without a `bans.json` were not recorded, so they disappeared later
+- A ban lasted too long if the clock was corrected forward after Turret started, for example on a Raspberry Pi without a real-time clock. It now ends within a minute of the right time
+- A ban ended too early if the clock was set back after it was added, because the kernel kept counting down the old time
+- Bans kept across a restart could end early, by about the time it takes to list the set (up to about 2 seconds with 50 000 bans)
+- When another program removed or changed the firewall table (`nft flush ruleset`, a reload of `nftables.service`), all bans were off until a restart. Turret now notices within a minute, logs an error and restores the table with all bans. `UNBAN` also works while the table is missing
+- `wt-turret serve` did not start on a full disk if a recorded ban or command id had expired. It now logs the failed write and enforces the recorded bans; commands fail until there is room
 
 ---
 

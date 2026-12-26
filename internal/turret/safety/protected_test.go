@@ -1,12 +1,18 @@
 package safety
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/turret/config"
 )
@@ -48,6 +54,7 @@ func newFixture(t *testing.T) fixture {
 		RouteFiles: [2]string{write(t, d, "route", route4), write(t, d, "ipv6_route", route6)},
 		ResolvConf: write(t, d, "resolv.conf", "# c\nsearch example\nnameserver 9.9.9.9\nnameserver 2620:fe::fe\nnameserver 2620:fe::9%eth0\nnameserver fe80::53%eth0\n"),
 	}
+	src.ResolvedConf = filepath.Join(d, "none")
 	return fixture{cfg, src, d}
 }
 
@@ -179,5 +186,167 @@ func TestDiscoverStripsZonesAndRejectsBadInputs(t *testing.T) {
 	f.cfg.WhitelistFile = write(t, f.dir, "wide.txt", "::ffff:0:0/64\n")
 	if _, err := Discover(f.cfg, f.src); err == nil {
 		t.Error("unusable mapped whitelist prefix must error")
+	}
+}
+
+const stubResolv = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+
+// systemd-resolved lists itself in /etc/resolv.conf and the resolvers it asks
+// only in a file of its own.
+func TestDiscoverResolversBehindSystemdResolved(t *testing.T) {
+	f := newFixture(t)
+	f.src.ResolvConf = write(t, f.dir, "stub.conf", stubResolv)
+	var logs bytes.Buffer
+	f.src.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	upstream := []string{"9.9.9.9/32", "2620:fe::fe/128", "2620:fe::9/128"}
+	discover := func() *Protected {
+		t.Helper()
+		p, err := Discover(f.cfg, f.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.src.Previous = p
+		return p
+	}
+	protects := func(p *Protected, want bool, addrs ...string) {
+		t.Helper()
+		for _, a := range addrs {
+			if _, hit := p.Overlaps(netip.MustParsePrefix(a)); hit != want {
+				t.Errorf("%s protected = %v, want %v", a, hit, want)
+			}
+		}
+	}
+
+	protects(discover(), false, upstream...) // the file does not exist
+	if logs.Len() != 0 {
+		t.Fatalf("a missing file was logged: %s", logs.String())
+	}
+
+	f.src.ResolvedConf = write(t, f.dir, "resolved.conf", "nameserver 9.9.9.9\nnameserver 2620:fe::fe\nnameserver 2620:fe::9%eth0\n")
+	protects(discover(), true, upstream...)
+
+	// A bad line costs nothing that is readable now or was before.
+	write(t, f.dir, "resolved.conf", "nameserver 1.1.1.1\nnameserver nonsense\n")
+	protects(discover(), true, append(upstream, "1.1.1.1/32")...)
+	protects(discover(), true, append(upstream, "1.1.1.1/32")...)
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
+		t.Fatalf("logged %d times, want once: %s", n, logs.String())
+	}
+
+	// Neither does a file that cannot be read, nor one that would block.
+	f.src.ResolvedConf = filepath.Join(f.dir, "fifo")
+	if err := unix.Mkfifo(f.src.ResolvedConf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	protects(discover(), true, append(upstream, "1.1.1.1/32")...)
+	f.src.ResolvedConf = f.dir
+	protects(discover(), true, append(upstream, "1.1.1.1/32", "10.8.0.1/32")...)
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), f.dir) {
+		t.Fatalf("log = %s", logs.String())
+	}
+
+	// A good file replaces everything before it.
+	f.src.ResolvedConf = write(t, f.dir, "resolved.conf", "nameserver 8.8.8.8\n")
+	p := discover()
+	protects(p, true, "8.8.8.8/32")
+	protects(p, false, append(upstream, "1.1.1.1/32")...)
+}
+
+func TestDiscoverReadsResolvedFileWithoutPrevious(t *testing.T) {
+	f := newFixture(t)
+	f.src.ResolvedConf = f.dir // cannot be read
+	f.src.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	p, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hit := p.Overlaps(netip.MustParsePrefix("9.9.9.9/32")); !hit {
+		t.Fatal("the resolvers of /etc/resolv.conf are not protected")
+	}
+}
+
+// The directory of that file belongs to systemd-resolved, not to root. Whatever
+// is there, Turret starts, and spends little on it.
+func TestResolvedFileIsBounded(t *testing.T) {
+	many := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "nameserver 203.0.%d.%d\n", 100+i/200, 1+i%200)
+		}
+		return b.String()
+	}
+	const first = "203.0.100.1/32"
+	for name, tc := range map[string]struct {
+		body   string
+		link   bool
+		want   int // servers
+		logged string
+	}{
+		"32 servers":          {many(32), false, 32, ""},
+		"the same 100 times":  {strings.Repeat("nameserver 203.0.100.1\n", 100), false, 1, ""},
+		"33 servers":          {many(33), false, 32, "more than 32"},
+		"64 KiB":              {many(3) + strings.Repeat("#", 64<<10-len(many(3))), false, 3, ""},
+		"larger":              {many(3) + "#" + strings.Repeat("\n", 64<<10) + "nameserver 203.0.113.9\n", false, 3, "larger than"},
+		"cut within a server": {many(3) + strings.Repeat("\n", 64<<10-len(many(3))-len("nameserver 203.0.113.9")) + "nameserver 203.0.113.99\n", false, 3, "larger than"},
+		"one long line":       {many(3) + "nameserver " + strings.Repeat("x", 100<<10), false, 3, "larger than"},
+		"many bad lines":      {many(3) + strings.Repeat("nameserver "+strings.Repeat("x", 1000)+"\n", 60), false, 3, "nameserver"},
+		"symlink":             {many(3), true, 0, "resolved.conf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			base, err := Discover(f.cfg, f.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.src.ResolvedConf = write(t, f.dir, "resolved.conf", tc.body)
+			if tc.link {
+				f.src.ResolvedConf = filepath.Join(t.TempDir(), "resolved.conf")
+				if err := os.Symlink(filepath.Join(f.dir, "resolved.conf"), f.src.ResolvedConf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var logs bytes.Buffer
+			f.src.Log = slog.New(slog.NewTextHandler(&logs, nil))
+			for range 2 {
+				p, err := Discover(f.cfg, f.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := len(p.Prefixes()) - len(base.Prefixes()); n != tc.want {
+					t.Fatalf("%d servers, want %d", n, tc.want)
+				}
+				if _, hit := p.Overlaps(netip.MustParsePrefix(first)); hit != (tc.want > 0) {
+					t.Fatalf("the first server is protected: %v", hit)
+				}
+				f.src.Previous = p
+			}
+			if l := logs.String(); (l == "") != (tc.logged == "") || !strings.Contains(l, tc.logged) || strings.Count(l, "\n") > 1 || len(l) > 1500 {
+				t.Fatalf("log of %d bytes = %.2000s", len(l), l)
+			}
+		})
+	}
+}
+
+// A damaged file that changes all the time must not make the list grow.
+func TestKnownResolversAreBounded(t *testing.T) {
+	f := newFixture(t)
+	f.src.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	base, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		f.src.ResolvedConf = write(t, f.dir, "resolved.conf", fmt.Sprintf("nameserver 203.0.113.%d\nnameserver nonsense\n", i))
+		p, err := Discover(f.cfg, f.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, want := len(p.Prefixes())-len(base.Prefixes()), min(i+1, 32); n != want {
+			t.Fatalf("%d servers after %d files, want %d", n, i+1, want)
+		}
+		if _, hit := p.Overlaps(netip.MustParsePrefix(fmt.Sprintf("203.0.113.%d/32", i))); !hit {
+			t.Fatal("the current server is not protected")
+		}
+		f.src.Previous = p
 	}
 }

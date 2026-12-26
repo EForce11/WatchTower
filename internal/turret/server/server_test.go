@@ -15,12 +15,15 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/testenv"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 func echo(req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
 	return &synapsev1.TurretResponse{
-		Id:     req.GetReflex().GetRequestId(),
+		Id:     string(req.GetSigned().GetPayload()),
 		Result: synapsev1.TurretResult_TURRET_RESULT_APPLIED,
 	}
 }
@@ -69,7 +72,7 @@ func dial(t *testing.T, path string) *net.UnixConn {
 }
 
 func request(id string) *synapsev1.TurretRequest {
-	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Reflex{Reflex: &synapsev1.ReflexRequest{RequestId: id}}}
+	return &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{Payload: []byte(id)}}}
 }
 
 func roundTrip(t *testing.T, c net.Conn, id string) (*synapsev1.TurretResponse, error) {
@@ -179,17 +182,18 @@ func TestSocketMode(t *testing.T) {
 	}
 }
 
-func TestCancelStopsServeAndRemovesSocket(t *testing.T) {
+func TestCancelStopsServe(t *testing.T) {
 	s := start(t, []int{os.Getuid()})
 	c := dial(t, s.path)
 	if _, err := roundTrip(t, c, "a"); err != nil {
 		t.Fatal(err)
 	}
 	s.stop() // active connection must not block shutdown
-	if _, err := os.Lstat(s.path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("socket still present: %v", err)
-	}
 	expectClosed(t, c)
+	// The socket stays, because removing it could hang, but nobody is there.
+	if _, err := net.Dial("unix", s.path); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("connecting afterwards: %v", err)
+	}
 }
 
 func TestStaleSocketReplacedButNotRegularFile(t *testing.T) {
@@ -235,6 +239,37 @@ func TestLiveSocketNotReplaced(t *testing.T) {
 	c := dial(t, s.path)
 	if r, err := roundTrip(t, c, "still"); err != nil || r.GetId() != "still" {
 		t.Fatalf("resp = %v err = %v", r, err)
+	}
+}
+
+// A daemon that is busy does not take connections for a while. Its socket is not
+// stale for that.
+func TestSocketWithFullQueueNotReplaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turret.sock")
+	socket := func() int {
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		return fd
+	}
+	addr := &unix.SockaddrUnix{Name: path}
+	live := socket()
+	if err := errors.Join(unix.Bind(live, addr), unix.Listen(live, 0)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		err := unix.Connect(socket(), addr)
+		if errors.Is(err, unix.EAGAIN) {
+			break
+		}
+		if err != nil || i == 10 {
+			t.Fatalf("the queue does not get full: %v", err)
+		}
+	}
+	if _, err := New(path, -1, []int{os.Getuid()}, echo, quiet); err == nil || !strings.Contains(err.Error(), "turret already running") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -295,5 +330,72 @@ func TestBackoff(t *testing.T) {
 	}
 	if isTransient(errors.New("x")) || isTransient(net.ErrClosed) {
 		t.Fatal("misclassified")
+	}
+}
+
+// Who may connect can do it as fast as they want.
+func TestBadConnectionsDoNotFloodTheLog(t *testing.T) {
+	const n = 200
+	gone := make(chan struct{}) // the client of a request "wait"
+	for _, tt := range []struct {
+		name, msg string
+		flood     func(t *testing.T, path string)
+	}{
+		{"bad frames", "turret read frame", func(t *testing.T, path string) {
+			for range n {
+				c := dial(t, path)
+				_, _ = c.Write([]byte{0, 0, 0, 5, 0xff, 0xff, 0xff, 0xff, 0xff})
+				expectClosed(t, c)
+			}
+		}},
+		{"too many connections", "turret connection limit reached", func(t *testing.T, path string) {
+			for range MaxConns {
+				if _, err := roundTrip(t, dial(t, path), "a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range n {
+				expectClosed(t, dial(t, path))
+			}
+		}},
+		{"answers that nobody takes", "turret write frame", func(t *testing.T, path string) {
+			for range n {
+				c := dial(t, path)
+				if err := synapsev1.WriteFrame(c, request("wait")); err != nil {
+					t.Fatal(err)
+				}
+				_ = c.Close()
+				gone <- struct{}{}
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs testenv.LogBuffer
+			path := filepath.Join(t.TempDir(), "turret.sock")
+			s, err := New(path, -1, []int{os.Getuid()}, func(req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
+				resp := echo(req)
+				if resp.GetId() == "wait" {
+					<-gone
+				}
+				return resp
+			}, slog.New(slog.NewTextHandler(&logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- s.Serve(ctx) }()
+			tt.flood(t, path)
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			if !strings.Contains(logs.String(), tt.msg) {
+				t.Errorf("no entry %q:\n%s", tt.msg, logs.String())
+			}
+			if got := strings.Count(logs.String(), "\n"); got > 50 {
+				t.Errorf("%d entries about %d connections", got, n)
+			}
+		})
 	}
 }

@@ -1,4 +1,4 @@
-.PHONY: verify proto proto-lint proto-check build test integration-test integration-test-race clean run-core run-sentry dev-deps test-rules test-netns fmt lint cover cover-html check-coverage help all
+.PHONY: verify proto proto-lint proto-check build test integration-test integration-test-race clean run-core run-sentry dev-deps test-rules test-netns test-model fmt lint cover cover-html check-coverage help all
 
 # Make `go install`ed tools (protoc-gen-go, protoc-gen-go-grpc) visible
 # even when $(go env GOPATH)/bin is not on the user's shell PATH.
@@ -36,13 +36,13 @@ verify: proto-check
 	fi
 	@echo "Verify complete"
 
-# Build all binaries
+# Build all binaries, static like the released ones
 build: proto
 	@echo "🔨 Building binaries..."
 	@for dir in cmd/*/; do \
 		name=$$(basename $$dir); \
-		echo "go build -o $$name ./$$dir"; \
-		go build -o $$name ./$$dir || exit 1; \
+		echo "CGO_ENABLED=0 go build -o $$name ./$$dir"; \
+		CGO_ENABLED=0 go build -o $$name ./$$dir || exit 1; \
 	done
 	@echo "✅ Build complete"
 
@@ -56,11 +56,19 @@ test:
 test-rules:
 	go test ./internal/rules/
 
-# Run nftables netns tests (unprivileged: user + network namespace). -p 1:
-# both packages share the namespace and the one watchtower table (the smoke
+# Run the tests that need namespaces: nftables, and which processes are immune
+# (unprivileged: user + network namespace). -p 1:
+# the packages share the namespace and the one watchtower table (the smoke
 # test's panic-flush deletes it), so they must not run concurrently.
+# Then a short model test; docs/ci.md says how to run a long one.
+NETNS_TEST = unshare --user --map-root-user --net env GOPROXY=off GOFLAGS=-mod=readonly go test -p 1 -tags netns
 test-netns:
-	unshare --user --map-root-user --net env GOPROXY=off GOFLAGS=-mod=readonly go test -p 1 -tags netns -race ./internal/turret/nft/ ./cmd/wt-turret/
+	$(NETNS_TEST) -race ./internal/turret/nft/ ./internal/turret/capability/ ./internal/turret/proc/ ./internal/turret/bounded/ ./internal/turret/panicflag/ ./internal/turret/safety/ ./cmd/wt-turret/
+	$(NETNS_TEST) -race -run '^TestModel$$' ./internal/turret/engine/
+
+# Run only the model test, for as long as WT_MODEL_SEEDS and WT_MODEL_STEPS say
+test-model:
+	$(NETNS_TEST) -count=1 -timeout 0 -run '^TestModel$$' ./internal/turret/engine/
 
 # Run integration test only
 integration-test:
@@ -150,7 +158,8 @@ help:
 	@echo "Test:"
 	@echo "  make test               - Run all tests"
 	@echo "  make test-rules         - Run rule-pack tests"
-	@echo "  make test-netns         - Run nftables tests in a network namespace"
+	@echo "  make test-netns         - Run the nftables and process tests that need namespaces"
+	@echo "  make test-model         - Run the firewall model test (WT_MODEL_SEEDS, WT_MODEL_STEPS)"
 	@echo "  make integration-test   - Run integration test"
 	@echo "  make cover              - Generate coverage report (terminal)"
 	@echo "  make cover-html         - Open coverage report in browser"

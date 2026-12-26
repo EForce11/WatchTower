@@ -5,20 +5,25 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Info describes a process as seen through /proc.
 type Info struct {
 	PID, PPID int
+	UID       int // the real one, in the user namespace of this process
 	Exe       string
 	StartTime uint64
 	Deleted   bool
 	Memfd     bool
-	Kernel    bool
+	Kernel    bool // a kernel thread
+
+	dir string // the directory below /proc of the thread that Exe and UID are from
 }
 
 var (
@@ -36,93 +41,171 @@ var (
 
 const deletedSuffix = " (deleted)"
 
-// Inspect reads /proc/<pid>/{exe,stat}.
+// kernelThread is PF_KTHREAD in the flags of /proc/<pid>/stat. Nothing in user
+// space can set it, unlike the other signs of a kernel thread: a process whose
+// first thread has ended has no exe either, and in a container PID 2 is an
+// ordinary process.
+const kernelThread = 0x00200000
+
+// Inspect reads what /proc says about pid.
 func Inspect(pid int) (Info, error) {
-	dir := "/proc/" + strconv.Itoa(pid)
-	statRaw, err := os.ReadFile(dir + "/stat")
-	if err != nil {
-		return Info{}, fmt.Errorf("proc: read stat: %w", err)
+	i, exe, err := inspect(nil, pid)
+	if exe != nil {
+		_ = exe.Close()
 	}
-	ppid, start, err := parseStat(string(statRaw))
-	if err != nil {
-		return Info{}, err
-	}
-	i := Info{PID: pid, PPID: ppid, StartTime: start}
-	exe, err := os.Readlink(dir + "/exe")
-	switch {
-	case errors.Is(err, syscall.ENOENT):
-		// stat exists but exe does not: a kernel thread (or a zombie).
-		i.Kernel = true
-	case err != nil:
-		return Info{}, fmt.Errorf("proc: read exe: %w", err)
-	default:
-		if strings.HasPrefix(exe, "/memfd:") {
-			i.Memfd = true
-		}
-		if strings.HasSuffix(exe, deletedSuffix) {
-			// A live file may legitimately be named "... (deleted)"; confirm
-			// through the inode behind the magic link (fail closed on error).
-			var st syscall.Stat_t
-			if err := syscall.Stat(dir+"/exe", &st); err != nil || st.Nlink == 0 {
-				i.Deleted = true
-				exe = strings.TrimSuffix(exe, deletedSuffix)
-			}
-		}
-		i.Exe = exe
-	}
-	if pid == 2 || ppid == 2 {
-		i.Kernel = true
-	}
-	return i, nil
+	return i, err
 }
 
-// parseStat extracts ppid (field 4) and starttime (field 22). Parsing starts
-// after the last ')' so command names with spaces or parentheses are safe.
-func parseStat(s string) (ppid int, start uint64, err error) {
+// StartTime returns when pid was started, like Info.StartTime: in clock ticks,
+// 100 per second, since the machine started, including suspend.
+func StartTime(pid int) (uint64, error) {
+	st, err := readStat(pid)
+	return st.start, err
+}
+
+// inspect also returns the executable, opened with O_PATH, that Exe is the path
+// of. There is none for a kernel thread. Nothing here waits for the file system
+// of the executable, which can belong to the process: it could answer never. a is
+// the kill that this is for, or nil.
+func inspect(a *attempt, pid int) (Info, *os.File, error) {
+	st, err := readStat(pid)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	i := Info{PID: pid, PPID: st.ppid, StartTime: st.start, Kernel: st.flags&kernelThread != 0}
+	if i.Kernel {
+		return i, nil, nil
+	}
+	exe, dir, err := openExe(a, pid)
+	if err != nil {
+		return Info{}, nil, fmt.Errorf("proc: open exe: %w", err)
+	}
+	i.dir = dir
+	if err := i.readExe(exe); err != nil {
+		_ = exe.Close()
+		return Info{}, nil, err
+	}
+	// After exe: a process that root starts and that then gives up its uid must
+	// not count as root with what it runs later.
+	if i.UID, err = realUID(dir); err != nil {
+		_ = exe.Close()
+		return Info{}, nil, err
+	}
+	return i, exe, nil
+}
+
+// openExeTries is how often openExe looks for a thread that lives long enough.
+const openExeTries = 100
+
+// openExe opens the executable of pid and returns the /proc directory it found
+// it in. When the first thread has ended, only the others have an exe. All
+// threads of a process have the same.
+func openExe(a *attempt, pid int) (exe *os.File, dir string, err error) {
+	dir = strconv.Itoa(pid)
+	if exe, err = procfs.Open(dir+"/exe", unix.O_PATH); !errors.Is(err, unix.ENOENT) {
+		return exe, dir, err
+	}
+	for range openExeTries {
+		if err := a.err(); err != nil { // a process can have very many threads
+			return nil, "", err
+		}
+		tasks := strconv.Itoa(pid) + "/task"
+		threads, err := procfs.Names(tasks)
+		if err != nil {
+			return nil, "", err
+		}
+		for _, t := range threads {
+			dir = tasks + "/" + t
+			exe, err := procfs.Open(dir+"/exe", unix.O_PATH)
+			if err == nil {
+				return exe, dir, nil
+			}
+			if !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+				return nil, "", err
+			}
+		}
+	}
+	return nil, "", errors.New("the process has ended")
+}
+
+// fdLink is a link below /proc to an open file: its target is the path of the
+// file. It is valid only on the calling thread, because a kill has descriptors of
+// its own (see bounded.OnThread).
+func fdLink(f *os.File) string { return fmt.Sprintf("thread-self/fd/%d", f.Fd()) }
+
+func (i *Info) readExe(exe *os.File) error {
+	path, err := procfs.Readlink(fdLink(exe))
+	if err != nil {
+		return fmt.Errorf("proc: read exe: %w", err)
+	}
+	i.Memfd = strings.HasPrefix(path, "/memfd:")
+	if strings.HasSuffix(path, deletedSuffix) {
+		// A live file may legitimately be named "... (deleted)"; confirm
+		// through the inode (fail closed on error).
+		var st unix.Statx_t
+		err := unix.Statx(int(exe.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_NLINK, &st) //nolint:gosec // fd fits int
+		if err != nil || st.Nlink == 0 {
+			i.Deleted = true
+			path = strings.TrimSuffix(path, deletedSuffix)
+		}
+	}
+	i.Exe = path
+	return nil
+}
+
+// realUID reads the real uid of a thread. The effective one of a setuid program
+// is not that of the user who controls it.
+func realUID(dir string) (int, error) {
+	b, err := procfs.ReadFile(dir + "/status")
+	if err != nil {
+		return 0, fmt.Errorf("proc: read status: %w", err)
+	}
+	for line := range strings.Lines(string(b)) { // the kernel escapes a newline in the name
+		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
+			if f := strings.Fields(rest); len(f) == 4 {
+				return strconv.Atoi(f[0])
+			}
+			break
+		}
+	}
+	return 0, errors.New("proc: malformed status")
+}
+
+type stat struct {
+	ppid  int
+	flags uint64
+	start uint64
+}
+
+func readStat(pid int) (stat, error) {
+	b, err := procfs.ReadFile(strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return stat{}, fmt.Errorf("proc: read stat: %w", err)
+	}
+	return parseStat(string(b))
+}
+
+// parseStat extracts ppid (field 4), flags (field 9) and starttime (field 22).
+// Parsing starts after the last ')' so command names with spaces or parentheses
+// are safe.
+func parseStat(s string) (st stat, err error) {
 	end := strings.LastIndexByte(s, ')')
 	if end < 0 {
-		return 0, 0, errors.New("proc: malformed stat")
+		return stat{}, errors.New("proc: malformed stat")
 	}
 	// Fields after the comm start at field 3 (state).
 	f := strings.Fields(s[end+1:])
 	if len(f) < 20 {
-		return 0, 0, errors.New("proc: short stat")
+		return stat{}, errors.New("proc: short stat")
 	}
-	ppid, err = strconv.Atoi(f[1])
-	if err != nil {
-		return 0, 0, fmt.Errorf("proc: parse ppid: %w", err)
+	if st.ppid, err = strconv.Atoi(f[1]); err != nil {
+		return stat{}, fmt.Errorf("proc: parse ppid: %w", err)
 	}
-	start, err = strconv.ParseUint(f[19], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("proc: parse starttime: %w", err)
+	if st.flags, err = strconv.ParseUint(f[6], 10, 64); err != nil {
+		return stat{}, fmt.Errorf("proc: parse flags: %w", err)
 	}
-	return ppid, start, nil
-}
-
-var immuneExes = map[string]bool{
-	"wt-turret": true, "wt-sentry": true, "wt-core": true,
-	"wg": true, "wg-quick": true, "wireguard-go": true,
-}
-
-// systemPrefixes are the only locations where name-based immunity applies.
-var systemPrefixes = []string{
-	"/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/usr/local/sbin/",
-	"/bin/", "/sbin/", "/opt/watchtower/",
-}
-
-// Immune reports whether a process must never be killed. PID 1, self and
-// kernel threads are unconditional; name-based immunity needs the (kernel
-// resolved) exe path to sit under a system prefix and outside temp dirs.
-func Immune(i Info, self int) bool {
-	if i.PID == 1 || i.PID == self || i.PID == 2 || i.PPID == 2 || i.Kernel {
-		return true
+	if st.start, err = strconv.ParseUint(f[19], 10, 64); err != nil {
+		return stat{}, fmt.Errorf("proc: parse starttime: %w", err)
 	}
-	if !underAny(i.Exe, systemPrefixes) || underAny(i.Exe, DefaultTempDirs) {
-		return false
-	}
-	base := filepath.Base(i.Exe)
-	if immuneExes[base] {
-		return true
-	}
-	return base == "sshd" && i.PPID == 1
+	return st, nil
 }
