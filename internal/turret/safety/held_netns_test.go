@@ -21,13 +21,39 @@ import (
 	"github.com/EForce11/WatchTower/internal/testenv/heldlock"
 )
 
+const mountEnv = "WT_SAFETY_MOUNT"
+
+// onMount runs the calling test again in a mount namespace of its own, where it
+// returns an empty file system of this type. Outside it returns "".
+func onMount(t *testing.T, fsType string) (dir string) {
+	t.Helper()
+	if os.Getenv(mountEnv) == "" {
+		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), mountEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return ""
+	}
+	dir = t.TempDir()
+	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""), unix.Mount(fsType, dir, fsType, 0, "")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(dir, unix.MNT_DETACH) })
+	return dir
+}
+
 // A file that does not answer keeps nobody waiting, costs no protection, and is
 // read again afterwards.
 func TestDiscoverWithHeldDirectory(t *testing.T) {
+	held := onMount(t, "ramfs") // on a tmpfs, which /tmp can be, a missing file is known
+	if held == "" {
+		return
+	}
 	f := newFixture(t)
 	var logs bytes.Buffer
 	f.src.Log = slog.New(slog.NewTextHandler(&logs, nil))
-	held := t.TempDir()
 	discover := func(most time.Duration, missing ...string) *Protected {
 		t.Helper()
 		began := time.Now()
@@ -85,26 +111,13 @@ func TestDiscoverWithHeldDirectory(t *testing.T) {
 	}
 }
 
-const tmpfsEnv = "WT_SAFETY_TMPFS"
-
 // Without systemd-resolved its directory is missing in /run. Who keeps the one
 // above locked must not make Turret refuse new bans for that.
 func TestMissingResolvedInHeldDirectory(t *testing.T) {
-	if os.Getenv(tmpfsEnv) == "" {
-		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
-		cmd.Env = append(os.Environ(), tmpfsEnv+"=1")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v\n%s", err, out)
-		}
+	run := onMount(t, "tmpfs")
+	if run == "" {
 		return
 	}
-	run := t.TempDir()
-	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""),
-		unix.Mount("tmpfs", run, "tmpfs", 0, "size=64k")); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = unix.Unmount(run, unix.MNT_DETACH) }()
 	f := newFixture(t)
 	f.src.ResolvedConf = filepath.Join(run, "resolve", "resolv.conf")
 	defer heldlock.Dir(t, run)()

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -175,9 +177,13 @@ func TestServeMissingConfig(t *testing.T) {
 }
 
 func TestServeNoAllowedPeers(t *testing.T) {
+	if _, err := user.Lookup("watchtower"); err == nil {
+		testenv.Skip(t, "there is a user watchtower, whose uid is the default for allowed_uids")
+	}
+	stubMarker(t) // should serve go on, nothing real may change
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "turret.yaml")
-	body := "agent_id: a1\ncore_endpoint: 10.0.0.1:50051\nstate_dir: " + dir + "\n"
+	body := "agent_id: a1\ncore_endpoint: 10.0.0.1:50051\nstate_dir: " + dir + "\nsocket_path: " + filepath.Join(dir, "run", "turret.sock") + "\n"
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
