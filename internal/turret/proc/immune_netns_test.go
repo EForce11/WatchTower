@@ -46,7 +46,7 @@ func init() {
 		f := strings.SplitN(arg, ":", 3)
 		pid, _ := strconv.Atoi(f[0])
 		start, _ := strconv.ParseUint(f[1], 10, 64)
-		fmt.Println(Kill(pid, f[2], start, nil))
+		fmt.Println(killProcess(pid, f[2], start, nil))
 		return nil
 	}
 }
@@ -141,7 +141,7 @@ func startHidden(t *testing.T, name string, attr *syscall.SysProcAttr) target {
 
 func (p target) mustDie(t *testing.T, serviceUIDs ...int) {
 	t.Helper()
-	if err := Kill(p.pid, p.path, p.start, serviceUIDs); err != nil {
+	if err := killProcess(p.pid, p.path, p.start, serviceUIDs); err != nil {
 		t.Errorf("Kill %s: %v", p.path, err)
 		return
 	}
@@ -150,7 +150,7 @@ func (p target) mustDie(t *testing.T, serviceUIDs ...int) {
 
 func (p target) mustLive(t *testing.T, serviceUIDs ...int) {
 	t.Helper()
-	if err := Kill(p.pid, p.path, p.start, serviceUIDs); !errors.Is(err, ErrImmune) {
+	if err := killProcess(p.pid, p.path, p.start, serviceUIDs); !errors.Is(err, ErrImmune) {
 		t.Errorf("Kill %s: %v, want %v", p.path, err, ErrImmune)
 		return
 	}

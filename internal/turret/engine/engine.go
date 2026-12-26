@@ -54,10 +54,12 @@ type Deps struct {
 	FW        nft.Firewall
 	Caps      capability.Report
 	IOC       func() (*ioc.Set, error)
-	Kill      func(pid int, exe string, start uint64) error
-	KillTemp  func(pid int, s *ioc.Set) (exe, note string, err error)
-	Now       func() time.Time
-	Log       *slog.Logger
+	// Kill and KillTemp call begin before they do anything, unless they refuse
+	// because of too many other kills, and return its error.
+	Kill     func(pid int, exe string, start uint64, begin func() error) error
+	KillTemp func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error)
+	Now      func() time.Time
+	Log      *slog.Logger
 	// PanicMarker is where panic-flush leaves its marker, see package panicflag.
 	PanicMarker string
 }
@@ -403,13 +405,13 @@ func fillDefaults(d *Deps) {
 		d.PanicMarker = panicflag.DefaultPath
 	}
 	if d.Kill == nil {
-		d.Kill = func(pid int, exe string, start uint64) error {
-			return proc.Kill(pid, exe, start, d.Cfg.AllowedUIDs)
+		d.Kill = func(pid int, exe string, start uint64, begin func() error) error {
+			return proc.Kill(pid, exe, start, d.Cfg.AllowedUIDs, begin)
 		}
 	}
 	if d.KillTemp == nil {
-		d.KillTemp = func(pid int, s *ioc.Set) (exe, note string, err error) {
-			return proc.KillTempMalware(pid, s, proc.DefaultTempDirs)
+		d.KillTemp = func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error) {
+			return proc.KillTempMalware(pid, s, proc.DefaultTempDirs, begin)
 		}
 	}
 }
@@ -991,25 +993,45 @@ func (e *Engine) killAction(c *cmd) outcome {
 	if e.closed.Load() {
 		return failed("%v", errClosed)
 	}
-	if o, ok := e.commit(c); !ok {
-		return o
+	// The command is recorded only once there is a place for its kill, so one that
+	// is refused because Turret is busy can be sent again.
+	var notBegun *outcome
+	begin := func() error {
+		if o, ok := e.commit(c); !ok {
+			notBegun = &o
+			return errNotBegun
+		}
+		return nil
 	}
+	o := e.kill(c, pid, begin)
+	if notBegun != nil {
+		return *notBegun
+	}
+	return o
+}
+
+var errNotBegun = errors.New("the command was not recorded")
+
+func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 	if c.action == synapsev1.Action_ACTION_KILL_PROCESS {
-		if err := e.d.Kill(pid, c.exe, uint64(c.start)); err != nil { //nolint:gosec // checked >= 0 above
+		if err := e.d.Kill(pid, c.exe, uint64(c.start), begin); err != nil { //nolint:gosec // the caller checked that it is >= 0
 			return killErr(err)
 		}
 		return applied("killed pid %d", pid)
 	}
 	set, err := e.iocSetCached()
 	if err != nil {
+		if e.d.Replay.Seen(c.id) {
+			return replayed()
+		}
 		return failed("ioc bundle: %v", err)
 	}
-	path, note, err := e.d.KillTemp(pid, set)
+	path, note, err := e.d.KillTemp(pid, set, begin)
 	if err != nil {
 		return killErr(err)
 	}
 	if note != "" {
-		note = "; the mode of the file was not changed: " + note
+		note = "; " + note
 	}
 	return applied("killed pid %d (%s)%s", pid, path, note)
 }

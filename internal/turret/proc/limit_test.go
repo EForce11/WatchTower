@@ -53,20 +53,25 @@ func within(t *testing.T, d time.Duration, f func() error) error {
 	}
 }
 
-// waitIdle waits until no kill that was given up still runs: then all places are
-// free.
+// waitIdle waits until no kill or chmod runs any more: then all places are free.
 func waitIdle(t *testing.T) {
 	t.Helper()
 	timeout := time.After(10 * time.Second)
-	for range cap(kills) {
-		select {
-		case kills <- struct{}{}:
-		case <-timeout:
-			t.Fatal("a kill still runs")
+	for _, places := range []chan struct{}{malwareKills, processKills, chmods} {
+		for range cap(places) {
+			select {
+			case places <- struct{}{}:
+			case <-timeout:
+				t.Fatal("a kill or chmod still runs")
+			}
 		}
+		empty(places)
 	}
-	for range cap(kills) {
-		<-kills
+}
+
+func empty(places chan struct{}) {
+	for range cap(places) {
+		<-places
 	}
 }
 
@@ -84,12 +89,12 @@ func TestKillTempMalwareSizeLimit(t *testing.T) {
 	bin := copyBin(t, dir)
 	cmd, done := start(t, bin)
 	limitExe(t, sizeOf(t, bin)-1)
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir}); !errors.Is(err, ErrTooLarge) {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("err = %v, want %v", err, ErrTooLarge)
 	}
 	assertAlive(t, done)
 	limitExe(t, sizeOf(t, bin))
-	if _, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir}); err != nil {
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir}); err != nil {
 		t.Fatalf("exactly at the limit: %v", err)
 	}
 	assertKilled(t, done)
@@ -111,7 +116,7 @@ func TestKillTempMalwareFileGrowsDuringHash(t *testing.T) {
 				return err
 			})
 			err := within(t, 10*time.Second, func() error {
-				_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir})
+				_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir})
 				return err
 			})
 			if !errors.Is(err, ErrTooLarge) {
@@ -157,7 +162,7 @@ func TestKillTempMalwareDoesNotWaitForLease(t *testing.T) {
 		return err
 	})
 	err := within(t, 10*time.Second, func() error {
-		_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir})
+		_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{dir})
 		return err
 	})
 	if !errors.Is(err, unix.EWOULDBLOCK) || !strings.Contains(err.Error(), "lease") {
@@ -177,7 +182,7 @@ func TestKillTempMalwareTimeout(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		return nil
 	})
-	_, _, err := KillTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+	_, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
 	if !errors.Is(err, ErrTimeout) {
 		t.Errorf("err = %v, want %v", err, ErrTimeout)
 	}
@@ -196,20 +201,18 @@ func TestKillTempMalwareTimeout(t *testing.T) {
 // was answered with a failure must not happen later.
 func TestStuckKillIsGivenUp(t *testing.T) {
 	temp := func(pid int, bin, dir string, _ uint64) error {
-		_, _, err := KillTempMalware(pid, iocSet(t, hashOf(t, bin)), []string{dir})
+		_, _, err := killTempMalware(pid, iocSet(t, hashOf(t, bin)), []string{dir})
 		return err
 	}
-	byPath := func(pid int, bin, _ string, start uint64) error { return Kill(pid, bin, start, nil) }
+	byPath := func(pid int, bin, _ string, start uint64) error { return killProcess(pid, bin, start, nil) }
 	for _, tc := range []struct {
 		name, step string
 		kill       func(pid int, bin, dir string, start uint64) error
-		killed     bool
 	}{
-		{"temp malware before the open", "inspected", temp, false},
-		{"temp malware in the hash", "hashing", temp, false},
-		{"temp malware before the signal", "verified", temp, false},
-		{"temp malware before the chmod", "signaled", temp, true},
-		{"process before the signal", "verified", byPath, false},
+		{"temp malware before the open", "inspected", temp},
+		{"temp malware in the hash", "hashing", temp},
+		{"temp malware before the signal", "verified", temp},
+		{"process before the signal", "verified", byPath},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -225,14 +228,10 @@ func TestStuckKillIsGivenUp(t *testing.T) {
 			err = within(t, 10*time.Second, func() error { return tc.kill(i.PID, bin, dir, i.StartTime) })
 			close(release)
 			waitIdle(t)
-			if !errors.Is(err, ErrTimeout) || strings.Contains(err.Error(), "was killed") != tc.killed {
+			if !errors.Is(err, ErrTimeout) {
 				t.Errorf("err = %v", err)
 			}
-			if tc.killed {
-				assertKilled(t, done)
-			} else {
-				assertAlive(t, done)
-			}
+			assertAlive(t, done)
 			if m := modeOf(t, bin); m != 0o755 {
 				t.Errorf("mode = %v", m)
 			}
@@ -240,29 +239,117 @@ func TestStuckKillIsGivenUp(t *testing.T) {
 	}
 }
 
-// Kills that hang for good must not pile up.
+// The process is dead, so the kill succeeded, whatever the chmod does.
+func TestChmodThatHangsIsInTheNote(t *testing.T) {
+	dir := t.TempDir()
+	bin := copyBin(t, dir)
+	cmd, done := start(t, bin)
+	old := chmodTime
+	chmodTime = 100 * time.Millisecond
+	defer func() { chmodTime = old }()
+	release := make(chan struct{})
+	atStep(t, "chmod", func() error { <-release; return nil })
+	exe, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+	if err != nil || exe != bin || !strings.Contains(note, "may still change") {
+		t.Errorf("exe = %q, note = %q, err = %v", exe, note, err)
+	}
+	assertKilled(t, done)
+	if len(malwareKills) != 0 {
+		t.Error("the kill still has its place")
+	}
+	close(release)
+	waitIdle(t)
+	if m := modeOf(t, bin); m != 0o600 { // as the note said
+		t.Errorf("mode = %v", m)
+	}
+}
+
+func TestChmodThatFailsIsInTheNote(t *testing.T) {
+	dir := t.TempDir()
+	bin := copyBin(t, dir)
+	f, err := os.OpenFile(bin, unix.O_PATH, 0) // fchmod refuses such a descriptor
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if note := disarm(f); !strings.Contains(note, "was not changed: ") {
+		t.Errorf("note = %q", note)
+	}
+}
+
+// Kills that hang for good must not pile up, and those of malware must not keep
+// an administrator from killing.
 func TestTooManyStuckKills(t *testing.T) {
+	dir := t.TempDir()
+	bin := copyBin(t, dir)
+	cmd, done := start(t, bin)
+	i, err := Inspect(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := false
+	begin := func() error { began = true; return nil }
+	for _, places := range []chan struct{}{malwareKills, processKills} {
+		for range cap(places) {
+			places <- struct{}{}
+		}
+	}
+	err = Kill(i.PID, bin, i.StartTime, nil, begin)
+	_, _, terr := KillTempMalware(i.PID, nil, []string{dir}, begin)
+	empty(processKills)
+	defer empty(malwareKills)
+	if !errors.Is(err, ErrBusy) || !errors.Is(terr, ErrBusy) || began {
+		t.Errorf("errors = %v, %v, began = %v, want twice %v", err, terr, began, ErrBusy)
+	}
+	assertAlive(t, done)
+	if err := killProcess(i.PID, bin, i.StartTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertKilled(t, done)
+}
+
+func TestKillThatMayNotBegin(t *testing.T) {
 	bin := copyBin(t, t.TempDir())
 	cmd, done := start(t, bin)
 	i, err := Inspect(cmd.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range cap(kills) {
-		kills <- struct{}{}
-	}
-	err = Kill(i.PID, bin, i.StartTime, nil)
-	for range cap(kills) {
-		<-kills
-	}
-	if !errors.Is(err, ErrBusy) {
-		t.Errorf("err = %v, want %v", err, ErrBusy)
+	no := errors.New("no")
+	if err := Kill(i.PID, bin, i.StartTime, nil, func() error { return no }); !errors.Is(err, no) {
+		t.Errorf("err = %v", err)
 	}
 	assertAlive(t, done)
-	if err := Kill(i.PID, bin, i.StartTime, nil); err != nil {
+	waitIdle(t)
+}
+
+// Nobody waits for a kill much longer than an honest one takes.
+func TestLimitsAreSane(t *testing.T) {
+	if maxKillTime < 28*time.Second || maxKillTime > time.Minute { // two files of 512 MiB from an SD card
+		t.Errorf("maxKillTime = %v", maxKillTime)
+	}
+	if maxChmodTime < time.Second || maxChmodTime > 5*time.Second {
+		t.Errorf("maxChmodTime = %v", maxChmodTime)
+	}
+}
+
+// Looking for a thread that lives can take long: a process can have very many.
+func TestOpenExeStopsWhenGivenUp(t *testing.T) {
+	cmd := exec.Command(helperPath(t))
+	cmd.Env = append(os.Environ(), helperEnv+"=none") // ends at once
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	assertKilled(t, done)
+	defer func() { _ = cmd.Wait() }()
+	for { // a zombie has no exe, and is there until Wait
+		if _, err := os.Readlink(procDir(cmd.Process.Pid) + "/exe"); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, _, err := openExe(&attempt{givenUp: true}, cmd.Process.Pid); !errors.Is(err, ErrTimeout) {
+		t.Errorf("err = %v, want %v", err, ErrTimeout)
+	}
 }
 
 // The recover of the engine does not see a panic in another goroutine.
@@ -274,7 +361,7 @@ func TestPanicInKillIsAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 	atStep(t, "verified", func() error { panic("boom") })
-	if err := Kill(i.PID, bin, i.StartTime, nil); err == nil || !strings.Contains(err.Error(), "boom") {
+	if err := killProcess(i.PID, bin, i.StartTime, nil); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Errorf("err = %v", err)
 	}
 	waitIdle(t)
@@ -312,15 +399,15 @@ func serveWith(t *testing.T, h server.Handler) (send func(payload string) (strin
 	}
 }
 
-// As many kills as the server takes at once, each for a file that has become
-// endless, must not keep it from serving the next client.
+// As many kills as may run at once, each for a file that has become endless, must
+// not keep the server from serving the next client.
 func TestServerSurvivesEndlessFiles(t *testing.T) {
 	dir := t.TempDir()
 	evil := copyBin(t, dir)
 	sum := hashOf(t, evil)
 	limitExe(t, sizeOf(t, evil))
 	bins, procs := map[int]string{}, map[int]func() error{}
-	for i := range server.MaxConns {
+	for i := range MaxMalwareKills {
 		bin := filepath.Join(dir, strconv.Itoa(i))
 		if err := copyFile(evil, bin); err != nil {
 			t.Fatal(err)
@@ -351,7 +438,7 @@ func TestServerSurvivesEndlessFiles(t *testing.T) {
 		if err != nil {
 			return &synapsev1.TurretResponse{Detail: "hello"}
 		}
-		_, _, err = KillTempMalware(pid, set, []string{dir})
+		_, _, err = killTempMalware(pid, set, []string{dir})
 		return &synapsev1.TurretResponse{Detail: fmt.Sprint(err)}
 	}
 	send := serveWith(t, answer)

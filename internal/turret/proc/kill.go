@@ -20,9 +20,12 @@ var DefaultTempDirs = []string{"/tmp/", "/var/tmp/", "/dev/shm/"}
 // Kill sends SIGKILL to pid if it still matches expectExe and expectStart.
 // The pidfd is opened before inspecting, so a recycled PID cannot be hit.
 // serviceUIDs are the users that WatchTower's unprivileged services run as.
+//
+// begin is called once there is a place for this kill and before anything else;
+// if it fails, Kill returns its error. Without a place Kill returns ErrBusy.
 // After maxKillTime it gives up with ErrTimeout.
-func Kill(pid int, expectExe string, expectStart uint64, serviceUIDs []int) error {
-	return limited(pid, func(a *attempt) outcome {
+func Kill(pid int, expectExe string, expectStart uint64, serviceUIDs []int, begin func() error) error {
+	return limited(processKills, begin, func(a *attempt) outcome {
 		return outcome{err: kill(a, pid, expectExe, expectStart, serviceUIDs)}
 	}).err
 }
@@ -47,7 +50,7 @@ func kill(a *attempt, pid int, expectExe string, expectStart uint64, serviceUIDs
 		return ErrMismatch
 	}
 	step("verified")
-	return a.kill(fd)
+	return a.kill(fd, i.Exe)
 }
 
 // openTarget returns a pidfd for pid, unless it is one of the two processes that
@@ -76,15 +79,16 @@ var step = func(name string) {}
 
 // KillTempMalware kills pid when it runs from a temp directory and its binary
 // hash is in iocs, then chmods the executable to 0600. It returns the exe path
-// and, if the mode was left alone, a note that says why, both for reporting only.
+// and, unless the mode was changed, a note that says so and why, both for
+// reporting only. Once the process is killed there is no error: a chmod that
+// fails or hangs is in the note.
 //
 // Everything after the path was checked happens on open files: the pidfd, and
 // the file that was found in the temp directory and is the one that runs.
 //
-// After maxKillTime it gives up with ErrTimeout, which says if the process was
-// killed by then.
-func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
-	o := limited(pid, func(a *attempt) (o outcome) {
+// begin, ErrBusy and ErrTimeout are as for Kill.
+func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string, begin func() error) (exe, note string, err error) {
+	o := limited(malwareKills, begin, func(a *attempt) (o outcome) {
 		o.exe, o.note, o.err = killTemp(a, pid, iocs, tempDirs)
 		return o
 	})
@@ -118,23 +122,34 @@ func killTemp(a *attempt, pid int, iocs *ioc.Set, tempDirs []string) (exe, note 
 	}
 	// Before the signal, because the malware may have helpers that react to it. A
 	// file that has only this name now does not turn into a system file later.
-	if note, err = otherNames(f, i.Exe); err != nil {
+	names, err := otherNames(f, i.Exe)
+	if err != nil {
 		return "", "", err
 	}
-	if err := a.kill(fd); err != nil {
+	if err := a.kill(fd, i.Exe); err != nil {
 		return "", "", fmt.Errorf("proc: signal %d: %w", pid, err)
 	}
-	step("signaled")
-	if note == "" {
-		err := a.err()
-		if err == nil {
-			err = f.Chmod(0o600)
-		}
-		if err != nil {
-			return "", "", fmt.Errorf("proc: pid %d was killed, but not chmod %s: %w", pid, i.Exe, err)
-		}
+	if names != "" {
+		return i.Exe, "the mode of the file was not changed: " + names, nil
 	}
-	return i.Exe, note, nil
+	return i.Exe, disarm(f), nil
+}
+
+// disarm takes the right to execute f from everybody. If that fails it returns a
+// note. An attacker can make it hang for good by keeping the inode locked, so it
+// is not tried while too many others hang.
+func disarm(f *os.File) (note string) {
+	select {
+	case chmods <- struct{}{}:
+		defer func() { <-chmods }()
+	default:
+		return "the mode of the file was not changed: too many earlier chmods still hang"
+	}
+	step("chmod")
+	if err := f.Chmod(0o600); err != nil {
+		return fmt.Sprintf("the mode of the file was not changed: %v", err)
+	}
+	return ""
 }
 
 // inspectTemp inspects pid and opens its executable, which must lie in a temp
