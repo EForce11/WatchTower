@@ -2,6 +2,7 @@ package panicflag
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -279,6 +280,21 @@ func TestClearKeepsNewerMarker(t *testing.T) {
 			mustPresent(t, path, false)
 		})
 	}
+}
+
+// Where /run survives a reboot, the marker of an earlier boot can have a time that
+// this one has not reached yet. It must not keep enforcement off.
+func TestClearRemovesMarkerOfEarlierBoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	body := fmt.Sprintf(text+writtenAt+"%020d\n", Now()+time.Hour)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, true)
+	if err := Clear(path, Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustPresent(t, path, false)
 }
 
 // On a full disk the marker has no text. Its age then counts by the clock.
