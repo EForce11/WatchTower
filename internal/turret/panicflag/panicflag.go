@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
 // DefaultPath is where panic-flush and the daemon look. It is not configurable,
@@ -72,7 +74,10 @@ func Set(path string) error {
 }
 
 // Flag is the file for the marker, kept open by the daemon.
-type Flag struct{ f *os.File }
+type Flag struct {
+	f    *os.File
+	path string
+}
 
 // Open returns the file at path, which it creates if needed like Set, with the
 // marker that is in it. It can hang as well.
@@ -81,20 +86,33 @@ func Open(path string) (*Flag, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Flag{f}, nil
+	return &Flag{f, path}, nil
 }
 
-// Raised reports whether there is a marker. It looks only at the open file, so
-// it cannot hang.
+// Raised reports whether there is a marker. It looks only at the open file and
+// into the kernel's cache of names, so it cannot hang.
 func (f *Flag) Raised() (bool, error) {
 	fi, err := f.f.Stat()
 	if err != nil {
 		return false, fmt.Errorf("panic-flush marker: %w", err)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink == 0 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink == 0 || f.moved(st) {
 		return false, ErrGone
 	}
 	return fi.Size() > 0, nil
+}
+
+// moved reports whether the path surely does not lead to the open file st any
+// more, which can still have another name. If the cache does not tell, on Linux
+// before 5.12 for example, it says no.
+func (f *Flag) moved(st *syscall.Stat_t) bool {
+	fd, err := bounded.OpenCached(unix.AT_FDCWD, f.path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.Is(err, unix.ENOENT) || bounded.AbsentFromTmpfs(f.path)
+	}
+	defer unix.Close(fd)
+	var now unix.Stat_t
+	return unix.Fstat(fd, &now) == nil && (now.Dev != st.Dev || now.Ino != st.Ino)
 }
 
 // Clear removes a marker that is from before started, a time of Now. A newer one
@@ -138,17 +156,33 @@ func Present(path string) (bool, error) {
 var errNotOurs = errors.New("not a file that panic-flush or wt-turret created")
 
 // check returns errNotOurs unless fd is a regular file that belongs to root or to
-// this process's user, that nobody else can write to and that has one name.
+// this process's user and that nobody else can write to. It can have other names:
+// without fs.protected_hardlinks everybody can give it one.
 func check(fd int) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return st, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o022 != 0 || st.Nlink != 1 ||
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o022 != 0 ||
 		(st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
 		return st, errNotOurs
 	}
 	return st, nil
+}
+
+// usable returns errNotOurs if f must be replaced. One with another name can be
+// the file that a daemon has open, which must get the marker, or a link to a file
+// that has nothing to do with it, which must stay as it is.
+func usable(f *os.File) error {
+	st, err := check(int(f.Fd())) //nolint:gosec // fd fits int
+	if err != nil || st.Nlink == 1 || st.Size == 0 {
+		return err
+	}
+	b := make([]byte, len(text))
+	if _, err := f.ReadAt(b, 0); err != nil || string(b) != text {
+		return errNotOurs
+	}
+	return nil
 }
 
 // open returns the file at path and puts one there if needed.
@@ -163,10 +197,11 @@ func open(path string) (*os.File, error) {
 	for range 10 { // panic-flush and the daemon can do this at the same time
 		fd, err := unix.Openat(dir, name, flags, 0)
 		if err == nil {
-			if _, err = check(fd); err == nil {
-				return os.NewFile(uintptr(fd), path), nil //nolint:gosec // a valid descriptor
+			f := os.NewFile(uintptr(fd), path) //nolint:gosec // a valid descriptor
+			if err = usable(f); err == nil {
+				return f, nil
 			}
-			_ = unix.Close(fd)
+			_ = f.Close()
 		}
 		if !errors.Is(err, unix.ENOENT) {
 			if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
