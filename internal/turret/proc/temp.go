@@ -175,7 +175,7 @@ func openChild(dir *os.File, name, mount string) (*os.File, error) {
 // mountID returns the number of the mount that f was opened on. A bind mount has
 // one of its own, but the device of what it shows.
 func mountID(f *os.File) (string, error) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
+	b, err := os.ReadFile(fmt.Sprintf("/proc/thread-self/fdinfo/%d", f.Fd()))
 	if err != nil {
 		return "", err
 	}
