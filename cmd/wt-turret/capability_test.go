@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -216,6 +217,20 @@ func TestProcessStart(t *testing.T) {
 	}
 	if got := processStart(); got >= before || got < before-time.Hour {
 		t.Fatalf("this process started at %v, now is %v", got, before)
+	}
+}
+
+func TestSinceBoot(t *testing.T) {
+	const most = math.MaxInt64 / uint64(clockTick)
+	for ticks, want := range map[uint64]time.Duration{0: 0, 123: 1230 * time.Millisecond, most: time.Duration(most) * clockTick} {
+		if got, ok := sinceBoot(ticks); !ok || got != want {
+			t.Errorf("%d ticks = %v, %v, want %v", ticks, got, ok, want)
+		}
+	}
+	for _, ticks := range []uint64{most + 1, math.MaxInt64, math.MaxUint64} {
+		if got, ok := sinceBoot(ticks); ok {
+			t.Errorf("%d ticks = %v, want an error", ticks, got)
+		}
 	}
 }
 
