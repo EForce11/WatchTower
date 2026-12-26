@@ -7,6 +7,8 @@
 package procfs
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -15,38 +17,60 @@ import (
 )
 
 type instance struct {
-	fd      int
-	private bool
-	err     error
+	fd     int
+	err    error
+	shared error // why it is /proc
 }
 
 var root = sync.OnceValue(func() instance {
-	if fd, err := mount(); err == nil {
-		return instance{fd: fd, private: true}
+	private, err := mount()
+	if err == nil {
+		if err = notShared(private); err == nil {
+			return instance{fd: private}
+		}
+		_ = unix.Close(private)
 	}
+	shared := err
 	fd, err := unix.Open("/proc", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	return instance{fd: fd, err: err}
+	return instance{fd: fd, err: err, shared: shared}
 })
 
+// notShared returns an error if fd has the directories of /proc, as every
+// instance has before Linux 5.8.
+func notShared(fd int) error {
+	var mine, all unix.Stat_t
+	if err := unix.Fstat(fd, &mine); err != nil {
+		return err
+	}
+	if err := unix.Stat("/proc", &all); err == nil && mine.Dev == all.Dev {
+		return errors.New("a new instance of procfs shares its directories with /proc before Linux 5.8")
+	}
+	return nil
+}
+
 // mount makes an instance of procfs without a place in any mount namespace. It
-// needs CAP_SYS_ADMIN. Before Linux 5.8 it would share its directories with /proc.
+// needs CAP_SYS_ADMIN.
 func mount() (int, error) {
 	fs, err := unix.Fsopen("proc", unix.FSOPEN_CLOEXEC)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("fsopen: %w", err)
 	}
 	defer unix.Close(fs)
 	if err := unix.FsconfigCreate(fs); err != nil {
-		return -1, err
+		return -1, fmt.Errorf("create an instance of procfs: %w", err)
 	}
-	return unix.Fsmount(fs, unix.FSMOUNT_CLOEXEC, unix.MOUNT_ATTR_NOSUID|unix.MOUNT_ATTR_NODEV|unix.MOUNT_ATTR_NOEXEC)
+	fd, err := unix.Fsmount(fs, unix.FSMOUNT_CLOEXEC, unix.MOUNT_ATTR_NOSUID|unix.MOUNT_ATTR_NODEV|unix.MOUNT_ATTR_NOEXEC)
+	if err != nil {
+		return -1, fmt.Errorf("fsmount: %w", err)
+	}
+	return fd, nil
 }
 
 // Root returns the descriptor that all functions here use. It stays open.
 func Root() int { return root().fd }
 
-// Private reports whether Root is an instance of its own, and not /proc.
-func Private() bool { return root().private }
+// Private returns why Root is /proc, or nil if it is an instance of its own.
+func Private() error { return root().shared }
 
 // Open opens name, a path relative to /proc.
 func Open(name string, flags int) (*os.File, error) {

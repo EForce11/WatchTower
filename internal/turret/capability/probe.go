@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/turret/bounded"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Status is the outcome of one check, or of a whole report.
@@ -44,11 +45,12 @@ func (c Check) OK() bool { return c.Status == StatusOK }
 type Report struct {
 	NFTables, FloodExprs, Pidfd Check
 	Isolation                   Check // of the threads that can hang, see package bounded
+	Procfs                      Check // an instance of its own, see package procfs
 }
 
 // Checks returns the checks in display order.
 func (r Report) Checks() []Check { //nolint:gocritic // value receiver is the specified API
-	return []Check{r.NFTables, r.FloodExprs, r.Pidfd, r.Isolation}
+	return []Check{r.NFTables, r.FloodExprs, r.Pidfd, r.Isolation, r.Procfs}
 }
 
 // Complete reports whether every check has a result.
@@ -67,7 +69,7 @@ func (r Report) Level() Status { //nolint:gocritic // value receiver is the spec
 	switch {
 	case !r.NFTables.OK():
 		return StatusUnavailable
-	case !r.FloodExprs.OK() || !r.Pidfd.OK() || !r.Isolation.OK():
+	case slices.ContainsFunc(r.Checks(), func(c Check) bool { return !c.OK() }):
 		return StatusDegraded
 	default:
 		return StatusOK
@@ -81,6 +83,7 @@ type Prober struct {
 	Pidfd func() error
 	// Isolation runs on a thread of its own, so nothing of the process changes.
 	Isolation func() error
+	Procfs    func() error
 }
 
 // DefaultProber returns the checks against the running kernel.
@@ -91,6 +94,7 @@ func DefaultProber() Prober {
 		Pidfd: probePidfd,
 
 		Isolation: probeIsolation,
+		Procfs:    probeProcfs,
 	}
 }
 
@@ -101,6 +105,7 @@ func (p Prober) Run() Report {
 		Pidfd:    result("pidfd", StatusDegraded, p.Pidfd()),
 
 		Isolation: result("thread_isolation", StatusDegraded, p.Isolation()),
+		Procfs:    result("private_procfs", StatusDegraded, p.Procfs()),
 	}
 	var floodErr error
 	if r.NFTables.OK() {
@@ -132,6 +137,13 @@ func probePidfd() error {
 func probeIsolation() error {
 	if err := bounded.Probe(); err != nil {
 		return fmt.Errorf("kills work, but if one hangs in the kernel when Turret ends, no new Turret can start until it returns: %w", err)
+	}
+	return nil
+}
+
+func probeProcfs() error {
+	if err := procfs.Private(); err != nil {
+		return fmt.Errorf("kills work, but every user can make them hang until their time is over, and keep new default gateways from being noticed, by locking directories of /proc: %w", err)
 	}
 	return nil
 }

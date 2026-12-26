@@ -98,7 +98,7 @@ func testProtected(t *testing.T, cfg *config.Config) *safety.Protected {
 
 func fullCaps() capability.Report {
 	ok := capability.Check{Status: capability.StatusOK}
-	return capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok}
+	return capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok, Procfs: ok}
 }
 
 func openMarker(t *testing.T, path string) *panicflag.Flag {

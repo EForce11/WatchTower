@@ -57,6 +57,7 @@ func TestRealProbesSucceedAndLeaveNothing(t *testing.T) {
 	before := tableNames(t)
 
 	r := DefaultProber().Run()
+	r.Procfs.Status = StatusOK // it takes a PID namespace of our own, see cmd/wt-turret
 	if r.Level() != StatusOK {
 		t.Fatalf("report = %+v", r)
 	}
