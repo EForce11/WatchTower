@@ -1,4 +1,6 @@
 # wt-turret configuration. Every key is listed; all but agent_id and core_endpoint show their default.
+# The directory of this file should have mode 0710 and belong to root:watchtower,
+# so that other users cannot keep it locked (docs/architecture.md, section 9).
 
 # Name of this agent; signed commands are addressed to it (required).
 agent_id: "agent-001"
@@ -20,7 +22,9 @@ admin_keys_dir: /etc/watchtower/admin_keys.d
 ioc_bundle: /var/lib/watchtower/ioc.bundle
 # Directory for Turret's own state.
 state_dir: /var/lib/watchtower/turret
-# Addresses that are never blocked or metered; the file may be missing. One IP
+# Addresses that are never blocked or metered. The file may be missing, but create
+# it even if it is empty: while somebody keeps the directory locked, Turret cannot
+# tell that it is missing and refuses new bans after a start. One IP
 # address or CIDR range per line, "#" starts a comment. Host names are not
 # allowed. Changes are picked up within 60 seconds. With a line that is not
 # valid, serve does not start; a running Turret logs an error every minute and
