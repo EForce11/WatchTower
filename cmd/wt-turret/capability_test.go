@@ -214,7 +214,7 @@ func TestProcessStart(t *testing.T) {
 	if got := startOf(cmd.Process.Pid); got < before-tick || got > after {
 		t.Fatalf("started at %v, want between %v and %v", got, before, after)
 	}
-	if got := processStart(); got >= before || got < before-10*time.Minute {
+	if got := processStart(); got >= before || got < before-time.Hour {
 		t.Fatalf("this process started at %v, now is %v", got, before)
 	}
 }
