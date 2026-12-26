@@ -280,6 +280,38 @@ func TestPanicInKillIsAnError(t *testing.T) {
 	waitIdle(t)
 }
 
+// serveWith runs a server with this handler. send returns the detail of its
+// answer to a request with this payload.
+func serveWith(t *testing.T, h server.Handler) (send func(payload string) (string, error)) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "s")
+	srv, err := server.New(sock, -1, []int{os.Getuid()}, h, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Error(err)
+		}
+	})
+	return func(payload string) (string, error) {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			return "", err
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+		req := &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{Payload: []byte(payload)}}}
+		var resp synapsev1.TurretResponse
+		err = errors.Join(synapsev1.WriteFrame(c, req), synapsev1.ReadFrame(c, &resp))
+		return resp.GetDetail(), err
+	}
+}
+
 // As many kills as the server takes at once, each for a file that has become
 // endless, must not keep it from serving the next client.
 func TestServerSurvivesEndlessFiles(t *testing.T) {
@@ -322,32 +354,7 @@ func TestServerSurvivesEndlessFiles(t *testing.T) {
 		_, _, err = KillTempMalware(pid, set, []string{dir})
 		return &synapsev1.TurretResponse{Detail: fmt.Sprint(err)}
 	}
-	sock := filepath.Join(t.TempDir(), "s")
-	srv, err := server.New(sock, -1, []int{os.Getuid()}, answer, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	served := make(chan error, 1)
-	go func() { served <- srv.Serve(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-served; err != nil {
-			t.Error(err)
-		}
-	})
-	send := func(text string) (string, error) {
-		c, err := net.Dial("unix", sock)
-		if err != nil {
-			return "", err
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-		req := &synapsev1.TurretRequest{Kind: &synapsev1.TurretRequest_Signed{Signed: &synapsev1.SignedCommand{Payload: []byte(text)}}}
-		var resp synapsev1.TurretResponse
-		err = errors.Join(synapsev1.WriteFrame(c, req), synapsev1.ReadFrame(c, &resp))
-		return resp.GetDetail(), err
-	}
+	send := serveWith(t, answer)
 	answers := make(chan error, len(bins))
 	for pid := range bins {
 		go func() {
