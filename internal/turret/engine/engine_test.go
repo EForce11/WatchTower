@@ -313,6 +313,32 @@ func TestSignedRefusals(t *testing.T) {
 	e.expect(e.admin("k1", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
 }
 
+// The ids are written to the disk with every command, and targets to the log.
+func TestLongFieldsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	var logs testenv.LogBuffer
+	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	e.start()
+	long := strings.Repeat("x", 65)
+	for name, req := range map[string]*synapsev1.TurretRequest{
+		"command_id": e.auto(long, synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60),
+		"target":     e.auto("t", synapsev1.Action_ACTION_BAN_TEMP, long, 60),
+	} {
+		r := e.expect(req, sigRef)
+		if r.GetId() != "" || !strings.Contains(r.GetDetail(), name) || strings.Contains(r.GetDetail(), long) {
+			t.Errorf("%s: %v", name, r)
+		}
+	}
+	if strings.Contains(logs.String(), long) {
+		t.Errorf("log:\n%s", logs.String())
+	}
+	if b, err := os.ReadFile(e.replayP); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("replay cache: %s, %v", b, err)
+	}
+	e.expect(e.auto(long[:64], synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60), okRes)
+	e.expect(e.auto("v6", synapsev1.Action_ACTION_BAN_TEMP, "2001:0db8:1111:2222:3333:4444:5555:6666/128", 60), okRes)
+}
+
 // A kill that found no place has done nothing, so its id is not used up.
 func TestBusyKillCanBeSentAgain(t *testing.T) {
 	e := newEnv(t)
