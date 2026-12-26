@@ -439,7 +439,7 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 
 ### 3.4 `wt-turret` (Motor Nerves)
 
-**Privileges:** root (or `CAP_NET_ADMIN` + `CAP_KILL` + `CAP_DAC_READ_SEARCH` + `CAP_FOWNER`).
+**Privileges:** root (or `CAP_NET_ADMIN` + `CAP_KILL` + `CAP_SYS_PTRACE` (to read `/proc/<pid>/exe` of other users) + `CAP_DAC_READ_SEARCH` + `CAP_FOWNER`).
 **Socket:** `/run/watchtower/turret.sock`, `0660 root:watchtower`. Peer UID verified with `SO_PEERCRED`. **No network listeners.**
 **Runtime directory:** `/run/watchtower` must belong to root, because the `panic-flush` marker (§3.4.2) is in it: whoever can write there could remove the marker, or put anything in its place. A future service unit must therefore not create it for another user, for example with `RuntimeDirectory=watchtower` together with `User=watchtower` in the unit of Sentry.
 **Design goal:** small, boring, heavily tested. Turret parses one message type, `SignedCommand` (cryptographically authenticated). Apart from the kernel Flood Guard (§3.4.3), Turret never acts without a valid signed command.
@@ -463,7 +463,10 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 
    - **Minimum prefix:** a ban target must be at least a `/16` (IPv4) or a `/32` (IPv6); anything wider is refused. `UNBAN` has no such limit: a ban imported from the kernel can be wider.
    - **Overlap rule:** any target that overlaps a protected range is refused, whether it is wider than, equal to or inside that range.
-   - **Name-based immunity** (processes, hosts) applies only under fixed system prefixes (`/usr/bin/`, `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/bin/`, `/sbin/`, `/opt/watchtower/`), so a process in a writable path cannot claim immunity by its name.
+   - **Name-based immunity** of a process (§3.4.4) needs all of the following, so that an ordinary user's process cannot claim it:
+     - Its executable has a protected name under a fixed system prefix (`/usr/bin/`, `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/bin/`, `/sbin/`, `/opt/watchtower/`).
+     - Its real uid is 0 as Turret sees it. For `wt-sentry` and `wt-core` a uid in `allowed_uids` will do as well. Anybody can start the installed programs and make them run other code, for example with `LD_PRELOAD` or a debugger.
+     - Its executable is the installed one: the same file (device and inode) that Turret finds at that path, or the process is in the mount namespace of Turret or PID 1. The path alone proves nothing, because in a mount namespace of their own, users can put anything at it. The second case is for a program that an upgrade has replaced and that still runs. A program that has its own mount namespace, like a hardened systemd unit, is not immune between the upgrade and its restart.
 3. **`KILL_TEMP_MALWARE` re-verification:** Turret reads `/proc/<pid>/exe` itself, `filepath.Clean` + `EvalSymlinks`, requires a prefix of `/tmp/`, `/var/tmp/` or `/dev/shm/`, computes SHA-256 itself and requires it to be in the **Core-signed** IOC bundle on disk. Any hash in the command is ignored. `memfd:` or `(deleted)` executables are refused locally and raised as `critical` for human decision.
 
 #### 3.4.2 Enforcement (`internal/turret/nft`)
@@ -580,7 +583,9 @@ The one automatic local response. It exists because waiting for Core during a fl
 #### 3.4.4 Process Termination
 
 - `KILL_PROCESS` carries `pid`, expected `exe` path and expected `start_time` (field 22 of `/proc/<pid>/stat`). Turret verifies both immediately before `SIGKILL`, which defeats PID reuse. Prefer `pidfd_open` + `pidfd_send_signal` (Linux ≥ 5.3) to close the remaining race.
-- PID 1, kernel threads, WatchTower's own processes, `sshd` master, `wireguard`/`wg-quick` and the Core connection path are immune.
+- PID 1, kernel threads and the running Turret itself are always immune. Kernel threads are recognized by a flag that the kernel sets (`PF_KTHREAD`), not by a missing executable: a process whose first thread has ended has none either.
+- `wt-turret`, `wt-core`, `wt-sentry`, the `sshd` that listens (its parent is PID 1), `wg` and `wireguard-go` are immune under the conditions in §3.4.1. `wg-quick` is normally a shell script, so its process is the shell and is not recognized.
+- If Turret cannot inspect a process or tell whether it is immune, it does not kill it and answers `FAILED` with the reason.
 - `KILL_TEMP_MALWARE` additionally sets the binary to `0600` (no execute) for forensics; it is not deleted.
 
 #### 3.4.5 Host Isolation (`ISOLATE_HOST`)
@@ -1311,6 +1316,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **The automation key can fill the ban capacity:** whoever has it can add `BAN_TEMP` entries until no more fit (§3.4.2). Further temporary bans for that address family then fail until some end or are lifted. `UNBAN` and `BAN_PERM` with an admin key still work, because permanent bans have sets of their own.
 - **Tunnel endpoint:** the public address of the management tunnel's other end is not protected automatically, only the subnet inside the tunnel. A ban on it cuts the tunnel. Put it in `whitelist_file`. Automatic protection is planned with the tunnel setup (v0.8.0).
 - **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover. A start with a full disk works the same way: the recorded bans are enforced, and commands fail until there is room.
+- **A process can dodge `KILL_PROCESS` by its path:** the command names the executable's path, and Turret refuses when it does not match. A process that keeps renaming its own executable, or whose path is longer than the 4096 bytes that `/proc` can show, is therefore not killed. The answer says so (`REFUSED_SAFETY` or `FAILED`), and it has to be stopped by hand.
 - **Kernel rootkits** and eBPF-aware evasion.
 - **Tier C visibility** misses short-lived processes and cannot attribute other users' connections to processes; operators should be told this, which is why the tier is shown everywhere.
 - **Encrypted application traffic** is visible only through application logs; there is no TLS interception or packet capture.

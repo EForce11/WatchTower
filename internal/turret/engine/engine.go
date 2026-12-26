@@ -400,7 +400,9 @@ func fillDefaults(d *Deps) {
 		d.PanicMarker = panicflag.DefaultPath
 	}
 	if d.Kill == nil {
-		d.Kill = proc.Kill
+		d.Kill = func(pid int, exe string, start uint64) error {
+			return proc.Kill(pid, exe, start, d.Cfg.AllowedUIDs)
+		}
 	}
 	if d.KillTemp == nil {
 		d.KillTemp = func(pid int, s *ioc.Set) (string, error) {

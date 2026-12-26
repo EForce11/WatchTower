@@ -37,6 +37,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 ### Fixed
 These bugs were in v0.4.0:
+- **Security:** an ordinary user could make a process immune against `KILL_PROCESS`: by running it as `/usr/local/bin/wt-turret` in a mount namespace of their own, by putting other code into an installed `wg`, `sshd` or `wt-*`, or by letting the first thread of the process end, which also worked against `KILL_TEMP_MALWARE`. Immunity by name now also needs uid 0 (or, for `wt-sentry` and `wt-core`, a uid in `allowed_uids`) and the installed file, and kernel threads are recognized by a flag that only the kernel can set
 - On hosts with systemd-resolved the real DNS resolvers were not protected, so a ban could cut off name resolution. Turret now also reads `/run/systemd/resolve/resolv.conf`
 - Large ban sets were silently cut in the kernel while Turret reported success: of 2000 bans, only 740 were enforced
 - A table with the `dormant` flag, which enforces nothing, was accepted as valid. It is now replaced

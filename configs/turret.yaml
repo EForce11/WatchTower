@@ -10,6 +10,7 @@ socket_path: /run/watchtower/turret.sock
 # Group that owns the socket.
 socket_group: watchtower
 # Peers allowed on the socket. Empty means the uid of user "watchtower" (serve refuses to start if none).
+# wt-sentry and wt-core of these users are also immune against KILL_PROCESS, so list only service accounts.
 allowed_uids: []
 # Public key that verifies Core's automated commands.
 automation_key: /etc/watchtower/automation.pub
