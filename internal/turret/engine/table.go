@@ -3,16 +3,24 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/EForce11/WatchTower/internal/turret/nft"
-	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 )
 
 var (
 	errPanicFlushed = errors.New("enforcement is off because of panic-flush until wt-turret is restarted")
 	errClosed       = errors.New("engine: shutting down")
 )
+
+// flagGone is errPanicFlushed for a marker that cannot be seen any more. Nobody
+// knows then whether panic-flush was used, so a table that is there stays, and
+// one that is gone is not restored.
+type flagGone struct{ error }
+
+func (flagGone) Is(target error) bool { return target == errPanicFlushed }
+func (g flagGone) Unwrap() error       { return g.error }
 
 // tableTrouble reports whether err means that another program removed or changed
 // the firewall table.
@@ -72,8 +80,8 @@ func (e *Engine) checkTable() (restored bool, err error) {
 			e.tableFailed = time.Now()
 		}
 	}()
-	if e.panicFlushed() {
-		return false, errPanicFlushed
+	if err := e.panicFlushed(); err != nil {
+		return false, err
 	}
 	err = e.d.FW.Verify()
 	switch {
@@ -123,10 +131,10 @@ func (e *Engine) reinstall() error {
 	}
 	// panic-flush writes its marker before it deletes the table. If it did both
 	// after the check above, the table must go again.
-	if e.panicFlushed() {
+	if off := e.panicFlushed(); off != nil {
 		e.mustFlush = true
 		e.flushAgain()
-		return errPanicFlushed
+		return off
 	}
 	if unknown {
 		e.allowStale = true // perhaps; the sync settles it
@@ -142,23 +150,26 @@ func (e *Engine) reinstall() error {
 	return nil
 }
 
-// panicFlushed reports whether panic-flush removed the table since the start,
-// and logs it once.
-func (e *Engine) panicFlushed() bool {
-	flushed, err := panicflag.Present(e.d.PanicMarker)
+// panicFlushed returns why the table must not be restored, and logs it: that
+// panic-flush was used since the start, or that nobody can tell. It looks only at
+// an open file, because e.mu is held.
+func (e *Engine) panicFlushed() error {
+	flushed, err := e.d.Panic.Raised()
 	if err != nil {
-		e.tableFailure("ignoring the panic-flush marker", err)
+		err = flagGone{fmt.Errorf("a firewall table that disappears is not restored, because panic-flush may have removed it: %w", err)}
+		e.tableFailure("panic-flush cannot be noticed", err)
+		return err
 	}
 	if !flushed {
 		e.panicLogged, e.mustFlush = false, false
-		return false
+		return nil
 	}
 	if !e.panicLogged {
 		e.panicLogged = true
 		e.d.Log.Warn(errPanicFlushed.Error())
 	}
 	e.flushAgain()
-	return true
+	return errPanicFlushed
 }
 
 // flushAgain removes a table that this process put back during a panic-flush.

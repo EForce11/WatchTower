@@ -3,6 +3,7 @@ package safety
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -14,16 +15,23 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	"github.com/EForce11/WatchTower/internal/turret/config"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Sources are the system inputs of Discover; injectable for tests.
+//
+// Reading each file has a limit of readTimeout, because others can make it hang.
+// If there is no answer, what the file said last stays protected. If it has not
+// said anything yet, Protected.Missing names it.
 type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error)
-	RouteFiles     [2]string // default /proc/net/route, /proc/net/ipv6_route
+	RouteFiles     [2]string // default net/route and net/ipv6_route in package procfs
 	ResolvConf     string    // default /etc/resolv.conf
 	// ResolvedConf is where systemd-resolved lists the resolvers it asks; its
 	// /etc/resolv.conf names only itself. Default /run/systemd/resolve/resolv.conf.
@@ -40,12 +48,6 @@ func (src *Sources) fillDefaults() {
 	if src.InterfaceAddrs == nil {
 		src.InterfaceAddrs = systemInterfaceAddrs
 	}
-	if src.RouteFiles[0] == "" {
-		src.RouteFiles[0] = "/proc/net/route"
-	}
-	if src.RouteFiles[1] == "" {
-		src.RouteFiles[1] = "/proc/net/ipv6_route"
-	}
 	if src.ResolvConf == "" {
 		src.ResolvConf = "/etc/resolv.conf"
 	}
@@ -61,8 +63,63 @@ func (src *Sources) fillDefaults() {
 // returns a new value each time, so readers may share one concurrently.
 type Protected struct {
 	prefixes    []netip.Prefix
+	missing     []string     // see Missing
 	resolved    []netip.Addr // the part from Sources.ResolvedConf
 	resolvedErr string       // what was wrong with that file
+
+	files *[numFiles]file // shared with the next Discover, which nobody reads meanwhile
+}
+
+// Missing returns the files that have not answered yet since the first Discover.
+// Then the set may lack addresses.
+func (p *Protected) Missing() []string { return p.missing }
+
+// The files that Discover reads.
+const (
+	fileRoute4 = iota
+	fileRoute6
+	fileResolv
+	fileResolved
+	fileWhitelist
+	numFiles
+)
+
+// readTimeout is how long Discover waits for each file.
+const readTimeout = 2 * time.Second
+
+// file is one of the files, over all calls of Discover.
+type file struct {
+	call   *bounded.Call
+	known  bool           // it has answered once
+	last   []netip.Prefix // what it said then
+	silent bool           // it did not answer the last time, which was logged
+}
+
+func newFiles() *[numFiles]file {
+	var fs [numFiles]file
+	for i := range fs {
+		fs[i].call = bounded.New("read a file with protected addresses", readTimeout)
+	}
+	return &fs
+}
+
+// read returns what parse makes of the file, or what it was the last time if there
+// is no answer in time.
+func (f *file) read(path string, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
+	ps, err := bounded.Do(f.call, parse)
+	if errors.Is(err, bounded.ErrNoAnswer) {
+		if !f.silent {
+			log.Error("reading a file with protected addresses failed; trying again", "file", path, "err", err, "known", f.known, "last", len(f.last))
+		}
+		f.silent = true
+		return f.last, nil
+	}
+	f.silent = false
+	if err != nil {
+		return nil, err
+	}
+	f.known, f.last = true, ps
+	return ps, nil
 }
 
 // Discover collects every self-preservation range for cfg.
@@ -70,6 +127,10 @@ type Protected struct {
 //nolint:gocritic // passed by value on purpose; called rarely
 func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	src.fillDefaults()
+	files := newFiles()
+	if src.Previous != nil && src.Previous.files != nil {
+		files = src.Previous.files
+	}
 
 	ps := []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),
@@ -87,21 +148,29 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = append(ps, netip.PrefixFrom(a, a.BitLen()))
 	}
 
-	for i, parse := range [2]func(string) ([]netip.Addr, error){parseRoute4, parseRoute6} {
-		gws, err := parse(src.RouteFiles[i])
-		if err != nil {
-			return nil, err
+	var missing []string
+	read := func(i int, path, def string, parse func(string) ([]netip.Prefix, error)) error {
+		name := cmp.Or(path, def)
+		more, err := files[i].read(name, src.Log, func() ([]netip.Prefix, error) { return parse(path) })
+		if err == nil && !files[i].known {
+			missing = append(missing, name)
 		}
-		ps = appendAddrs(ps, gws)
+		ps = append(ps, more...)
+		return err
 	}
-
-	dns, err := parseResolv(src.ResolvConf)
-	if err != nil {
+	if err := errors.Join(
+		read(fileRoute4, src.RouteFiles[0], "/proc/net/route", singles(parseRoute4)),
+		read(fileRoute6, src.RouteFiles[1], "/proc/net/ipv6_route", singles(parseRoute6)),
+		read(fileResolv, src.ResolvConf, "", singles(parseResolv)),
+		read(fileWhitelist, cfg.WhitelistFile, "", parseWhitelist),
+	); err != nil {
 		return nil, err
 	}
-	ps = appendAddrs(ps, dns)
-	resolved, resolvedErr := resolvedServers(&src)
+	resolved, resolvedErr, known := resolvedServers(&src, &files[fileResolved])
 	ps = appendAddrs(ps, resolved)
+	if !known {
+		missing = append(missing, src.ResolvedConf)
+	}
 
 	host, _, err := net.SplitHostPort(cfg.CoreEndpoint)
 	if err != nil {
@@ -123,13 +192,15 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 	ps = append(ps, wgn)
 
-	wl, err := parseWhitelist(cfg.WhitelistFile)
-	if err != nil {
-		return nil, err
-	}
-	ps = append(ps, wl...)
+	return &Protected{prefixes: dedupe(ps), missing: missing, resolved: resolved, resolvedErr: resolvedErr, files: files}, nil
+}
 
-	return &Protected{prefixes: dedupe(ps), resolved: resolved, resolvedErr: resolvedErr}, nil
+// singles makes a parser of addresses one of prefixes.
+func singles(parse func(string) ([]netip.Addr, error)) func(string) ([]netip.Prefix, error) {
+	return func(path string) ([]netip.Prefix, error) {
+		as, err := parse(path)
+		return appendAddrs(nil, as), err
+	}
 }
 
 // Limits for Sources.ResolvedConf. A real file has a few lines.
@@ -140,11 +211,29 @@ const (
 
 // resolvedServers returns the resolvers systemd-resolved asks. If its file is
 // damaged they are the readable ones and the ones known before, and what is
-// wrong is returned, and logged once.
-func resolvedServers(src *Sources) (servers []netip.Addr, trouble string) {
-	servers, err := readResolved(src.ResolvedConf)
+// wrong is returned, and logged once. known is false if the file has not answered
+// since the start.
+func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble string, known bool) {
+	type answer struct {
+		servers []netip.Addr
+		trouble error
+	}
+	a, err := bounded.Do(f.call, func() (a answer, _ error) {
+		a.servers, a.trouble = readResolved(src.ResolvedConf)
+		return a, nil
+	})
+	switch {
+	case err == nil:
+		servers, err = a.servers, a.trouble
+		f.known = true
+	case bounded.AbsentFromTmpfs(src.ResolvedConf):
+		// Without systemd-resolved there is no such file. Another process can make
+		// the look for it hang, but not hide that.
+		err = nil
+		f.known = true
+	}
 	if err == nil {
-		return servers, ""
+		return servers, "", true
 	}
 	trouble = err.Error()
 	var before Protected
@@ -159,7 +248,7 @@ func resolvedServers(src *Sources) (servers []netip.Addr, trouble string) {
 	if trouble != before.resolvedErr {
 		src.Log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "err", err, "known", len(servers))
 	}
-	return servers, trouble
+	return servers, trouble, f.known
 }
 
 // readResolved returns the first maxResolved servers in the first
@@ -297,9 +386,23 @@ func openRegular(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
+// readRoutes returns the lines of path, or of name in package procfs if path is
+// empty. In a network namespace without IPv6 one of them is missing.
+func readRoutes(path, name string) ([]string, error) {
+	if path != "" {
+		return readLines(path)
+	}
+	f, err := procfs.Open(name, os.O_RDONLY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return linesOf(f, err)
+}
+
 // readLines returns the file's lines; a missing file yields none.
-func readLines(path string) ([]string, error) {
-	f, err := openRegular(path, 0)
+func readLines(path string) ([]string, error) { return linesOf(openRegular(path, 0)) }
+
+func linesOf(f *os.File, err error) ([]string, error) {
 	if f == nil {
 		return nil, err
 	}
@@ -310,7 +413,7 @@ func readLines(path string) ([]string, error) {
 		lines = append(lines, sc.Text())
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", f.Name(), err)
 	}
 	return lines, nil
 }
@@ -319,7 +422,7 @@ func readLines(path string) ([]string, error) {
 // a host-order hex word, decoded as little-endian (amd64/arm64 hosts only);
 // only the main routing table is visible there.
 func parseRoute4(path string) ([]netip.Addr, error) {
-	lines, err := readLines(path)
+	lines, err := readRoutes(path, "net/route")
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +443,7 @@ func parseRoute4(path string) ([]netip.Addr, error) {
 
 // parseRoute6 extracts default next hops from /proc/net/ipv6_route.
 func parseRoute6(path string) ([]netip.Addr, error) {
-	lines, err := readLines(path)
+	lines, err := readRoutes(path, "net/ipv6_route")
 	if err != nil {
 		return nil, err
 	}

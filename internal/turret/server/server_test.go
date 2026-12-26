@@ -179,17 +179,18 @@ func TestSocketMode(t *testing.T) {
 	}
 }
 
-func TestCancelStopsServeAndRemovesSocket(t *testing.T) {
+func TestCancelStopsServe(t *testing.T) {
 	s := start(t, []int{os.Getuid()})
 	c := dial(t, s.path)
 	if _, err := roundTrip(t, c, "a"); err != nil {
 		t.Fatal(err)
 	}
 	s.stop() // active connection must not block shutdown
-	if _, err := os.Lstat(s.path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("socket still present: %v", err)
-	}
 	expectClosed(t, c)
+	// The socket stays, because removing it could hang, but nobody is there.
+	if _, err := net.Dial("unix", s.path); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("connecting afterwards: %v", err)
+	}
 }
 
 func TestStaleSocketReplacedButNotRegularFile(t *testing.T) {

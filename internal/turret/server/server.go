@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -37,7 +38,6 @@ type Handler func(*synapsev1.TurretRequest) *synapsev1.TurretResponse
 
 // Server accepts framed Turret requests from allowed peer UIDs.
 type Server struct {
-	path    string
 	ln      *net.UnixListener
 	allowed map[int]struct{}
 	h       Handler
@@ -60,9 +60,13 @@ type call struct {
 	req   *synapsev1.TurretRequest
 }
 
+// bindTimeout is how long New waits for the file system.
+const bindTimeout = 10 * time.Second
+
 // New removes a stale socket at path (only if it is a socket), listens,
 // sets mode 0660 and, when running as root, chowns it to root:gid. The
-// parent directory must exist.
+// parent directory must exist. If another process makes that hang, New returns an
+// error in the end.
 func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Server, error) {
 	if h == nil {
 		return nil, errors.New("server: nil handler")
@@ -70,42 +74,34 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 	if log == nil {
 		log = slog.Default()
 	}
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.Mode().Type() != os.ModeSocket {
-			return nil, fmt.Errorf("server: %s exists and is not a socket", path)
-		}
-		if err := checkStale(path); err != nil {
-			return nil, err
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, fmt.Errorf("server: remove stale socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("server: stat %s: %w", path, err)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("server: socket: %w", err)
 	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	f := os.NewFile(uintptr(fd), path) //nolint:gosec // a valid descriptor
+	defer func() { _ = f.Close() }()   // the listener has a copy
+	if _, err := bounded.DoWith(bounded.New("create the socket", bindTimeout), fd, func() (struct{}, error) {
+		return struct{}{}, bind(fd, path, gid)
+	}); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	if err := unix.Listen(fd, unix.SOMAXCONN); err != nil {
+		return nil, fmt.Errorf("server: listen: %w", err)
+	}
+	l, err := net.FileListener(f)
 	if err != nil {
 		return nil, fmt.Errorf("server: listen: %w", err)
 	}
-	fail := func(err error) (*Server, error) {
-		_ = ln.Close()
-		_ = os.Remove(path)
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o660); err != nil {
-		return fail(fmt.Errorf("server: chmod socket: %w", err))
-	}
-	if os.Geteuid() == 0 && gid >= 0 {
-		if err := os.Chown(path, 0, gid); err != nil {
-			return fail(fmt.Errorf("server: chown socket: %w", err))
-		}
+	ln, ok := l.(*net.UnixListener)
+	if !ok {
+		return nil, fmt.Errorf("server: listen: unexpected %T", l)
 	}
 	set := make(map[int]struct{}, len(allowed))
 	for _, u := range allowed {
 		set[u] = struct{}{}
 	}
 	srv := &Server{
-		path: path, ln: ln, allowed: set, h: h, log: log,
+		ln: ln, allowed: set, h: h, log: log,
 		slots: make(chan struct{}, MaxConns),
 		conns: map[*net.UnixConn]struct{}{},
 		busy:  map[*net.UnixConn]*call{},
@@ -115,17 +111,51 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 	return srv, nil
 }
 
+// bind puts the socket fd at path with its mode and owner. Nobody can connect
+// before it listens.
+func bind(fd int, path string, gid int) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode().Type() != os.ModeSocket {
+			return fmt.Errorf("%s exists and is not a socket", path)
+		}
+		if err := checkStale(path); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("remove stale socket: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
+		return fmt.Errorf("listen: bind %s: %w", path, err)
+	}
+	err := os.Chmod(path, 0o660)
+	if err == nil && os.Geteuid() == 0 && gid >= 0 {
+		err = os.Chown(path, 0, gid)
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("set up socket: %w", err)
+	}
+	return nil
+}
+
 // checkStale refuses to touch a socket that something is still listening on.
 func checkStale(path string) error {
-	c, err := net.DialTimeout("unix", path, time.Second)
-	if err == nil {
-		_ = c.Close()
-		return errors.New("server: turret already running (socket is live)")
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("probe existing socket: %w", err)
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) {
+	defer unix.Close(fd)
+	switch err := unix.Connect(fd, &unix.SockaddrUnix{Name: path}); {
+	case err == nil, errors.Is(err, unix.EAGAIN): // or its queue is full
+		return errors.New("turret already running (socket is live)")
+	case errors.Is(err, unix.ECONNREFUSED), errors.Is(err, unix.ENOENT):
 		return nil
+	default:
+		return fmt.Errorf("probe existing socket %s: %w", path, err)
 	}
-	return fmt.Errorf("server: probe existing socket %s: %w", path, err)
 }
 
 // nextBackoff doubles the accept retry delay from 5 ms up to 1 s.
@@ -152,8 +182,10 @@ func isTransient(err error) bool {
 }
 
 // Serve accepts connections until ctx is done, then closes the listener and
-// every active connection, waits for the handlers and removes the socket. It
-// waits only for a bounded time, so a handler can still run when it returns.
+// every active connection and waits for the handlers. It waits only for a bounded
+// time, so a handler can still run when it returns. The socket stays, refuses
+// connections, and is replaced by the next New: removing it could hang, and then
+// hit the socket of the next daemon.
 func (s *Server) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -199,9 +231,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	_ = s.ln.Close()
 	s.closeAll()
 	s.waitHandlers()
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.log.Warn("remove socket", "err", err)
-	}
 	return serveErr
 }
 

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"path/filepath"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -20,13 +20,12 @@ import (
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
-// tableEnv is an env with two bans, a log and a place for the panic-flush marker.
+// tableEnv is an env with two bans and a log.
 func tableEnv(t *testing.T) (*env, *testenv.LogBuffer) {
 	t.Helper()
 	e := newEnv(t)
 	logs := &testenv.LogBuffer{}
 	e.deps.Log = slog.New(slog.NewTextHandler(logs, nil))
-	e.deps.PanicMarker = filepath.Join(t.TempDir(), "panic-flush")
 	e.start()
 	e.expect(e.auto("b1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 600), okRes)
 	e.expect(e.admin("b2", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
@@ -275,7 +274,7 @@ func TestOffendersWithMissingTable(t *testing.T) {
 
 func (e *env) panicFlush() {
 	e.t.Helper()
-	if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+	if err := panicflag.Set(e.marker); err != nil {
 		e.t.Fatal(err)
 	}
 	e.fw.Break(nft.ErrNoTable)
@@ -315,13 +314,36 @@ func TestPanicFlushStaysEffective(t *testing.T) {
 	if err := e.eng.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := panicflag.Clear(e.deps.PanicMarker, panicflag.Now()); err != nil {
+	if err := e.deps.Panic.Clear(panicflag.Now()); err != nil {
 		t.Fatal(err)
 	}
 	e.start()
 	if e.blocked("203.0.113.4") || !e.blocked("203.0.113.5") {
 		t.Fatal("want what bans.json holds")
 	}
+}
+
+// Nobody can tell then whether panic-flush was used. It must not be undone, and
+// what is enforced must not end.
+func TestMarkerFileRemoved(t *testing.T) {
+	e, logs := tableEnv(t)
+	if err := os.Remove(e.marker); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := e.eng.CheckTable(); !errors.Is(err, panicflag.ErrGone) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	e.mustBeRestored() // it never went away
+	e.expect(e.auto("n", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 600), okRes)
+	e.panicFlush()
+	_ = e.eng.CheckTable()
+	r := e.expect(e.auto("o", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.10", 600), failedRes)
+	if n := e.calls("Reinstall"); n != 0 || !strings.Contains(r.GetDetail(), "restart wt-turret") {
+		t.Fatalf("%d reinstalls, %q", n, r.GetDetail())
+	}
+	mustLog(t, logs, 1, "ERROR", "panic-flush cannot be noticed")
 }
 
 // panic-flush can run between the daemon's look at the marker and its reinstall.
@@ -564,7 +586,7 @@ func TestPanicFlushDuringStart(t *testing.T) {
 			if e.stateFile() != saved {
 				t.Fatalf("bans.json changed from %s to %s", saved, e.stateFile())
 			}
-			if err := panicflag.Clear(e.deps.PanicMarker, panicflag.Now()); err != nil {
+			if err := e.deps.Panic.Clear(panicflag.Now()); err != nil {
 				t.Fatal(err)
 			}
 			e.deps.FW = e.fw
@@ -582,7 +604,7 @@ func TestPanicFlushDuringStartIsRepeated(t *testing.T) {
 	e.deps.FW = fw
 	e.fw.OnCall(func(c nft.Call) {
 		if c.Op == "SetAllow" {
-			if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+			if err := panicflag.Set(e.marker); err != nil {
 				t.Error(err)
 			}
 		}
@@ -638,7 +660,7 @@ func TestUnbanAfterLostAnswerDuringPanicFlush(t *testing.T) {
 	e, _ := tableEnv(t)
 	e.failReinstall()
 	e.fw.LoseRecords()
-	if err := panicflag.Set(e.deps.PanicMarker); err != nil {
+	if err := panicflag.Set(e.marker); err != nil {
 		t.Fatal(err)
 	}
 	e.fw.Break(nft.ErrTableChanged)
