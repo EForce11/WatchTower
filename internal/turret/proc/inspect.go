@@ -47,7 +47,7 @@ const kernelThread = 0x00200000
 
 // Inspect reads what /proc says about pid.
 func Inspect(pid int) (Info, error) {
-	i, exe, err := inspect(pid)
+	i, exe, err := inspect(nil, pid)
 	if exe != nil {
 		_ = exe.Close()
 	}
@@ -63,8 +63,9 @@ func StartTime(pid int) (uint64, error) {
 
 // inspect also returns the executable, opened with O_PATH, that Exe is the path
 // of. There is none for a kernel thread. Nothing here waits for the file system
-// of the executable, which can belong to the process: it could answer never.
-func inspect(pid int) (Info, *os.File, error) {
+// of the executable, which can belong to the process: it could answer never. a is
+// the kill that this is for, or nil.
+func inspect(a *attempt, pid int) (Info, *os.File, error) {
 	st, err := readStat(pid)
 	if err != nil {
 		return Info{}, nil, err
@@ -73,7 +74,7 @@ func inspect(pid int) (Info, *os.File, error) {
 	if i.Kernel {
 		return i, nil, nil
 	}
-	exe, dir, err := openExe(pid)
+	exe, dir, err := openExe(a, pid)
 	if err != nil {
 		return Info{}, nil, fmt.Errorf("proc: open exe: %w", err)
 	}
@@ -97,12 +98,15 @@ const openExeTries = 100
 // openExe opens the executable of pid and returns the /proc directory it found
 // it in. When the first thread has ended, only the others have an exe. All
 // threads of a process have the same.
-func openExe(pid int) (exe *os.File, dir string, err error) {
+func openExe(a *attempt, pid int) (exe *os.File, dir string, err error) {
 	dir = procDir(pid)
 	if exe, err = openPath(dir + "/exe"); !errors.Is(err, unix.ENOENT) {
 		return exe, dir, err
 	}
 	for range openExeTries {
+		if err := a.err(); err != nil { // a process can have very many threads
+			return nil, "", err
+		}
 		threads, err := os.ReadDir(procDir(pid) + "/task")
 		if err != nil {
 			return nil, "", err

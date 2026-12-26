@@ -20,13 +20,20 @@ var DefaultTempDirs = []string{"/tmp/", "/var/tmp/", "/dev/shm/"}
 // Kill sends SIGKILL to pid if it still matches expectExe and expectStart.
 // The pidfd is opened before inspecting, so a recycled PID cannot be hit.
 // serviceUIDs are the users that WatchTower's unprivileged services run as.
+// After maxKillTime it gives up with ErrTimeout.
 func Kill(pid int, expectExe string, expectStart uint64, serviceUIDs []int) error {
+	return limited(pid, func(a *attempt) outcome {
+		return outcome{err: kill(a, pid, expectExe, expectStart, serviceUIDs)}
+	}).err
+}
+
+func kill(a *attempt, pid int, expectExe string, expectStart uint64, serviceUIDs []int) error {
 	fd, err := openTarget(pid)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(fd)
-	i, exe, err := inspect(pid)
+	i, exe, err := inspect(a, pid)
 	if err != nil {
 		return err
 	}
@@ -39,7 +46,8 @@ func Kill(pid int, expectExe string, expectStart uint64, serviceUIDs []int) erro
 	if i.Exe != expectExe || i.StartTime != expectStart {
 		return ErrMismatch
 	}
-	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+	step("verified")
+	return a.kill(fd)
 }
 
 // openTarget returns a pidfd for pid, unless it is one of the two processes that
@@ -60,8 +68,10 @@ var ErrTooLarge = errors.New("proc: executable not a regular file or too large")
 
 const maxExeSize = 512 << 20
 
-// step is a test seam called with the name of each step of KillTempMalware that
-// another process could race with.
+var exeLimit int64 = maxExeSize // lower in tests
+
+// step is a test seam called with the name of each step of a kill that another
+// process could race with or delay.
 var step = func(name string) {}
 
 // KillTempMalware kills pid when it runs from a temp directory and its binary
@@ -70,7 +80,18 @@ var step = func(name string) {}
 //
 // Everything after the path was checked happens on open files: the pidfd, and
 // the file that was found in the temp directory and is the one that runs.
+//
+// After maxKillTime it gives up with ErrTimeout, which says if the process was
+// killed by then.
 func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
+	o := limited(pid, func(a *attempt) (o outcome) {
+		o.exe, o.note, o.err = killTemp(a, pid, iocs, tempDirs)
+		return o
+	})
+	return o.exe, o.note, o.err
+}
+
+func killTemp(a *attempt, pid int, iocs *ioc.Set, tempDirs []string) (exe, note string, err error) {
 	if err := validateDirs(tempDirs); err != nil {
 		return "", "", err
 	}
@@ -79,12 +100,12 @@ func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note strin
 		return "", "", err
 	}
 	defer unix.Close(fd)
-	i, f, err := inspectTemp(pid, tempDirs)
+	i, f, err := inspectTemp(a, pid, tempDirs)
 	if err != nil {
 		return "", "", err
 	}
 	defer f.Close()
-	sum, err := hashRegular(f)
+	sum, err := hashRegular(a, f)
 	if err != nil {
 		return "", "", err
 	}
@@ -92,7 +113,7 @@ func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note strin
 		return "", "", ErrNotInIOC
 	}
 	step("verified")
-	if err := stillRuns(i, f); err != nil {
+	if err := stillRuns(a, i, f); err != nil {
 		return "", "", err
 	}
 	// Before the signal, because the malware may have helpers that react to it. A
@@ -100,12 +121,16 @@ func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note strin
 	if note, err = otherNames(f, i.Exe); err != nil {
 		return "", "", err
 	}
-	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil {
+	if err := a.kill(fd); err != nil {
 		return "", "", fmt.Errorf("proc: signal %d: %w", pid, err)
 	}
 	step("signaled")
 	if note == "" {
-		if err := f.Chmod(0o600); err != nil {
+		err := a.err()
+		if err == nil {
+			err = f.Chmod(0o600)
+		}
+		if err != nil {
 			return "", "", fmt.Errorf("proc: pid %d was killed, but not chmod %s: %w", pid, i.Exe, err)
 		}
 	}
@@ -114,8 +139,8 @@ func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (exe, note strin
 
 // inspectTemp inspects pid and opens its executable, which must lie in a temp
 // directory. No protected program does.
-func inspectTemp(pid int, tempDirs []string) (Info, *os.File, error) {
-	i, exe, err := inspect(pid)
+func inspectTemp(a *attempt, pid int, tempDirs []string) (Info, *os.File, error) {
+	i, exe, err := inspect(a, pid)
 	if err != nil {
 		return Info{}, nil, err
 	}
@@ -132,8 +157,8 @@ func inspectTemp(pid int, tempDirs []string) (Info, *os.File, error) {
 }
 
 // stillRuns returns an error unless the process that was inspected still runs f.
-func stillRuns(i Info, f *os.File) error {
-	again, exe, err := inspect(i.PID)
+func stillRuns(a *attempt, i Info, f *os.File) error {
+	again, exe, err := inspect(a, i.PID)
 	if err != nil {
 		return err
 	}
@@ -157,21 +182,41 @@ func checkRegular(f *os.File) error {
 	if err != nil {
 		return fmt.Errorf("proc: stat exe: %w", err)
 	}
-	if !st.Mode().IsRegular() || st.Size() > maxExeSize {
+	if !st.Mode().IsRegular() || st.Size() > exeLimit {
 		return ErrTooLarge
 	}
 	return nil
 }
 
-// hashRegular hashes a file that passed checkRegular.
-func hashRegular(f *os.File) ([32]byte, error) {
+// hashRegular hashes a file that passed checkRegular. It may have grown since:
+// once its process has ended or runs something else, anybody who may write to it
+// can do that. So reading ends just beyond the limit.
+func hashRegular(a *attempt, f *os.File) ([32]byte, error) {
 	var sum [32]byte
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	n, err := io.Copy(h, io.LimitReader(attemptReader{a, f}, exeLimit+1))
+	if err != nil {
 		return sum, fmt.Errorf("proc: hash exe: %w", err)
+	}
+	if n > exeLimit {
+		return sum, ErrTooLarge
 	}
 	copy(sum[:], h.Sum(nil))
 	return sum, nil
+}
+
+// attemptReader returns an error once the attempt was given up.
+type attemptReader struct {
+	a *attempt
+	r io.Reader
+}
+
+func (r attemptReader) Read(p []byte) (int, error) {
+	step("hashing")
+	if err := r.a.err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 // validateDirs rejects empty, relative or root entries.
