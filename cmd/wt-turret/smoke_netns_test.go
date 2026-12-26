@@ -255,7 +255,7 @@ func doctorBesideDaemon(t *testing.T) {
 	t.Helper()
 	code, stdout, stderr := runCmd(t, "doctor")
 	// An instance of procfs takes a PID namespace of our own.
-	if code != 1 || strings.Count(stdout, "✔") != 4 || !strings.Contains(stdout, "✖ private_procfs") {
+	if code != 1 || strings.Count(stdout, "✔") != 5 || !strings.Contains(stdout, "✖ private_procfs") {
 		t.Fatalf("doctor code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	c, err := nftables.New()
