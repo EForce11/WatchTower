@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -579,7 +580,9 @@ func TestConnMeterTotalIsLimited(t *testing.T) {
 		time.Sleep(burst * time.Second / perSecond) // the full burst is available again
 		p.udpFlows(t, int(pol.ConnLimit), fam.host, sink.LocalAddr().String())
 		mustHaveNoOffenders(t, fw) // exactly at the limit
-		p.udpFlows(t, 1, fam.host, sink.LocalAddr().String())
+		// One more would do, but it can get a source port of the ones before, which
+		// the kernel still knows. That is no new connection.
+		p.udpFlows(t, int(pol.ConnLimit)+1, fam.host, sink.LocalAddr().String())
 		mustOffend(t, fw, MeterConn, fam.host)
 	})
 }
@@ -754,20 +757,20 @@ func TestPacketMeterIgnoresEstablished(t *testing.T) {
 	eachFamily(t, func(t *testing.T, fam *family) {
 		p := newPeer(t)
 		c := newContainer(t, p)
-		direct := func(_ *testing.T, _ string, _ uint16, addr string) string { return addr }
+		direct := func(_ *testing.T, _, addr string) string { return addr }
 		for _, at := range []struct {
 			chain string
 			ns    *peer
 			ip    string
-			via   func(t *testing.T, network string, port uint16, to string) string
+			via   func(t *testing.T, network, to string) string
 		}{{"input", nil, fam.server, direct}, {"forward", c, fam.container, publish}} {
 			t.Run(at.chain, func(t *testing.T) {
 				pol := lowPolicy(config.FloodEnforce)
 				pol.BlockFor = time.Minute // an offender would still be listed at the end
 				fw := floodFW(t, pol)
 				for network, addr := range map[string]string{
-					"tcp": at.via(t, "tcp", 8080, echoIn(t, at.ns, at.ip)),
-					"udp": at.via(t, "udp", 8080, udpIn(t, at.ns, at.ip, true)),
+					"tcp": at.via(t, "tcp", echoIn(t, at.ns, at.ip)),
+					"udp": at.via(t, "udp", udpIn(t, at.ns, at.ip, true)),
 				} {
 					conn := mustOpen(t, p, network, fam.host, addr)
 					before, start := rxPackets(t), time.Now()
@@ -780,7 +783,7 @@ func TestPacketMeterIgnoresEstablished(t *testing.T) {
 					mustHaveNoOffenders(t, fw)
 				}
 				// Control: the same number of packets that nobody answers.
-				udpBurst(t, p, messages, fam.host, at.via(t, "udp", 8081, udpIn(t, at.ns, at.ip, false)))
+				udpBurst(t, p, messages, fam.host, at.via(t, "udp", udpIn(t, at.ns, at.ip, false)))
 				mustOffend(t, fw, MeterPkt, fam.host)
 			})
 		}
@@ -956,11 +959,16 @@ func newContainer(t *testing.T, p *peer) *peer {
 	return c
 }
 
+var publishedPorts atomic.Uint32
+
 // publish makes the container address to reachable at a port of A, like a
 // container runtime would, in a table of its own. It returns the published
-// address.
-func publish(t *testing.T, network string, port uint16, to string) string {
+// address. The port is a new one each time: connection tracking still knows the
+// connections of earlier tests, and would send a packet with the same addresses
+// and ports to their container.
+func publish(t *testing.T, network, to string) string {
 	t.Helper()
+	port := uint16(20000 + publishedPorts.Add(1)%10000) //nolint:gosec // below 65536, and below the ports for clients
 	dst := netip.MustParseAddrPort(to)
 	family, server := byte(unix.NFPROTO_IPV4), families[0].server
 	if dst.Addr().Is6() {
@@ -998,7 +1006,7 @@ func publish(t *testing.T, network string, port uint16, to string) string {
 func TestForwardChainCoversDNAT(t *testing.T) {
 	p := newPeer(t)
 	c := newContainer(t, p)
-	published := publish(t, "tcp", 8080, echoIn(t, c, "10.98.0.2"))
+	published := publish(t, "tcp", echoIn(t, c, "10.98.0.2"))
 	mustReachFrom(t, p, bHost, published)
 
 	fw := floodFW(t, lowPolicy(config.FloodEnforce))
@@ -1109,8 +1117,8 @@ func TestPublishedPortIsMetered(t *testing.T) {
 	eachFamily(t, func(t *testing.T, fam *family) {
 		p := newPeer(t)
 		c := newContainer(t, p)
-		published := publish(t, "tcp", 8080, echoIn(t, c, fam.container))
-		silent := publish(t, "udp", 8081, udpIn(t, c, fam.container, false))
+		published := publish(t, "tcp", echoIn(t, c, fam.container))
+		silent := publish(t, "udp", udpIn(t, c, fam.container, false))
 		pol := strictPolicy()
 		for _, tc := range []struct {
 			meter Meter
@@ -1146,7 +1154,7 @@ func TestOffenderListedThroughInput(t *testing.T) {
 		p := newPeer(t)
 		c := newContainer(t, p)
 		host, outside := echoIn(t, nil, fam.server), echoIn(t, p, fam.other)
-		published := publish(t, "tcp", 8080, echoIn(t, c, fam.container))
+		published := publish(t, "tcp", echoIn(t, c, fam.container))
 		fw := floodFW(t, strictPolicy())
 
 		mustSynBurst(t, p, fam.host, host)
@@ -1170,7 +1178,7 @@ func TestBanCoversAllForwardedTraffic(t *testing.T) {
 		p := newPeer(t)
 		c := newContainer(t, p)
 		outside, direct := echoIn(t, p, fam.host), echoIn(t, c, fam.container)
-		published := publish(t, "tcp", 8080, direct)
+		published := publish(t, "tcp", direct)
 		fw := floodFW(t, lowPolicy(config.FloodEnforce))
 		containerPfx := netip.PrefixFrom(netip.MustParseAddr(fam.container), fam.hostPfx.Bits())
 		for _, ban := range []netip.Prefix{fam.hostPfx, containerPfx} {
