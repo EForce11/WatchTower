@@ -518,7 +518,6 @@ func checkTable(stop <-chan struct{}, interval time.Duration, check func() error
 }
 
 func serve(args []string, stderr io.Writer) int {
-	started := processStart() // under load that can be long ago
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "/etc/watchtower/turret.yaml", "path to turret.yaml")
@@ -528,6 +527,11 @@ func serve(args []string, stderr io.Writer) int {
 	// The process has no lock and no socket yet, so if one of these calls hangs and
 	// it ends, nothing keeps the next start from working. The limit counts for each.
 	start := bounded.NewShared("start", startTimeout)
+	started, err := bounded.Do(start, func() (time.Duration, error) { return processStart(), nil }) // can be long ago under load
+	if err != nil {
+		fmt.Fprintf(stderr, "look up the start of this process: %v\n", err)
+		return 1
+	}
 	cfg, err := bounded.Do(start, func() (config.Config, error) {
 		_ = time.Now().Local().String() // reads /etc/localtime, which the first log entry would do
 		return config.Load(*cfgPath)
