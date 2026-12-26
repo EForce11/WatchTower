@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
@@ -264,6 +265,27 @@ func TestServeObserveOnly(t *testing.T) {
 	assertWarns(t, logs, "observe-only", "an earlier run")
 	assertWarns(t, logs, "observe-only", "panic-flush")
 	assertWarns(t, logs, "flood guard forced off", reason)
+}
+
+// The threads for calls that can hang look only for descriptors below 1024.
+func TestServeLimitsOpenFiles(t *testing.T) {
+	var old, now unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.Max < 2048 {
+		testenv.Skip(t, "the hard limit of open files is below 2048")
+	}
+	t.Cleanup(func() { _ = unix.Setrlimit(unix.RLIMIT_NOFILE, &old) })
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 2048, Max: old.Max}); err != nil {
+		t.Fatal(err)
+	}
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return nft.NewFake(), nil })
+	serveOnce(t)
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &now); err != nil || now.Cur != 1024 {
+		t.Errorf("limit = %d, %v", now.Cur, err)
+	}
 }
 
 func TestServeWithoutFloodExprs(t *testing.T) {

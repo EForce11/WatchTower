@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/EForce11/WatchTower/internal/testenv"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -240,6 +242,37 @@ func TestLiveSocketNotReplaced(t *testing.T) {
 	}
 }
 
+// A daemon that is busy does not take connections for a while. Its socket is not
+// stale for that.
+func TestSocketWithFullQueueNotReplaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turret.sock")
+	socket := func() int {
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		return fd
+	}
+	addr := &unix.SockaddrUnix{Name: path}
+	live := socket()
+	if err := errors.Join(unix.Bind(live, addr), unix.Listen(live, 0)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		err := unix.Connect(socket(), addr)
+		if errors.Is(err, unix.EAGAIN) {
+			break
+		}
+		if err != nil || i == 10 {
+			t.Fatalf("the queue does not get full: %v", err)
+		}
+	}
+	if _, err := New(path, -1, []int{os.Getuid()}, echo, quiet); err == nil || !strings.Contains(err.Error(), "turret already running") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestAcceptRetriesTransientErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.sock")
 	srv, err := New(path, -1, []int{os.Getuid()}, echo, quiet)
@@ -302,25 +335,67 @@ func TestBackoff(t *testing.T) {
 
 // Who may connect can do it as fast as they want.
 func TestBadConnectionsDoNotFloodTheLog(t *testing.T) {
-	var logs testenv.LogBuffer
-	path := filepath.Join(t.TempDir(), "turret.sock")
-	s, err := New(path, -1, []int{os.Getuid()}, echo, slog.New(slog.NewTextHandler(&logs, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.Serve(ctx) }()
-	for range 200 {
-		c := dial(t, path)
-		_, _ = c.Write([]byte{0, 0, 0, 5, 0xff, 0xff, 0xff, 0xff, 0xff})
-		expectClosed(t, c)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Error(err)
-	}
-	if n := strings.Count(logs.String(), "\n"); n == 0 || n > 50 {
-		t.Errorf("%d entries about 200 connections", n)
+	const n = 200
+	gone := make(chan struct{}) // the client of a request "wait"
+	for _, tt := range []struct {
+		name, msg string
+		flood     func(t *testing.T, path string)
+	}{
+		{"bad frames", "turret read frame", func(t *testing.T, path string) {
+			for range n {
+				c := dial(t, path)
+				_, _ = c.Write([]byte{0, 0, 0, 5, 0xff, 0xff, 0xff, 0xff, 0xff})
+				expectClosed(t, c)
+			}
+		}},
+		{"too many connections", "turret connection limit reached", func(t *testing.T, path string) {
+			for range MaxConns {
+				if _, err := roundTrip(t, dial(t, path), "a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range n {
+				expectClosed(t, dial(t, path))
+			}
+		}},
+		{"answers that nobody takes", "turret write frame", func(t *testing.T, path string) {
+			for range n {
+				c := dial(t, path)
+				if err := synapsev1.WriteFrame(c, request("wait")); err != nil {
+					t.Fatal(err)
+				}
+				_ = c.Close()
+				gone <- struct{}{}
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs testenv.LogBuffer
+			path := filepath.Join(t.TempDir(), "turret.sock")
+			s, err := New(path, -1, []int{os.Getuid()}, func(req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
+				resp := echo(req)
+				if resp.GetId() == "wait" {
+					<-gone
+				}
+				return resp
+			}, slog.New(slog.NewTextHandler(&logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- s.Serve(ctx) }()
+			tt.flood(t, path)
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			if !strings.Contains(logs.String(), tt.msg) {
+				t.Errorf("no entry %q:\n%s", tt.msg, logs.String())
+			}
+			if got := strings.Count(logs.String(), "\n"); got > 50 {
+				t.Errorf("%d entries about %d connections", got, n)
+			}
+		})
 	}
 }
