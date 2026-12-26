@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -23,6 +24,10 @@ const (
 	MaxConns     = 8
 	ReadTimeout  = 10 * time.Second
 	writeTimeout = 5 * time.Second
+	// drainTimeout is how long Serve waits at the end for handlers that still
+	// run. Changes of the firewall normally take less. A kill can take longer, but
+	// nobody would get its answer any more: the connections are closed by then.
+	drainTimeout = 5 * time.Second
 )
 
 // Handler turns one request into one response.
@@ -38,10 +43,19 @@ type Server struct {
 	slots   chan struct{}
 	accept  func() (*net.UnixConn, error) // test seam; defaults to ln.AcceptUnix
 	sleep   func(time.Duration)           // test seam; defaults to time.Sleep
+	drain   time.Duration                 // test seam; defaults to drainTimeout
 
 	mu    sync.Mutex
 	conns map[*net.UnixConn]struct{}
+	busy  map[*net.UnixConn]*call
 	wg    sync.WaitGroup
+}
+
+// call is a request that the handler works on.
+type call struct {
+	uid   int
+	since time.Time
+	req   *synapsev1.TurretRequest
 }
 
 // New removes a stale socket at path (only if it is a socket), listens,
@@ -92,7 +106,8 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 		path: path, ln: ln, allowed: set, h: h, log: log,
 		slots: make(chan struct{}, MaxConns),
 		conns: map[*net.UnixConn]struct{}{},
-		sleep: time.Sleep,
+		busy:  map[*net.UnixConn]*call{},
+		sleep: time.Sleep, drain: drainTimeout,
 	}
 	srv.accept = ln.AcceptUnix
 	return srv, nil
@@ -135,7 +150,8 @@ func isTransient(err error) bool {
 }
 
 // Serve accepts connections until ctx is done, then closes the listener and
-// every active connection, waits for the handlers and removes the socket.
+// every active connection, waits for the handlers and removes the socket. It
+// waits only for a bounded time, so a handler can still run when it returns.
 func (s *Server) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -180,11 +196,50 @@ func (s *Server) Serve(ctx context.Context) error {
 	cancel()
 	_ = s.ln.Close()
 	s.closeAll()
-	s.wg.Wait()
+	s.waitHandlers()
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.log.Warn("remove socket", "err", err)
 	}
 	return serveErr
+}
+
+// waitHandlers waits for the handlers until drain is over, and logs what still
+// runs then.
+func (s *Server) waitHandlers() {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(s.drain)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.busy {
+		var p synapsev1.CommandPayload // only for the log: its signature may be wrong
+		_ = proto.Unmarshal(b.req.GetSigned().GetPayload(), &p)
+		s.log.Error("shutting down: a request was cut off; whether it had an effect is unknown", "uid", b.uid,
+			"running_for", time.Since(b.since).Round(time.Millisecond),
+			"unverified_id", p.GetCommandId(), "action", p.GetAction().String(), "target", p.GetTarget())
+	}
+}
+
+// call runs the handler and keeps the request on record meanwhile.
+func (s *Server) call(c *net.UnixConn, uid int, req *synapsev1.TurretRequest) *synapsev1.TurretResponse {
+	s.mu.Lock()
+	s.busy[c] = &call{uid: uid, since: time.Now(), req: req}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.busy, c)
+	}()
+	return s.h(req)
 }
 
 func (s *Server) track(c *net.UnixConn) bool {
@@ -260,7 +315,7 @@ func (s *Server) handle(c *net.UnixConn) {
 			}
 			return
 		}
-		resp := s.h(&req)
+		resp := s.call(c, uid, &req)
 		_ = c.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if err := synapsev1.WriteFrame(c, resp); err != nil {
 			s.log.Warn("turret write frame", "uid", uid, "err", err)

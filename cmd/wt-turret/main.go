@@ -457,6 +457,31 @@ func runInBackground(ctx context.Context, jobs ...func(context.Context)) (stop f
 	}
 }
 
+// closeTimeout is how long the shutdown waits for the background jobs and the
+// engine after the server has ended. Writing the largest ban sets on a slow
+// machine takes less. Together with the time that the server waits it is far
+// below the 90 seconds after which systemd by default kills a service. A variable for tests.
+var closeTimeout = 30 * time.Second
+
+var errNotClosed = errors.New("a command or background job still uses the engine; bans.json is as it was last saved")
+
+// closeEngine runs the steps in this order, but for at most closeTimeout.
+func closeEngine(stopJobs func(), closeEng func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		stopJobs()
+		done <- closeEng()
+	}()
+	timer := time.NewTimer(closeTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errNotClosed
+	}
+}
+
 // newFloodWatcher returns the watcher that reports Flood Guard offenders, or
 // nil if there is nothing to watch. Without the event file they are still
 // logged: a full or broken disk must not keep the daemon from starting.
@@ -558,9 +583,8 @@ func runDaemon(cfg *config.Config, started time.Duration, log *slog.Logger) erro
 	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version, "flood_mode", cfg.FloodGuard.Mode)
 	serveErr := srv.Serve(ctx)
 	// The jobs use the engine and the firewall: they must be gone before Close.
-	stopJobs()
 	// Shutdown never flushes the firewall: bans persist across restarts.
-	if err := eng.Close(); err != nil {
+	if err := closeEngine(stopJobs, eng.Close); err != nil {
 		log.Error("persisting ban state", "err", err)
 		if serveErr == nil {
 			serveErr = fmt.Errorf("persisting ban state: %w", err)

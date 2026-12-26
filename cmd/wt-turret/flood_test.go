@@ -6,14 +6,18 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -156,5 +160,55 @@ func TestServeWaitsForPollBeforeClosing(t *testing.T) {
 	serveUntil(t, t.TempDir(), func(string) bool { return fw.polling.Load() })
 	if fw.polling.Load() || !fw.closed.Load() {
 		t.Fatalf("polling=%v closed=%v after serve returned", fw.polling.Load(), fw.closed.Load())
+	}
+}
+
+// A command that hangs in the firewall also holds the lock that saving the state
+// needs. The daemon must end nevertheless.
+func TestServeEndsWhenFirewallHangs(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubMarker(t)
+	old := closeTimeout
+	closeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { closeTimeout = old })
+	fw := nft.NewFake()
+	hangs, release := make(chan struct{}), make(chan struct{})
+	fw.OnCall(func(c nft.Call) {
+		if c.Op == "Add" {
+			close(hangs)
+			<-release
+		}
+	})
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+	stubStart(t, panicflag.Now())
+	cfgPath, sock, key := writeServeConfig(t, t.TempDir())
+	var stderr testenv.LogBuffer
+	exited := make(chan int, 1)
+	go func() { exited <- run([]string{"serve", "--config", cfgPath}, &stderr, &stderr) }()
+	c := dialRetry(t, sock)
+	defer c.Close()
+	defer close(release)
+	if err := synapsev1.WriteFrame(c, signedBan(t, key, "203.0.113.9")); err != nil {
+		t.Fatal(err)
+	}
+	<-hangs
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-exited:
+		if code != 1 {
+			t.Errorf("exit code %d", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the daemon does not end")
+	}
+	for _, want := range []string{"cut off", "smoke-1", errNotClosed.Error()} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("no %q in the log:\n%s", want, stderr.String())
+		}
 	}
 }
