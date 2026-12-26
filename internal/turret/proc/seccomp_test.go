@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/capability"
 )
 
 const filteredEnv = "WT_PROC_FILTERED"
@@ -56,6 +58,10 @@ func TestKillWithoutUnshare(t *testing.T) {
 	}
 	if err := unix.Unshare(unix.CLONE_FILES); err != unix.EPERM { //nolint:errorlint // straight from the system call
 		t.Fatalf("the filter does not work: %v", err)
+	}
+	r := capability.Prober{NFT: func() error { return nil }, Flood: func() error { return nil }, Pidfd: capability.DefaultProber().Pidfd, Isolation: capability.DefaultProber().Isolation}.Run()
+	if r.Level() != capability.StatusDegraded || !strings.Contains(r.Isolation.Reason, "no new Turret can start") {
+		t.Errorf("capabilities = %+v", r)
 	}
 	f, err := os.CreateTemp(t.TempDir(), "")
 	if err != nil {
