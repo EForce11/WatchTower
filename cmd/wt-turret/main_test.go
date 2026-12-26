@@ -75,6 +75,24 @@ func TestPanicFlushLeavesMarkerFirst(t *testing.T) {
 }
 
 // A daemon that started just before panic-flush can take the marker for an old one.
+// A script can start the daemon at once. The kernel rounds the time of that start
+// down, and the marker must be older nevertheless, or enforcement stays off.
+func TestStartRightAfterPanicFlush(t *testing.T) {
+	stubMarker(t)
+	stubFlush(t, func() error { return nil })
+	for range 20 {
+		if code, _, stderr := runCmd(t, "panic-flush"); code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		if err := clearMarker(panicflag.Now().Truncate(clockTick)); err != nil {
+			t.Fatal(err)
+		}
+		if markerPresent(t) {
+			t.Fatal("the marker counts as written after the start")
+		}
+	}
+}
+
 func TestPanicFlushRepeatsIfMarkerDisappears(t *testing.T) {
 	flushes := 0
 	stubFlush(t, func() error {

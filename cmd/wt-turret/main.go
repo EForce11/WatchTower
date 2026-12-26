@@ -92,10 +92,9 @@ var processStart = func() time.Duration { return startOf(os.Getpid()) }
 // clockTick is the unit of proc.StartTime.
 const clockTick = 10 * time.Millisecond
 
-// startOf returns when a process was started, up to one tick too early. So a
-// panic-flush that ended within a tick before the start counts as one during it:
-// enforcement then stays off, which is logged. The other way round it would be
-// ignored.
+// startOf returns when a process was started, up to one tick too early. So no
+// panic-flush during the start is ignored. One before it does not count as one
+// during it, because panic-flush ends only afterFlush after it wrote its marker.
 func startOf(pid int) time.Duration {
 	ticks, err := proc.StartTime(pid)
 	if err != nil {
@@ -107,6 +106,9 @@ func startOf(pid int) time.Duration {
 	}
 	return d
 }
+
+// afterFlush must be more than a tick.
+const afterFlush = 2 * clockTick
 
 // sinceBoot converts a proc.StartTime. It returns false if that is centuries too
 // long to be true, and for a time.Duration.
@@ -247,6 +249,7 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 	if markErr == nil {
 		fmt.Fprintln(stdout, "a running wt-turret enforces nothing until it is restarted")
 	}
+	time.Sleep(afterFlush) // see startOf
 	if !*clearState {
 		return 0
 	}
