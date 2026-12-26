@@ -460,7 +460,8 @@ func runInBackground(ctx context.Context, jobs ...func(context.Context)) (stop f
 // closeTimeout is how long the shutdown waits for the background jobs and the
 // engine after the server has ended. Writing the largest ban sets on a slow
 // machine takes less. Together with the time that the server waits it is far
-// below the 90 seconds after which systemd by default kills a service. A variable for tests.
+// below the 90 seconds after which systemd kills a service by default. A variable
+// for tests.
 var closeTimeout = 30 * time.Second
 
 var errNotClosed = errors.New("a command or background job still uses the engine; bans.json is as it was last saved")

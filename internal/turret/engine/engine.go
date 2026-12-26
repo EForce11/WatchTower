@@ -672,8 +672,8 @@ func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
 
 // commit records the replay id. It runs before any side effect, so a crash can
 // never replay an applied command, and after the safety checks of this package,
-// so a command they refuse can be sent again. What package proc and the firewall check
-// comes later: a kill or ban that fails there has used its id.
+// so a command they refuse can be sent again. What package proc and the firewall
+// check comes later: a kill or ban that fails there has used its id.
 // It also refuses a command that has expired since its signature was checked,
 // for example while it waited for e.mu, which network actions hold here.
 func (e *Engine) commit(c *cmd) (outcome, bool) {
