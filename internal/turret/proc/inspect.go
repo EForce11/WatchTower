@@ -135,8 +135,10 @@ func openPath(path string) (*os.File, error) {
 
 func procDir(pid int) string { return "/proc/" + strconv.Itoa(pid) }
 
-// fdPath is a link to an open file: its target is the path of the file.
-func fdPath(f *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", f.Fd()) }
+// fdPath is a link to an open file: its target is the path of the file. It is
+// valid only on the calling thread, because a kill has descriptors of its own
+// (see leaveFiles).
+func fdPath(f *os.File) string { return fmt.Sprintf("/proc/thread-self/fd/%d", f.Fd()) }
 
 func (i *Info) readExe(exe *os.File) error {
 	path, err := os.Readlink(fdPath(exe))

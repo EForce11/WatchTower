@@ -84,15 +84,19 @@ func limited(places chan struct{}, begin func() error, f func(*attempt) outcome)
 	}
 	done := make(chan outcome, 1)
 	started = true
-	go func() {
+	onOwnThread(func() {
 		defer a.free()
 		defer func() {
 			if r := recover(); r != nil {
 				done <- outcome{err: fmt.Errorf("proc: panic: %v", r)}
 			}
 		}()
+		if err := leaveFiles(); err != nil {
+			done <- outcome{err: err}
+			return
+		}
 		done <- f(a)
-	}()
+	})
 	timer := time.NewTimer(killTime)
 	defer timer.Stop()
 	select {
