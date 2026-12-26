@@ -13,7 +13,7 @@ What each CI job guarantees, what environment it assumes, and how to run it loca
 | **Vulnerabilities** | `govulncheck` finds no known vulnerability **reachable from our code** in dependencies or the standard library. | `go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...` |
 | **Test** | Unit tests pass under `-race`. The heartbeat integration test (real `wt-core` + `wt-sentry` binaries) passes. | `go test -race ./internal/... ./pkg/... ./cmd/wt-turret/ && go test ./test/integration/` |
 | **Migrations (PostgreSQL 14, 16)** | The schema migrates on a fresh TimescaleDB 2.17.2 and passes the role and privilege tests on both the minimum and the current PostgreSQL. | see below |
-| **Netns** | The nftables firewall, the capability checks, the `wt-turret` smoke test (audit, signed ban, enforce, `panic-flush`) and a short model test pass against the **real kernel** inside an unprivileged user + network namespace. | `make test-netns` |
+| **Netns** | The nftables firewall, the capability checks, which processes are immune against `KILL_PROCESS`, the `wt-turret` smoke test (audit, signed ban, enforce, `panic-flush`) and a short model test pass against the **real kernel** inside an unprivileged user + network namespace. | `make test-netns` |
 
 `make verify` runs Proto, Build (without goreleaser), Lint, Test and, when user namespaces are available, Netns.
 

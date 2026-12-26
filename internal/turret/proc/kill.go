@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -20,23 +19,40 @@ var DefaultTempDirs = []string{"/tmp/", "/var/tmp/", "/dev/shm/"}
 
 // Kill sends SIGKILL to pid if it still matches expectExe and expectStart.
 // The pidfd is opened before inspecting, so a recycled PID cannot be hit.
-func Kill(pid int, expectExe string, expectStart uint64) error {
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		return fmt.Errorf("proc: pidfd_open %d: %w", pid, err)
-	}
-	defer unix.Close(fd)
-	i, err := Inspect(pid)
+// serviceUIDs are the users that WatchTower's unprivileged services run as.
+func Kill(pid int, expectExe string, expectStart uint64, serviceUIDs []int) error {
+	fd, err := openTarget(pid)
 	if err != nil {
 		return err
 	}
-	if Immune(i, os.Getpid()) {
-		return ErrImmune
+	defer unix.Close(fd)
+	i, exe, err := inspect(pid)
+	if err != nil {
+		return err
+	}
+	if exe != nil {
+		defer exe.Close()
+	}
+	if err := checkImmune(i, exe, serviceUIDs); err != nil {
+		return err
 	}
 	if i.Exe != expectExe || i.StartTime != expectStart {
 		return ErrMismatch
 	}
 	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+}
+
+// openTarget returns a pidfd for pid, unless it is one of the two processes that
+// are immune whatever they run.
+func openTarget(pid int) (int, error) {
+	if pid == 1 || pid == os.Getpid() {
+		return -1, ErrImmune
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return -1, fmt.Errorf("proc: pidfd_open %d: %w", pid, err)
+	}
+	return fd, nil
 }
 
 // ErrTooLarge means the executable is not a regular file or is too big to hash.
@@ -54,26 +70,28 @@ func KillTempMalware(pid int, iocs *ioc.Set, tempDirs []string) (string, error) 
 	if err := validateDirs(tempDirs); err != nil {
 		return "", err
 	}
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		return "", fmt.Errorf("proc: pidfd_open %d: %w", pid, err)
-	}
-	defer unix.Close(fd)
-	i, err := Inspect(pid)
+	fd, err := openTarget(pid)
 	if err != nil {
 		return "", err
 	}
+	defer unix.Close(fd)
+	i, exe, err := inspect(pid)
+	if err != nil {
+		return "", err
+	}
+	if exe == nil { // a kernel thread
+		return "", ErrImmune
+	}
+	defer exe.Close()
 	if i.Memfd || i.Deleted {
 		return "", ErrMemfdOrDeleted
 	}
-	if Immune(i, os.Getpid()) {
-		return "", ErrImmune
-	}
+	// No protected program lies in a temp directory.
 	if err := checkTempPath(i.Exe, tempDirs); err != nil {
 		return "", err
 	}
 	// Hold the inode that is actually running; hash and chmod through it.
-	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/exe")
+	f, err := os.Open(fdPath(exe))
 	if err != nil {
 		return "", fmt.Errorf("proc: open exe: %w", err)
 	}

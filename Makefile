@@ -56,13 +56,14 @@ test:
 test-rules:
 	go test ./internal/rules/
 
-# Run nftables netns tests (unprivileged: user + network namespace). -p 1:
+# Run the tests that need namespaces: nftables, and which processes are immune
+# (unprivileged: user + network namespace). -p 1:
 # the packages share the namespace and the one watchtower table (the smoke
 # test's panic-flush deletes it), so they must not run concurrently.
 # Then a short model test; docs/ci.md says how to run a long one.
 NETNS_TEST = unshare --user --map-root-user --net env GOPROXY=off GOFLAGS=-mod=readonly go test -p 1 -tags netns
 test-netns:
-	$(NETNS_TEST) -race ./internal/turret/nft/ ./internal/turret/capability/ ./cmd/wt-turret/
+	$(NETNS_TEST) -race ./internal/turret/nft/ ./internal/turret/capability/ ./internal/turret/proc/ ./cmd/wt-turret/
 	$(NETNS_TEST) -race -run '^TestModel$$' ./internal/turret/engine/
 
 # Run only the model test, for as long as WT_MODEL_SEEDS and WT_MODEL_STEPS say
@@ -157,7 +158,7 @@ help:
 	@echo "Test:"
 	@echo "  make test               - Run all tests"
 	@echo "  make test-rules         - Run rule-pack tests"
-	@echo "  make test-netns         - Run nftables tests in a network namespace"
+	@echo "  make test-netns         - Run the nftables and process tests that need namespaces"
 	@echo "  make test-model         - Run the firewall model test (WT_MODEL_SEEDS, WT_MODEL_STEPS)"
 	@echo "  make integration-test   - Run integration test"
 	@echo "  make cover              - Generate coverage report (terminal)"
