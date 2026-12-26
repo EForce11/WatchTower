@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -61,10 +62,10 @@ func TestThreadHasNoFiles(t *testing.T) {
 	f := openFiles(t)
 	got, end := make(chan seen), make(chan struct{})
 	defer close(end)
-	onNewThread(func() {
+	onThreadWith(int(f.kept.Fd()), func() {
 		got <- f.look()
 		<-end // as a call that hangs
-	}, int(f.kept.Fd()))
+	}, func() {})
 	if s := <-got; s != (seen{kept: f.kept.Name(), file: os.DevNull, pipe: os.DevNull}) {
 		t.Errorf("on the thread: %+v", s)
 	}
@@ -76,6 +77,38 @@ func TestThreadHasNoFiles(t *testing.T) {
 	}
 	if b, err := io.ReadAll(f.end); err != nil || len(b) != 0 { // hangs if a copy is open
 		t.Errorf("read %q, %v", b, err)
+	}
+}
+
+// A copy that lives on would keep a socket listening after it was closed.
+func TestDoWithKeepsNoCopy(t *testing.T) {
+	defer func() { unshare = unix.Unshare }()
+	for _, permitted := range []bool{true, false} {
+		if !permitted {
+			unshare = func(int) error { return unix.EPERM }
+		}
+		for range 100 {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DoWith(New("test", 10*time.Second), int(w.Fd()), func() (int, error) { return 0, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.WriteString("x"); err != nil {
+				t.Fatalf("the descriptor of the process: %v", err)
+			}
+			_ = w.Close()
+			_ = unix.SetNonblock(int(r.Fd()), true)
+			buf := make([]byte, 2)
+			if n, err := unix.Read(int(r.Fd()), buf); n != 1 || err != nil {
+				t.Fatalf("read %d, %v", n, err)
+			}
+			if n, err := unix.Read(int(r.Fd()), buf); n != 0 || err != nil { // EAGAIN if there is a writer
+				t.Fatalf("a copy is open: read %d, %v", n, err)
+			}
+			_ = r.Close()
+		}
 	}
 }
 
@@ -120,7 +153,7 @@ func TestUnshareNotPermitted(t *testing.T) {
 	defer func() { unshare = unix.Unshare }()
 	f := openFiles(t)
 	got := make(chan seen)
-	onNewThread(func() { got <- f.look() }, -1)
+	onNewThread(func() { got <- f.look() })
 	s := <-got
 	if s.file != f.file.Name() || s.kept != f.kept.Name() || s.pipe == os.DevNull {
 		t.Errorf("on the thread: %+v", s)

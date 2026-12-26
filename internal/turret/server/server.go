@@ -189,7 +189,9 @@ func isTransient(err error) bool {
 func (s *Server) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	closed := make(chan struct{})
 	go func() {
+		defer close(closed)
 		<-ctx.Done()
 		_ = s.ln.Close()
 		s.closeAll()
@@ -228,8 +230,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		go s.handle(c)
 	}
 	cancel()
-	_ = s.ln.Close()
-	s.closeAll()
+	<-closed // a second Close would not wait until the first has ended
 	s.waitHandlers()
 	return serveErr
 }
