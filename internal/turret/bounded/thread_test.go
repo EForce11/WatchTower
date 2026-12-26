@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -80,34 +79,25 @@ func TestThreadHasNoFiles(t *testing.T) {
 	}
 }
 
-// A copy that lives on would keep a socket listening after it was closed.
+// A copy that lives on would keep a socket listening after it was closed. If the
+// thread has no table of its own, its descriptor is the one of the process.
 func TestDoWithKeepsNoCopy(t *testing.T) {
 	defer func() { unshare = unix.Unshare }()
-	for _, permitted := range []bool{true, false} {
-		if !permitted {
+	for _, own := range []bool{true, false} {
+		if !own {
 			unshare = func(int) error { return unix.EPERM }
 		}
-		for range 100 {
-			r, w, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := DoWith(New("test", 10*time.Second), int(w.Fd()), func() (int, error) { return 0, nil }); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := w.WriteString("x"); err != nil {
-				t.Fatalf("the descriptor of the process: %v", err)
-			}
-			_ = w.Close()
-			_ = unix.SetNonblock(int(r.Fd()), true)
-			buf := make([]byte, 2)
-			if n, err := unix.Read(int(r.Fd()), buf); n != 1 || err != nil {
-				t.Fatalf("read %d, %v", n, err)
-			}
-			if n, err := unix.Read(int(r.Fd()), buf); n != 0 || err != nil { // EAGAIN if there is a writer
-				t.Fatalf("a copy is open: read %d, %v", n, err)
-			}
-			_ = r.Close()
+		f := openFiles(t)
+		during, after := make(chan string, 1), make(chan string, 1)
+		onThreadWith(int(f.kept.Fd()), func() { during <- link(f.kept) }, func() { after <- link(f.kept) })
+		if name := <-during; name != f.kept.Name() {
+			t.Errorf("own = %v: the function saw %q", own, name)
+		}
+		if name := <-after; (name == f.kept.Name()) == own {
+			t.Errorf("own = %v: the thread has %q at the end", own, name)
+		}
+		if name := link(f.kept); name != f.kept.Name() {
+			t.Errorf("own = %v: the process has %q", own, name)
 		}
 	}
 }
