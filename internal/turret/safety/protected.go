@@ -74,6 +74,14 @@ type Protected struct {
 // Then the set may lack addresses.
 func (p *Protected) Missing() []string { return p.missing }
 
+// Incomplete returns p as if these files had not answered yet, for tests of what
+// uses it.
+func Incomplete(p *Protected, files ...string) *Protected {
+	q := *p
+	q.missing = files
+	return &q
+}
+
 // The files that Discover reads.
 const (
 	fileRoute4 = iota

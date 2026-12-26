@@ -155,6 +155,30 @@ func TestKillTempMalwareLeavesHardLinkedFile(t *testing.T) {
 	})
 }
 
+// Malware can have a helper that reacts to its end, and gives the file another
+// name so that it stays executable. What counts is how it was before the signal.
+func TestNamesAreCheckedBeforeTheSignal(t *testing.T) {
+	for name, react := range map[string]func(bin string) error{
+		"hard link": func(bin string) error { return os.Link(bin, bin+"2") },
+		"renamed":   func(bin string) error { return os.Rename(bin, bin+"2") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := copyBin(t, dir)
+			cmd, done := start(t, bin)
+			atStep(t, "signaled", func() error { return react(bin) })
+			_, note, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, bin)), []string{dir})
+			if err != nil || note != "" {
+				t.Errorf("note = %q, err = %v", note, err)
+			}
+			assertKilled(t, done)
+			if m := modeOf(t, bin+"2"); m != 0o600 {
+				t.Errorf("mode = %v", m)
+			}
+		})
+	}
+}
+
 // Between reading the path of the executable and opening it, the attacker puts
 // a link to a directory outside in the place of its parent directory.
 func TestKillTempMalwareRefusesSwappedParent(t *testing.T) {
