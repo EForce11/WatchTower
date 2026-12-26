@@ -141,10 +141,10 @@ func TestDaemonWithoutPrivateProcfs(t *testing.T) {
 	}
 	stubMarker(t)
 	removeTableAfter(t)
-	real := buildDaemon(t)
-	bin := withoutSysAdmin(t, real)
-	for b, want := range map[string]string{real: "✔ private_procfs\n", bin: "✖ private_procfs: "} {
-		if out, err := exec.Command(b, "doctor").CombinedOutput(); !strings.Contains(string(out), want) || (err == nil) != (b == real) {
+	full := buildDaemon(t)
+	bin := withoutSysAdmin(t, full)
+	for b, want := range map[string]string{full: "✔ private_procfs\n", bin: "✖ private_procfs: "} {
+		if out, err := exec.Command(b, "doctor").CombinedOutput(); !strings.Contains(string(out), want) || (err == nil) != (b == full) {
 			t.Errorf("doctor without %q: %v\n%s", want, err, out)
 		}
 	}
