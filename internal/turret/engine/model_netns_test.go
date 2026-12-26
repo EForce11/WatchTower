@@ -19,6 +19,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
+	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -35,6 +36,11 @@ const (
 	modelSteps = 150
 	settleEach = 40 // steps, after which everything must be in order again
 )
+
+// modelFound are the seeds that once found a defect within modelFoundSteps.
+var modelFound = []int64{100031, 100307}
+
+const modelFoundSteps = 300
 
 // Bans that cover, touch and equal each other, up to the end of the address
 // space.
@@ -243,6 +249,9 @@ func (m *model) newFirewall() nft.Firewall {
 func (m *model) boot() {
 	m.flushed = false
 	m.must(panicflag.Clear(m.e.deps.PanicMarker, panicflag.Now()))
+	_, err := os.Stat(m.state)
+	noState := errors.Is(err, os.ErrNotExist)
+	before := m.kernel()
 	for tries := 1; ; tries++ {
 		m.fw = m.newFirewall()
 		m.e.deps.FW = m.fw
@@ -258,8 +267,45 @@ func (m *model) boot() {
 			m.fail("start failed: %v", err)
 		}
 	}
+	if noState {
+		m.imported(before)
+	}
 	m.diskFull, m.table, m.setBack, m.blockedBefore = false, tableOurs, false, nil
 	m.expireWanted()
+}
+
+// imported notes what a start without a bans.json took over from the kernel,
+// which held before: only that, and all of it that is not protected.
+func (m *model) imported(before kernelTable) {
+	recs := m.e.eng.store.recs
+	for k, end := range recs {
+		var left time.Duration
+		if end != 0 {
+			left = time.Unix(end-2, 0).Sub(m.now())
+		}
+		if !m.holds(before, k, left) {
+			m.fail("imported %v until %d, but the kernel held %v", k, end, before)
+		}
+		m.want[k] = ends{end, end}
+		delete(m.over, k)
+	}
+	if len(recs) > 0 {
+		m.logf("imported %d", len(recs))
+	}
+	if m.trouble || m.flushed {
+		return // a set that cannot be read is lost, which is logged
+	}
+	for _, kind := range kindByName {
+		for _, a := range modelAddrs {
+			_, protected := m.e.eng.prot.Load().Overlaps(netip.PrefixFrom(a, a.BitLen()))
+			if protected || before.left(setOf(kind, a), a) < 10*time.Second {
+				continue
+			}
+			if !m.anyBan(func(k recKey, _ int64) bool { return k.kind == kind && k.prefix.Contains(a) }) {
+				m.fail("%s was in %s, but was not imported", a, setOf(kind, a))
+			}
+		}
+	}
 }
 
 func (m *model) healDisk() {
@@ -418,12 +464,35 @@ func (m *model) unban(tgt string) *synapsev1.TurretResponse {
 	case res.GetResult() == okRes:
 		m.lifted(p)
 	case strings.Contains(res.GetDetail(), "still blocked by"):
+		m.checkBlocker(p, res.GetDetail())
 	case strings.Contains(res.GetDetail(), "try again") && !m.trouble && (m.flushed || m.table == tableMissing):
 		m.fail("UNBAN waits for a table that is not there")
 	case !m.trouble && !m.flushed && !m.diskFull && m.table != tableChanged:
 		m.fail("UNBAN failed for no reason")
 	}
 	return res
+}
+
+// checkBlocker: an UNBAN that names the ban to lift instead names one that is
+// recorded or in the kernel, and covers p.
+func (m *model) checkBlocker(p netip.Prefix, detail string) {
+	var kind, prefix string
+	_, rest, _ := strings.Cut(detail, "still blocked by ")
+	if _, err := fmt.Sscan(rest, &kind, &prefix); err != nil {
+		m.fail("cannot read %q: %v", detail, err)
+	}
+	k, err := parseRecord(BanRecord{Prefix: prefix, Kind: kind})
+	m.must(err)
+	if k.prefix.Bits() >= p.Bits() || !k.prefix.Contains(p.Addr()) {
+		m.fail("%s does not cover %s", k.prefix, p)
+	}
+	if !strings.HasSuffix(detail, "; unban "+prefix+" instead") {
+		m.fail("the answer names two bans: %q", detail)
+	}
+	_, wanted := m.want[k]
+	if _, was := m.over[k]; !wanted && !was && !m.holds(m.kernel(), k, 0) {
+		m.fail("%v does not exist", k)
+	}
 }
 
 // lifted notes an UNBAN that was answered with APPLIED: only narrower bans may
@@ -606,7 +675,7 @@ func (m *model) check(timerRan bool) {
 	if m.e.eng.syncErr != "" {
 		return // not everything is enforced, which is known and logged
 	}
-	if n, reason := m.fw.Unenforced(); n > 0 && timerRan {
+	if n, reason := m.fw.Unenforced(); n > 0 {
 		m.fail("%d bans are not enforced (%v), but no sync is due", n, reason)
 	}
 	m.checkEnforced(kern)
@@ -795,6 +864,9 @@ func newModel(t *testing.T, seed int64) *model {
 	m.must(os.RemoveAll(m.e.state))
 	m.state = filepath.Join(m.e.state, stateFile)
 	m.e.deps.Now = m.now
+	var err error
+	m.e.deps.Replay, err = replay.Open(m.e.replayP, m.now, m.e.deps.Log)
+	m.must(err)
 	m.e.deps.PanicMarker = filepath.Join(t.TempDir(), "run", "panic-flush")
 	for _, w := range modelProtected {
 		m.protected = append(m.protected, testProtectedWith(t, &m.e.deps.Cfg, w))
@@ -848,11 +920,19 @@ func TestModel(t *testing.T) {
 	old := syncRetry
 	t.Cleanup(func() { syncRetry = old })
 	syncRetry = time.Hour // the model does what the timers do
-	first, seeds, steps := modelRange(t)
+	first, count, steps := modelRange(t)
 	failed := 0
-	for seed := first; seed < first+seeds && failed < 5; seed++ {
-		if !t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) { newModel(t, seed).run(steps) }) {
+	run := func(seed int64, steps int) {
+		if failed < 5 && !t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) { newModel(t, seed).run(steps) }) {
 			failed++
+		}
+	}
+	for seed := first; seed < first+count; seed++ {
+		run(seed, steps)
+	}
+	if os.Getenv(modelSeedsEnv) == "" {
+		for _, seed := range modelFound {
+			run(seed, modelFoundSteps)
 		}
 	}
 }
