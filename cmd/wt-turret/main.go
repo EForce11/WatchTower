@@ -29,6 +29,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/flood"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
+	"github.com/EForce11/WatchTower/internal/turret/proc"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	"github.com/EForce11/WatchTower/internal/turret/server"
@@ -71,6 +72,25 @@ var newProber = capability.DefaultProber
 
 // newFirewall opens the firewall for serve; replaced in tests.
 var newFirewall = nft.NewNFT
+
+// processStart returns when this process was started, as a time of
+// panicflag.Now; replaced in tests.
+var processStart = func() time.Duration { return startOf(os.Getpid()) }
+
+// clockTick is the unit of proc.StartTime.
+const clockTick = 10 * time.Millisecond
+
+// startOf returns when a process was started, up to one tick too early. So a
+// panic-flush that ended within a tick before the start counts as one during it:
+// enforcement then stays off, which is logged. The other way round it would be
+// ignored.
+func startOf(pid int) time.Duration {
+	ticks, err := proc.StartTime(pid)
+	if err != nil {
+		return panicflag.Now() // little is lost: the process has only just started
+	}
+	return time.Duration(ticks) * clockTick //nolint:gosec // centuries away from an overflow
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -345,7 +365,7 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 var protectedRetryMin = time.Second
 
 func serve(args []string, stderr io.Writer) int {
-	started := panicflag.Now() // first of all, see runDaemon
+	started := processStart() // under load that can be long ago
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "/etc/watchtower/turret.yaml", "path to turret.yaml")
@@ -440,7 +460,8 @@ func newFloodWatcher(cfg *config.Config, caps *capability.Report, eng *engine.En
 	return flood.NewWatcher(eng.Offenders, cfg.FloodGuard.Mode, sinks, log, time.Now)
 }
 
-// runDaemon serves until a signal arrives. started is when this start began.
+// runDaemon serves until a signal arrives. started is when this process was
+// started.
 func runDaemon(cfg *config.Config, started time.Duration, log *slog.Logger) error {
 	// A panic-flush before this start ends with it. One since then counts: the
 	// engine heeds its marker.
@@ -502,14 +523,16 @@ func runDaemon(cfg *config.Config, started time.Duration, log *slog.Logger) erro
 		_ = eng.Close()
 		return fmt.Errorf("socket dir: %w", err)
 	}
+	// Before the socket exists: who sees it may already stop the daemon, which
+	// must then end cleanly.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 	srv, err := server.New(cfg.SocketPath, gid, cfg.AllowedUIDs, eng.Handle, log)
 	if err != nil {
 		_ = eng.Close()
 		return err
 	}
 
-	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopSignals()
 	jobs := []func(context.Context){func(ctx context.Context) {
 		refreshProtected(ctx.Done(), protectedRefresh, prot, discover, eng, log)
 	}}
