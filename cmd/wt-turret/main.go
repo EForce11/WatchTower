@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"os/user"
@@ -89,7 +90,20 @@ func startOf(pid int) time.Duration {
 	if err != nil {
 		return panicflag.Now() // little is lost: the process has only just started
 	}
-	return time.Duration(ticks) * clockTick //nolint:gosec // centuries away from an overflow
+	d, ok := sinceBoot(ticks)
+	if !ok {
+		return panicflag.Now()
+	}
+	return d
+}
+
+// sinceBoot converts a proc.StartTime. It returns false if that is centuries too
+// long to be true, and for a time.Duration.
+func sinceBoot(ticks uint64) (time.Duration, bool) {
+	if ticks > math.MaxInt64/uint64(clockTick) {
+		return 0, false
+	}
+	return time.Duration(ticks) * clockTick, true
 }
 
 func main() {
