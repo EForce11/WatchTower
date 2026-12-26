@@ -112,3 +112,27 @@ func TestAnsweredRequestIsForgotten(t *testing.T) {
 		t.Errorf("%d requests on record", len(s.s.busy))
 	}
 }
+
+// Serve must not return before the socket is closed and nobody can connect.
+func TestServeWaitsUntilTheSocketIsClosed(t *testing.T) {
+	s, err := New(filepath.Join(t.TempDir(), "turret.sock"), -1, []int{os.Getuid()}, echo, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serve := make(chan error, 1)
+	go func() { serve <- s.Serve(ctx) }()
+	s.mu.Lock() // keeps what closes the socket from ending
+	cancel()
+	select {
+	case err := <-serve:
+		t.Errorf("Serve returned early: %v", err)
+		s.mu.Unlock()
+		return
+	case <-time.After(200 * time.Millisecond):
+	}
+	s.mu.Unlock()
+	if err := <-serve; err != nil {
+		t.Error(err)
+	}
+}

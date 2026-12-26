@@ -4,14 +4,19 @@ package safety
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/testenv/heldlock"
 )
@@ -77,5 +82,37 @@ func TestDiscoverWithHeldDirectory(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatalf("still missing: %q", p.Missing())
 		}
+	}
+}
+
+const tmpfsEnv = "WT_SAFETY_TMPFS"
+
+// Without systemd-resolved its directory is missing in /run. Who keeps the one
+// above locked must not make Turret refuse new bans for that.
+func TestMissingResolvedInHeldDirectory(t *testing.T) {
+	if os.Getenv(tmpfsEnv) == "" {
+		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), tmpfsEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	run := t.TempDir()
+	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""),
+		unix.Mount("tmpfs", run, "tmpfs", 0, "size=64k")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(run, unix.MNT_DETACH) }()
+	f := newFixture(t)
+	f.src.ResolvedConf = filepath.Join(run, "resolve", "resolv.conf")
+	defer heldlock.Dir(t, run)()
+	p, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Missing()) != 0 {
+		t.Errorf("missing = %q", p.Missing())
 	}
 }
