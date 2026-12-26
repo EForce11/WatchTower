@@ -186,28 +186,42 @@ After building, first check what the host supports. This needs no configuration 
 sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 ```
 
-There is no package or service unit yet. To run it by hand, copy [`configs/turret.yaml`](configs/turret.yaml) to `/etc/watchtower/turret.yaml` and set `agent_id` and `core_endpoint`. Turret also needs the group in `socket_group`, a user `watchtower` or your own `allowed_uids`, and an Ed25519 public key at `automation_key`.
+There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.
 
-Only root and that group should have access to `/etc/watchtower`, and the whitelist file should exist, even if it is empty. Otherwise a local user can keep the directory locked, and Turret then refuses new bans after a start ([§9](docs/architecture.md)). With the default group:
+**1. Key pairs**, on another machine. The private keys do not belong on the protected host: whoever has one can sign commands, for example bans. Core will manage the automation key later. The admin key is for permanent bans and `KILL_PROCESS`; you can add it later.
 
 ```bash
-sudo chown root:watchtower /etc/watchtower
-sudo chmod 0710 /etc/watchtower
+for k in automation admin; do
+  openssl genpkey -algorithm ed25519 -out $k.key
+  openssl pkey -in $k.key -pubout -out $k.pub
+done
+```
+
+Copy only `automation.pub` and `admin.pub` to the protected host.
+
+**2. User, directories and files**, on the protected host. The uid of the user `watchtower` is the only one that may use Turret's socket, unless you set `allowed_uids`.
+
+```bash
+sudo useradd --system --user-group --no-create-home --shell /sbin/nologin watchtower
+sudo install -d -o root -g watchtower -m 0710 /etc/watchtower
+sudo install -d -m 0700 /etc/watchtower/admin_keys.d /var/lib/watchtower
+sudo install -m 0600 configs/turret.yaml /etc/watchtower/turret.yaml
+sudo install -m 0644 automation.pub /etc/watchtower/automation.pub
+sudo install -m 0644 admin.pub /etc/watchtower/admin_keys.d/admin.pub    # every *.pub here is an admin key
 sudo touch /etc/watchtower/whitelist.txt
+sudo install -m 0755 wt-turret /usr/local/sbin/wt-turret
 ```
 
-Create the key pair on another machine:
+- Keep the mode of `/etc/watchtower` and the whitelist file, even if it is empty. Otherwise a local user can keep the directory locked, and Turret then refuses new bans after a start ([§9](docs/architecture.md)).
+- Use `install` for the binary, not `mv`. On systems with SELinux a moved file keeps the label of your home directory, and systemd cannot start it (`203/EXEC`). `sudo restorecon /usr/local/sbin/wt-turret` repairs that.
+
+**3. Configure and start.** Set `agent_id` and `core_endpoint` in `/etc/watchtower/turret.yaml`, and put the addresses that must never be blocked into the whitelist file. Then:
 
 ```bash
-openssl genpkey -algorithm ed25519 -out automation.key
-openssl pkey -in automation.key -pubout -out automation.pub
+sudo /usr/local/sbin/wt-turret serve --config /etc/watchtower/turret.yaml
 ```
 
-Copy only `automation.pub` to the protected host, as `/etc/watchtower/automation.pub`. The private key does not belong there: whoever has it can sign bans. Core will manage this key pair later. Then:
-
-```bash
-sudo ./wt-turret serve --config /etc/watchtower/turret.yaml
-```
+Give the absolute path: on RHEL and its relatives `sudo` does not search `/usr/local/sbin`. For a systemd unit see the notes in [§3.4](docs/architecture.md).
 
 Until Core exists (Phase 3), nothing sends it commands, so the Flood Guard is the only part that acts by itself.
 
@@ -234,7 +248,7 @@ A blocked source is released `block_for` (default 60 seconds) after its flood en
 
 ```bash
 sudo systemctl stop wt-turret            # or stop the process
-sudo ./wt-turret panic-flush --clear-state
+sudo /usr/local/sbin/wt-turret panic-flush --clear-state    # the absolute path always works
 # fix the cause of the lockout, then start wt-turret again
 sudo systemctl start wt-turret
 ```
