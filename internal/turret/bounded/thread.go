@@ -91,6 +91,21 @@ func ownThread(f func()) {
 	}()
 }
 
+// openNull opens /dev/null for all threads. It stays open. It happens before a
+// thread has copies of the files of the process, because it could not get rid of
+// them without it. It also tries what leaveFiles needs.
+var openNull = sync.OnceValues(func() (int, error) { // replaced in tests
+	fd, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	if _, err := fileType(fd); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("statx: %w", err)
+	}
+	return fd, nil
+})
+
 var firstThread = func() bool { return unix.Gettid() == unix.Getpid() } // replaced in tests
 
 var unshare = unix.Unshare // replaced in tests
@@ -129,14 +144,13 @@ func LimitFiles() error {
 // Nothing here may hang, because the thread still has the files. So it does not
 // list them in /proc, which others can keep locked.
 func leaveFiles(keep ...int) error {
+	null, err := openNull()
+	if err != nil {
+		return err
+	}
 	if err := unshare(unix.CLONE_FILES); err != nil {
 		return fmt.Errorf("unshare(CLONE_FILES): %w", err)
 	}
-	null, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", os.DevNull, err)
-	}
-	defer unix.Close(null)
 	for fd := 3; fd < maxFiles; fd++ {
 		if fd == null || slices.Contains(keep, fd) {
 			continue
@@ -144,11 +158,11 @@ func leaveFiles(keep ...int) error {
 		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil { //nolint:gosec // not negative
 			continue // not open
 		}
-		anonymous, err := isAnonymous(fd)
+		mode, err := fileType(fd)
 		if err != nil {
 			return fmt.Errorf("look at descriptor %d: %w", fd, err)
 		}
-		if anonymous {
+		if mode == 0 {
 			continue
 		}
 		if err := unix.Dup3(null, fd, unix.O_CLOEXEC); err != nil {
@@ -158,11 +172,11 @@ func leaveFiles(keep ...int) error {
 	return nil
 }
 
-// isAnonymous reports whether fd is an anonymous inode of the kernel. These are
-// the only ones without a file type.
-func isAnonymous(fd int) (bool, error) {
+// fileType returns the S_IFMT bits of the mode of fd. Anonymous inodes of the
+// kernel, and only these, have none.
+func fileType(fd int) (uint16, error) {
 	var st unix.Statx_t
 	// Not Fstat, which can wait for the server of a remote file system.
 	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_TYPE, &st)
-	return st.Mode&unix.S_IFMT == 0, err
+	return st.Mode & unix.S_IFMT, err
 }
