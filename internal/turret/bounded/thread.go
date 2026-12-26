@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -17,18 +16,11 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
-// maxIdle is how many threads wait for the next function. More than that are
-// used only while more functions run or hang at the same time.
-const maxIdle = 8
+var warns sync.Once
 
-var (
-	next  = make(chan func()) // to an idle thread
-	idle  atomic.Int32
-	warns sync.Once
-)
-
-// OnThread runs f, which must not panic, in the background on a thread that has a
-// descriptor table of its own without the files and sockets of the process.
+// OnThread runs f, which must not panic, in the background on a new thread that
+// has a descriptor table of its own without the files and sockets of the process.
+// The thread ends with f.
 //
 // A thread that hangs in the kernel can stay there when the process is killed,
 // and so does its table. With the common one it would keep the lock on the state
@@ -36,36 +28,10 @@ var (
 //
 // If the system does not allow such a table, f runs without it: that is logged
 // once, and Probe tells.
-func OnThread(f func()) {
-	select {
-	case next <- f:
-	default:
-		onNewThread(f)
-	}
-}
+func OnThread(f func()) { onThreadWith(-1, f, func() {}) }
 
-func onNewThread(f func()) {
-	keep := procfs.Root()
-	ownThread(func() {
-		if err := leaveFiles(keep); err != nil {
-			warnShared(err)
-			f()
-			return
-		}
-		for {
-			f()
-			if idle.Add(1) > maxIdle {
-				idle.Add(-1)
-				return
-			}
-			f = <-next
-			idle.Add(-1)
-		}
-	})
-}
-
-// onThreadWith runs f like OnThread, but with fd, on a thread that nothing else
-// uses. It calls finish when the thread does not have fd any more.
+// onThreadWith runs f like OnThread, but with fd unless that is -1. It calls
+// finish when the thread does not have fd any more.
 func onThreadWith(fd int, f, finish func()) {
 	keep := procfs.Root()
 	ownThread(func() {
@@ -74,7 +40,7 @@ func onThreadWith(fd int, f, finish func()) {
 			warnShared(err)
 		}
 		f()
-		if err == nil { // else it is the one of the process
+		if err == nil && fd >= 0 { // else it is the one of the process
 			_ = unix.Close(fd)
 		}
 		finish()

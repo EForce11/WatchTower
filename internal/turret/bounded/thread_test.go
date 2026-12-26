@@ -102,21 +102,6 @@ func TestDoWithKeepsNoCopy(t *testing.T) {
 	}
 }
 
-// Every function that needs a thread would use one up otherwise, and the runtime
-// ends the process when it gets no more.
-func TestThreadsAreReused(t *testing.T) {
-	tids := map[int]bool{}
-	for range 200 {
-		tid := make(chan int)
-		OnThread(func() { tid <- unix.Gettid() })
-		tids[<-tid] = true
-	}
-	// A new one starts if the last one is not back yet.
-	if len(tids) > 2*maxIdle {
-		t.Errorf("200 functions used %d threads", len(tids))
-	}
-}
-
 // The descriptors of the first thread are the ones that /proc/<pid>/fd shows.
 func TestFirstThreadIsNotUsed(t *testing.T) {
 	old := firstThread
@@ -143,7 +128,7 @@ func TestUnshareNotPermitted(t *testing.T) {
 	defer func() { unshare = unix.Unshare }()
 	f := openFiles(t)
 	got := make(chan seen)
-	onNewThread(func() { got <- f.look() })
+	OnThread(func() { got <- f.look() })
 	s := <-got
 	if s.file != f.file.Name() || s.kept != f.kept.Name() || s.pipe == os.DevNull {
 		t.Errorf("on the thread: %+v", s)
@@ -163,5 +148,13 @@ func TestProbe(t *testing.T) {
 	}
 	if name := link(f.file); name != f.file.Name() {
 		t.Errorf("the file of the process is %q", name)
+	}
+}
+
+func BenchmarkOnThread(b *testing.B) {
+	for b.Loop() {
+		done := make(chan struct{})
+		OnThread(func() { close(done) })
+		<-done
 	}
 }
