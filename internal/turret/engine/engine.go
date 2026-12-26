@@ -67,6 +67,9 @@ type Engine struct {
 	d    Deps
 	prot atomic.Pointer[safety.Protected]
 
+	// closed is set by Close, with mu held.
+	closed atomic.Bool
+
 	mu         sync.Mutex // guards the fields below and orders firewall + persist
 	store      *banStore  // nil when observe-only
 	unsaved    bool       // the last save failed
@@ -74,7 +77,6 @@ type Engine struct {
 	retryEvery time.Duration
 	syncErr    string // why the firewall does not hold exactly the store; "" if it does
 	allowStale bool   // the last SetAllow failed
-	closed     bool
 
 	// See checkTable.
 	tableDown      bool      // the table is not ours, and that was logged
@@ -281,7 +283,7 @@ func (e *Engine) sync() error {
 // It leaves a sync that is already due alone, so that repeated trouble cannot
 // postpone it forever.
 func (e *Engine) notEnforced(err error) {
-	if e.closed {
+	if e.closed.Load() {
 		return
 	}
 	if err.Error() != e.syncErr {
@@ -296,7 +298,7 @@ func (e *Engine) notEnforced(err error) {
 // syncLater arranges for a sync after the full interval, without logging why.
 func (e *Engine) syncLater(err error) {
 	e.stopSync()
-	if !e.closed {
+	if !e.closed.Load() {
 		e.syncErr = err.Error()
 		e.retry = time.AfterFunc(e.retryEvery, e.syncAgain)
 	}
@@ -328,7 +330,7 @@ func (e *Engine) stopSync() {
 func (e *Engine) syncAgain() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || e.syncErr == "" {
+	if e.closed.Load() || e.syncErr == "" {
 		return
 	}
 	if e.unsaved {
@@ -539,14 +541,16 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 
 // Close flushes ban state that could not be persisted earlier and stops the
 // firewall's background work (its kernel contents stay in place). When
-// observe-only there is nothing to flush or stop.
+// observe-only there is nothing to flush or stop. A command that comes later, or
+// waited meanwhile, is answered with FAILED and changes nothing; a kill that has
+// already begun goes on, but uses neither the state nor the firewall.
 func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.closed.Store(true)
 	if e.observeOnly() {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.closed = true
 	e.stopSync()
 	return errors.Join(e.save(), e.d.FW.Close())
 }
@@ -752,6 +756,9 @@ func (e *Engine) netAction(c *cmd) outcome {
 	// the target between the check and the ban.
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed.Load() { // the server does not wait for every handler
+		return failed("%v", errClosed)
+	}
 	// UNBAN is allowed to touch protected ranges so stale bans can be lifted.
 	if c.action != synapsev1.Action_ACTION_UNBAN {
 		if hit, bad := e.prot.Load().Overlaps(prefix); bad {
@@ -978,6 +985,9 @@ func (e *Engine) killAction(c *cmd) outcome {
 	}
 	if c.action == synapsev1.Action_ACTION_KILL_PROCESS && c.start < 0 {
 		return refused("invalid target_start_time")
+	}
+	if e.closed.Load() {
+		return failed("%v", errClosed)
 	}
 	if o, ok := e.commit(c); !ok {
 		return o

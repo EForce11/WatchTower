@@ -635,7 +635,7 @@ func (m *model) restart() bool {
 	if m.r.Intn(2) == 0 && !m.e.eng.unsaved {
 		m.logf("crash")
 		m.e.eng.mu.Lock()
-		m.e.eng.closed = true
+		m.e.eng.closed.Store(true)
 		m.e.eng.mu.Unlock()
 		m.must(m.fw.Close())
 	} else {

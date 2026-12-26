@@ -899,9 +899,6 @@ func TestPersistFailureRetriedOnNextMutationAndClose(t *testing.T) {
 	if !strings.Contains(r.GetDetail(), "state not persisted") {
 		t.Fatalf("detail = %q", r.GetDetail())
 	}
-	if err := e.eng.Close(); err == nil {
-		t.Fatal("Close must report the pending persist failure")
-	}
 	if err := os.Rename(away, e.state); err != nil {
 		t.Fatal(err)
 	}
@@ -916,6 +913,9 @@ func TestPersistFailureRetriedOnNextMutationAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.expect(e.auto("c", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.3", 600), okRes)
+	if err := e.eng.Close(); err == nil {
+		t.Fatal("Close must report the pending persist failure")
+	}
 	if err := os.Rename(away, e.state); err != nil {
 		t.Fatal(err)
 	}

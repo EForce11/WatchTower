@@ -63,7 +63,7 @@ func (e *Engine) restoreForPoll() bool {
 // error means that it is not in place, and was logged, at most once per
 // interval.
 func (e *Engine) checkTable() (restored bool, err error) {
-	if e.closed {
+	if e.closed.Load() {
 		return false, errClosed
 	}
 	defer func() {
