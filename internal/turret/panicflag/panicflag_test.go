@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,23 +150,26 @@ func TestLinkedFileIsMarked(t *testing.T) {
 	}
 }
 
-// A link to a file with something else in it is replaced, and that file stays.
+// A link to a file with something else in it is replaced, and that file stays, also
+// if it is as long as a marker.
 func TestLinkToOtherFileIsReplaced(t *testing.T) {
-	dir := t.TempDir()
-	path, other := filepath.Join(dir, "panic-flush"), filepath.Join(dir, "other")
-	if err := errors.Join(os.WriteFile(other, []byte("precious"), 0o600), os.Link(other, path)); err != nil {
-		t.Fatal(err)
-	}
-	if err := Clear(path, Now()); err != nil {
-		t.Fatal(err)
-	}
-	mustPresent(t, path, false)
-	if err := errors.Join(os.Remove(path), os.Link(other, path), Set(path)); err != nil {
-		t.Fatal(err)
-	}
-	mustPresent(t, path, true)
-	if b, err := os.ReadFile(other); err != nil || string(b) != "precious" {
-		t.Fatalf("other = %q, %v", b, err)
+	for _, content := range []string{"precious", strings.Repeat("x", len(text+writtenAt)+21)} {
+		dir := t.TempDir()
+		path, other := filepath.Join(dir, "panic-flush"), filepath.Join(dir, "other")
+		if err := errors.Join(os.WriteFile(other, []byte(content), 0o600), os.Link(other, path)); err != nil {
+			t.Fatal(err)
+		}
+		if err := Clear(path, Now()); err != nil {
+			t.Fatal(err)
+		}
+		mustPresent(t, path, false)
+		if err := errors.Join(os.Remove(path), os.Link(other, path), Set(path)); err != nil {
+			t.Fatal(err)
+		}
+		mustPresent(t, path, true)
+		if b, err := os.ReadFile(other); err != nil || string(b) != content {
+			t.Fatalf("other = %q, %v", b, err)
+		}
 	}
 }
 
