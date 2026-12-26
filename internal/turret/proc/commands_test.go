@@ -27,6 +27,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -123,11 +124,16 @@ func newTurret(t *testing.T, allowed []int, malware ...[32]byte) *turret {
 	if err != nil {
 		t.Fatal(err)
 	}
+	marker, err := panicflag.Open(filepath.Join(dir, "panic-flush"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = marker.Close() })
 	ok := capability.Check{Status: capability.StatusOK}
 	tr.eng, err = engine.New(engine.Deps{
 		Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, Log: log, FW: nft.NewFakeAt(time.Now),
-		Caps:        capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok},
-		PanicMarker: filepath.Join(dir, "panic-flush"),
+		Caps:  capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok},
+		Panic: marker,
 	})
 	if err != nil {
 		t.Fatal(err)

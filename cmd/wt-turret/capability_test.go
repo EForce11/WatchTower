@@ -64,14 +64,16 @@ func TestDoctor(t *testing.T) {
 		code int
 		out  string
 	}{
-		{"full", capability.Prober{NFT: pass, Flood: pass, Pidfd: pass}, 0,
-			"✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n"},
-		{"flood degraded", capability.Prober{NFT: pass, Flood: bad, Pidfd: pass}, 1,
-			"✔ nf_tables\n✖ flood_exprs: boom\n✔ pidfd\n"},
-		{"pidfd degraded", capability.Prober{NFT: pass, Flood: pass, Pidfd: bad}, 1,
-			"✔ nf_tables\n✔ flood_exprs\n✖ pidfd: boom\n"},
-		{"cannot run", capability.Prober{NFT: bad, Flood: pass, Pidfd: pass}, 2,
-			"✖ nf_tables: boom\n✖ flood_exprs: not checked: nf_tables unavailable: boom\n✔ pidfd\n"},
+		{"full", capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass}, 0,
+			"✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✔ thread_isolation\n"},
+		{"flood degraded", capability.Prober{NFT: pass, Flood: bad, Pidfd: pass, Isolation: pass}, 1,
+			"✔ nf_tables\n✖ flood_exprs: boom\n✔ pidfd\n✔ thread_isolation\n"},
+		{"pidfd degraded", capability.Prober{NFT: pass, Flood: pass, Pidfd: bad, Isolation: pass}, 1,
+			"✔ nf_tables\n✔ flood_exprs\n✖ pidfd: boom\n✔ thread_isolation\n"},
+		{"isolation degraded", capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: bad}, 1,
+			"✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✖ thread_isolation: boom\n"},
+		{"cannot run", capability.Prober{NFT: bad, Flood: pass, Pidfd: pass, Isolation: pass}, 2,
+			"✖ nf_tables: boom\n✖ flood_exprs: not checked: nf_tables unavailable: boom\n✔ pidfd\n✔ thread_isolation\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -87,11 +89,11 @@ func TestDoctor(t *testing.T) {
 
 // doctor beside a daemon that listens on the default socket.
 func TestDoctorNamesDisabledDaemon(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	oldSocket, oldExists := daemonSocket, tableExists
 	t.Cleanup(func() { daemonSocket, tableExists = oldSocket, oldExists })
 	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
-	const checks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n"
+	const checks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✔ thread_isolation\n"
 	for _, tt := range []struct {
 		name                   string
 		running, table, marker bool
@@ -134,7 +136,7 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 }
 
 func TestServeRemovesMarker(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	fw := nft.NewFake()
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
 		if markerPresent(t) {
@@ -161,14 +163,14 @@ func TestServeRemovesMarker(t *testing.T) {
 	if resp.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
 		t.Fatalf("resp = %v\n%s", resp, logs)
 	}
-	if fi, err := os.Stat(filepath.Dir(panicMarker)); err != nil || fi.Mode().Perm() != 0o750 {
+	if fi, err := os.Stat(filepath.Dir(panicMarker)); err != nil || fi.Mode().Perm() != 0o710 {
 		t.Fatalf("socket directory: %v %v", fi, err)
 	}
 }
 
 // A panic-flush that comes after the start began is not an old one.
 func TestServeHeedsPanicFlushDuringStart(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: func() error { return panicflag.Set(panicMarker) }, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: func() error { return panicflag.Set(panicMarker) }, Flood: pass, Pidfd: pass, Isolation: pass})
 	fw := nft.NewFake()
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
 	resp, logs := serveOnce(t)
@@ -188,7 +190,7 @@ func TestServeKeepsMarkerNewerThanItsStart(t *testing.T) {
 	if err := panicflag.Set(panicMarker); err != nil {
 		t.Fatal(err)
 	}
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	cfgPath, _, _ := writeServeConfig(t, t.TempDir())
 	if err := os.Remove(filepath.Join(filepath.Dir(cfgPath), "automation.pub")); err != nil {
 		t.Fatal(err)
@@ -236,7 +238,7 @@ func TestSinceBoot(t *testing.T) {
 
 func TestDoctorRejectsArguments(t *testing.T) {
 	bad := func() error { t.Error("probe ran"); return nil }
-	stubProber(t, capability.Prober{NFT: bad, Flood: bad, Pidfd: bad})
+	stubProber(t, capability.Prober{NFT: bad, Flood: bad, Pidfd: bad, Isolation: pass})
 	code, stdout, stderr := runCmd(t, "doctor", "extra")
 	if code != 2 || stdout != "" || !strings.Contains(stderr, "usage:") {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -245,7 +247,7 @@ func TestDoctorRejectsArguments(t *testing.T) {
 
 func TestServeObserveOnly(t *testing.T) {
 	const reason = "needs CAP_NET_ADMIN: operation not permitted"
-	stubProber(t, capability.Prober{NFT: func() error { return errors.New(reason) }, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: func() error { return errors.New(reason) }, Flood: pass, Pidfd: pass, Isolation: pass})
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
 		t.Error("firewall created in observe-only mode")
 		return nil, errors.New("must not be called")
@@ -263,7 +265,7 @@ func TestServeObserveOnly(t *testing.T) {
 }
 
 func TestServeWithoutFloodExprs(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass, Isolation: pass})
 	fw := nft.NewFake()
 	var policy nft.FloodPolicy
 	stubFirewall(t, func(p nft.FloodPolicy, _ *slog.Logger) (nft.Firewall, error) { policy = p; return fw, nil })
@@ -279,7 +281,7 @@ func TestServeWithoutFloodExprs(t *testing.T) {
 }
 
 func TestServePassesFloodPolicy(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	var policy nft.FloodPolicy
 	stubFirewall(t, func(p nft.FloodPolicy, _ *slog.Logger) (nft.Firewall, error) { policy = p; return nft.NewFake(), nil })
 	serveOnce(t)
@@ -310,7 +312,7 @@ func TestApplyCapabilitiesFloodMode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			cfg := config.Config{FloodGuard: config.FloodGuard{Mode: tt.mode}}
-			caps := capability.Prober{NFT: pass, Flood: tt.flood, Pidfd: pass}.Run()
+			caps := capability.Prober{NFT: pass, Flood: tt.flood, Pidfd: pass, Isolation: pass}.Run()
 			applyCapabilities(&cfg, &caps, textLogger(&logs))
 			if cfg.FloodGuard.Mode != tt.want {
 				t.Fatalf("mode = %q, want %q", cfg.FloodGuard.Mode, tt.want)
@@ -325,7 +327,7 @@ func TestApplyCapabilitiesFloodMode(t *testing.T) {
 func TestApplyCapabilitiesNamesEveryDegradedCheck(t *testing.T) {
 	var logs bytes.Buffer
 	cfg := config.Config{}
-	caps := capability.Prober{NFT: pass, Flood: pass, Pidfd: func() error { return errors.New("no pidfd") }}.Run()
+	caps := capability.Prober{NFT: pass, Flood: pass, Pidfd: func() error { return errors.New("no pidfd") }, Isolation: pass}.Run()
 	applyCapabilities(&cfg, &caps, textLogger(&logs))
 	assertWarns(t, logs.String(), "check=pidfd", "no pidfd")
 	if !strings.Contains(logs.String(), "check=nf_tables status=ok") {

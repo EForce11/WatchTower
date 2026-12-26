@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
@@ -60,8 +61,8 @@ type Deps struct {
 	KillTemp func(pid int, s *ioc.Set, begin func() error) (exe, note string, err error)
 	Now      func() time.Time
 	Log      *slog.Logger
-	// PanicMarker is where panic-flush leaves its marker, see package panicflag.
-	PanicMarker string
+	// Panic is where panic-flush leaves its marker. It is required with FW.
+	Panic *panicflag.Flag
 }
 
 // Engine handles Turret requests. It is safe for concurrent use.
@@ -87,6 +88,7 @@ type Engine struct {
 	panicLogged    bool      // that enforcement is off because of panic-flush
 	mustFlush      bool      // a table was put back during a panic-flush and is still there
 
+	iocCall  *bounded.Call
 	iocMu    sync.Mutex // guards the verified IOC set cache
 	iocSet   *ioc.Set
 	iocStamp fileStamp
@@ -113,26 +115,41 @@ func stampOf(path string) (fileStamp, bool) {
 
 // iocSetCached returns the verified IOC set, re-loading (and re-verifying)
 // only when the bundle file changed, so a flood of KILL_TEMP_MALWARE requests
-// cannot force a signature check per request.
+// cannot force a signature check per request. If the file system does not answer
+// in time, the last verified set counts.
 func (e *Engine) iocSetCached() (*ioc.Set, error) {
 	e.iocMu.Lock()
 	defer e.iocMu.Unlock()
-	st, ok := stampOf(e.d.Cfg.IOCBundlePath)
-	if ok && e.iocSet != nil && st == e.iocStamp {
-		return e.iocSet, nil
+	type loaded struct {
+		set   *ioc.Set
+		stamp fileStamp
+		known bool // the stamp
 	}
-	set, err := e.d.IOC()
+	have := loaded{e.iocSet, e.iocStamp, e.iocSet != nil}
+	l, err := bounded.Do(e.iocCall, func() (l loaded, err error) {
+		l.stamp, l.known = stampOf(e.d.Cfg.IOCBundlePath)
+		if l.known && have.known && l.stamp == have.stamp {
+			return have, nil
+		}
+		l.set, err = e.d.IOC()
+		return l, err
+	})
+	if errors.Is(err, bounded.ErrNoAnswer) && have.known {
+		e.d.Log.Warn("using the IOC bundle as it was last read", "err", err)
+		return have.set, nil
+	}
+	e.iocSet = nil
 	if err != nil {
-		e.iocSet = nil
 		return nil, err
 	}
-	if ok {
-		e.iocSet, e.iocStamp = set, st
-	} else {
-		e.iocSet = nil
+	if l.known {
+		e.iocSet, e.iocStamp = l.set, l.stamp
 	}
-	return set, nil
+	return l.set, nil
 }
+
+// iocTimeout is how long a kill waits for the IOC bundle.
+const iocTimeout = 2 * time.Second
 
 // New validates deps, loads persisted bans, prepares the firewall, installs
 // the allow list and re-applies unexpired bans. When observe-only it only
@@ -150,6 +167,9 @@ func New(d Deps) (*Engine, error) {
 	if d.Caps.NFTables.OK() && d.FW == nil {
 		return nil, errors.New("engine: FW is required when nf_tables is available")
 	}
+	if d.Caps.NFTables.OK() && d.Panic == nil {
+		return nil, errors.New("engine: Panic is required when nf_tables is available")
+	}
 	if d.Cfg.StateDir == "" {
 		return nil, errors.New("engine: state_dir is required")
 	}
@@ -157,7 +177,7 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	e := &Engine{d: d, retryEvery: syncRetry}
+	e := &Engine{d: d, retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
 	e.prot.Store(d.Protected)
 	if e.observeOnly() {
 		return e, nil
@@ -210,7 +230,7 @@ func (e *Engine) initFirewall() error {
 // then. If that fails CheckTable tries again.
 func (e *Engine) flushedDuringStart() bool {
 	e.mustFlush = true // until panicFlushed finds no marker or removes the table
-	return e.panicFlushed()
+	return e.panicFlushed() != nil
 }
 
 // installFirewall puts the table with the allow list and the recorded bans in
@@ -400,9 +420,6 @@ func fillDefaults(d *Deps) {
 	if d.IOC == nil {
 		path, keys := d.Cfg.IOCBundlePath, d.Keys
 		d.IOC = func() (*ioc.Set, error) { return ioc.Load(path, keys) }
-	}
-	if d.PanicMarker == "" {
-		d.PanicMarker = panicflag.DefaultPath
 	}
 	if d.Kill == nil {
 		d.Kill = func(pid int, exe string, start uint64, begin func() error) error {
@@ -791,8 +808,12 @@ func (e *Engine) netAction(c *cmd) outcome {
 	}
 	// UNBAN is allowed to touch protected ranges so stale bans can be lifted.
 	if c.action != synapsev1.Action_ACTION_UNBAN {
-		if hit, bad := e.prot.Load().Overlaps(prefix); bad {
+		prot := e.prot.Load()
+		if hit, bad := prot.Overlaps(prefix); bad {
 			return refused("target %s overlaps protected range %s", prefix, hit)
+		}
+		if missing := prot.Missing(); len(missing) > 0 {
+			return refused("not all protected addresses are known yet, so %s may be one of them: no answer from %s", prefix, strings.Join(missing, ", "))
 		}
 	}
 	if c.action == synapsev1.Action_ACTION_UNBAN {
@@ -1041,7 +1062,7 @@ var errNotBegun = errors.New("the command was not recorded")
 func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 	if c.action == synapsev1.Action_ACTION_KILL_PROCESS {
 		if err := e.d.Kill(pid, c.exe, uint64(c.start), begin); err != nil { //nolint:gosec // the caller checked that it is >= 0
-			return killErr(err)
+			return e.killErr(c, err)
 		}
 		return applied("killed pid %d", pid)
 	}
@@ -1054,7 +1075,7 @@ func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 	}
 	path, note, err := e.d.KillTemp(pid, set, begin)
 	if err != nil {
-		return killErr(err)
+		return e.killErr(c, err)
 	}
 	if note != "" {
 		note = "; " + note
@@ -1062,7 +1083,11 @@ func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 	return applied("killed pid %d (%s)%s", pid, path, note)
 }
 
-func killErr(err error) outcome {
+func (e *Engine) killErr(c *cmd, err error) outcome {
+	// Nobody has looked at the id then. "Try again" would be wrong for a used one.
+	if errors.Is(err, proc.ErrBusy) && e.d.Replay.Seen(c.id) {
+		return replayed()
+	}
 	for _, safe := range []error{proc.ErrImmune, proc.ErrNotTempPath, proc.ErrNotInIOC, proc.ErrMemfdOrDeleted, proc.ErrMismatch} {
 		if errors.Is(err, safe) {
 			return refused("%v", err)

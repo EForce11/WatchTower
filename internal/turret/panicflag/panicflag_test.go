@@ -18,6 +18,15 @@ func mustPresent(t *testing.T, path string, want bool) {
 	}
 }
 
+// Clear does what the daemon does with the marker at its start.
+func Clear(path string, started time.Duration) error {
+	f, err := Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Clear(started), f.Close())
+}
+
 func TestSetAndClear(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
 	path := filepath.Join(dir, "panic-flush")
@@ -38,24 +47,81 @@ func TestSetAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustPresent(t, path, false)
-	// serve creates the directory with the group of its socket, but only if
-	// there is none: the one made for the marker must not stay.
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatalf("directory: %v, want it gone", err)
+	// The next panic-flush finds the file of the daemon. Nobody else may read the
+	// directory, or they could make both of them hang.
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o710 {
+		t.Fatalf("directory: %v, %v", fi, err)
 	}
 }
 
-func TestExistingDirectoryStays(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "panic-flush")
+// The daemon sees the marker in the file that it opened, without looking for it.
+func TestFlagSeesMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic-flush")
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	raised := func(want bool, wantErr error) {
+		t.Helper()
+		if got, err := f.Raised(); got != want || !errors.Is(err, wantErr) {
+			t.Fatalf("Raised = %v, %v, want %v, %v", got, err, want, wantErr)
+		}
+	}
+	raised(false, nil)
+	mustPresent(t, path, false)
 	if err := Set(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := Clear(path, Now()); err != nil {
+	raised(true, nil)
+	if err := f.Clear(Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dir); err != nil {
+	raised(false, nil)
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
+	}
+	raised(false, ErrGone)
+	if err := Set(path); err != nil {
+		t.Fatal(err)
+	}
+	raised(false, ErrGone)
+	if err := f.Clear(Now()); !errors.Is(err, ErrGone) {
+		t.Fatalf("Clear = %v", err)
+	}
+}
+
+// A file that others can write to, or that has another name, is not used: they
+// could remove the marker.
+func TestUnsafeFileIsReplaced(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "panic-flush")
+	for name, put := range map[string]func() error{
+		"writable": func() error { return errors.Join(os.WriteFile(path, nil, 0o600), os.Chmod(path, 0o622)) },
+		"linked": func() error {
+			return errors.Join(os.WriteFile(filepath.Join(dir, "other"), nil, 0o600), os.Link(filepath.Join(dir, "other"), path))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_ = os.Remove(path)
+			if err := put(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Present(path); !errors.Is(err, errNotOurs) {
+				t.Fatalf("Present: %v", err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Set(path); err != nil {
+				t.Fatal(err)
+			}
+			mustPresent(t, path, true)
+			if after, err := os.Stat(path); err != nil || os.SameFile(before, after) {
+				t.Fatalf("not replaced: %v", err)
+			}
+		})
 	}
 }
 
@@ -67,6 +133,7 @@ func TestSymlinkIsNotFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, to := range []string{target, filepath.Join(dir, "dangling")} {
+		_ = os.Remove(path)
 		if err := os.Symlink(to, path); err != nil {
 			t.Fatal(err)
 		}
@@ -146,21 +213,18 @@ func TestClearKeepsNewerMarker(t *testing.T) {
 				t.Fatal(err)
 			}
 			mustPresent(t, path, true)
-			// The next start removes it, and the directory that Set created.
 			if err := Clear(path, Now()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(dir); !os.IsNotExist(err) {
-				t.Fatalf("directory: %v, want it gone", err)
-			}
+			mustPresent(t, path, false)
 		})
 	}
 }
 
-// On a full disk the marker is empty. Its age then counts by the clock.
-func TestEmptyMarker(t *testing.T) {
+// On a full disk the marker has no text. Its age then counts by the clock.
+func TestMarkerWithoutText(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "panic-flush")
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
+	if err := os.WriteFile(path, make([]byte, 10), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	mustPresent(t, path, true)

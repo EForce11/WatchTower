@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +43,15 @@ func stubMarker(t *testing.T) {
 	t.Cleanup(func() { panicMarker = old })
 }
 
+// clearMarker does what a daemon does at its start.
+func clearMarker(started time.Duration) error {
+	f, err := panicflag.Open(panicMarker)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Clear(started), f.Close())
+}
+
 func markerPresent(t *testing.T) bool {
 	t.Helper()
 	ok, err := panicflag.Present(panicMarker)
@@ -72,7 +80,7 @@ func TestPanicFlushRepeatsIfMarkerDisappears(t *testing.T) {
 	stubFlush(t, func() error {
 		flushes++
 		if flushes == 1 {
-			return panicflag.Clear(panicMarker, panicflag.Now())
+			return clearMarker(panicflag.Now())
 		}
 		return nil
 	})
@@ -199,14 +207,86 @@ func TestStateLockIsExclusive(t *testing.T) {
 	_ = again.Close()
 }
 
-func TestServeSecondInstanceExits2(t *testing.T) {
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "turret.yaml")
-	body := "agent_id: a1\ncore_endpoint: 10.0.0.1:50051\nstate_dir: " + dir + "\nallowed_uids: [" + itoa(os.Getuid()) + "]\n"
-	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+// mode returns the permissions of a file.
+func mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	held, err := acquireLock(dir)
+	return fi.Mode().Perm()
+}
+
+// Whoever can read the state directory can keep it locked.
+func TestStateDirIsClosed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file string // in the directory
+		ok   bool
+	}{
+		"empty": {"", true}, "used before": {"turret.lock", true}, "of something else": {"data", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.file != "" {
+				if err := os.WriteFile(filepath.Join(dir, tc.file), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := acquireLock(dir)
+			if err == nil {
+				_ = f.Close()
+			}
+			want := os.FileMode(0o755)
+			if tc.ok {
+				want = 0o700
+			}
+			if (err == nil) != tc.ok || mode(t, dir) != want {
+				t.Fatalf("err = %v, mode = %v", err, mode(t, dir))
+			}
+		})
+	}
+}
+
+// Only the directory that is Turret's alone is changed.
+func TestRuntimeDirs(t *testing.T) {
+	stubMarker(t)
+	run := filepath.Dir(panicMarker)
+	open := func(sock string) {
+		t.Helper()
+		f, err := openRuntimeDirs(sock, os.Getgid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+	open(filepath.Join(run, "turret.sock"))
+	if m := mode(t, run); m != 0o710 {
+		t.Fatalf("created with mode %v", m)
+	}
+	if err := os.Chmod(run, 0o755); err != nil { // by an earlier version, for example
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.Chmod(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	open(filepath.Join(other, "turret.sock"))
+	if mode(t, run) != 0o710 || mode(t, other) != 0o755 {
+		t.Fatalf("modes: %v for the marker, %v for the socket", mode(t, run), mode(t, other))
+	}
+	open(filepath.Join(other, "a", "b", "turret.sock"))
+	if m := mode(t, filepath.Join(other, "a", "b")); m != 0o710 {
+		t.Fatalf("socket directory created with mode %v", m)
+	}
+}
+
+func TestServeSecondInstanceExits2(t *testing.T) {
+	stubMarker(t)
+	cfg, _, _ := writeServeConfig(t, t.TempDir())
+	held, err := acquireLock(filepath.Join(filepath.Dir(cfg), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +297,6 @@ func TestServeSecondInstanceExits2(t *testing.T) {
 	}
 }
 
-func itoa(i int) string { return strconv.Itoa(i) }
-
 func textLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewTextHandler(w, nil)) }
 
 func discardLogger() *slog.Logger { return textLogger(io.Discard) }
@@ -227,40 +305,19 @@ func testCfg() config.Config {
 	return config.Config{CoreEndpoint: "10.0.0.1:50051", WireGuardCIDR: "10.8.0.0/24"}
 }
 
-// tableChecks counts the checks of the firewall table.
-type tableChecks struct{ n atomic.Int32 }
-
-func (c *tableChecks) CheckTable() error { c.n.Add(1); return errors.New("logged by the engine") }
-
-func TestRefreshChecksTable(t *testing.T) {
-	prot, err := safety.Discover(testCfg(), safety.Sources{
-		InterfaceAddrs: func() ([]netip.Prefix, error) { return nil, nil },
-		RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
-		ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, discover := range map[string]func() (*safety.Protected, error){
-		"unchanged":        func() (*safety.Protected, error) { return prot, nil },
-		"discovery failed": func() (*safety.Protected, error) { return nil, errors.New("no") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			set := &fakeSetter{done: make(chan struct{}, 1)}
-			stop, finished := make(chan struct{}), make(chan struct{})
-			go func() {
-				refreshProtected(stop, time.Millisecond, prot, discover, set, discardLogger())
-				close(finished)
-			}()
-			waitFor(t, 5*time.Second, "a few checks", func() bool { return set.n.Load() >= 3 })
-			close(stop)
-			<-finished
-		})
-	}
+func TestTableIsCheckedOften(t *testing.T) {
+	var n atomic.Int32
+	stop, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		checkTable(stop, time.Millisecond, func() error { n.Add(1); return errors.New("logged by the engine") })
+		close(finished)
+	}()
+	waitFor(t, 5*time.Second, "a few checks", func() bool { return n.Load() >= 3 })
+	close(stop)
+	<-finished
 }
 
 type fakeSetter struct {
-	tableChecks
 	mu   sync.Mutex
 	sets [][]netip.Prefix
 	done chan struct{}
@@ -325,7 +382,6 @@ func TestRefreshProtectedKeepsOldSetOnError(t *testing.T) {
 }
 
 type flakySetter struct {
-	tableChecks
 	mu    sync.Mutex
 	calls int
 	last  []netip.Prefix

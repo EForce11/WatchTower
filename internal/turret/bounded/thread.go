@@ -73,12 +73,19 @@ func onNewThread(f func(), fd int) {
 	})
 }
 
+const probeTimeout = 5 * time.Second
+
 // Probe reports whether threads can have a descriptor table of their own.
 func Probe() error {
 	err := make(chan error, 1)
 	keep := procfs.Root()
 	ownThread(func() { err <- leaveFiles(keep) })
-	return <-err
+	select {
+	case err := <-err:
+		return err
+	case <-time.After(probeTimeout): // it uses /proc if that is not private
+		return ErrNoAnswer
+	}
 }
 
 // ownThread runs f in the background on a thread that nothing else uses, before

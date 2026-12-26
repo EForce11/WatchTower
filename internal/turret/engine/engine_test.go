@@ -26,6 +26,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
@@ -68,6 +69,7 @@ type env struct {
 	mu       sync.Mutex
 	state    string
 	replayP  string
+	marker   string // of panic-flush
 }
 
 func pemOf(t *testing.T, pub ed25519.PublicKey) []byte {
@@ -96,13 +98,23 @@ func testProtected(t *testing.T, cfg *config.Config) *safety.Protected {
 
 func fullCaps() capability.Report {
 	ok := capability.Check{Status: capability.StatusOK}
-	return capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok}
+	return capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok}
+}
+
+func openMarker(t *testing.T, path string) *panicflag.Flag {
+	t.Helper()
+	f, err := panicflag.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	dir := t.TempDir()
-	e := &env{t: t, clk: newClock(), state: filepath.Join(dir, "state"), replayP: filepath.Join(dir, "replay.json")}
+	e := &env{t: t, clk: newClock(), state: filepath.Join(dir, "state"), replayP: filepath.Join(dir, "replay.json"), marker: filepath.Join(dir, "panic-flush")}
 	var err error
 	e.autoPub, e.autoKey, _ = ed25519.GenerateKey(rand.Reader)
 	e.admPub, e.admKey, _ = ed25519.GenerateKey(rand.Reader)
@@ -153,7 +165,7 @@ func newEnv(t *testing.T) *env {
 			e.temps = append(e.temps, pid)
 			return "/tmp/x", e.killNote, e.killErr
 		},
-		Now: e.clk.Now,
+		Now: e.clk.Now, Panic: openMarker(t, e.marker),
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	e.start()

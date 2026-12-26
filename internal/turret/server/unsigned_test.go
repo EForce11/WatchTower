@@ -21,6 +21,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	"github.com/EForce11/WatchTower/internal/turret/verify"
@@ -69,9 +70,14 @@ func realEngine(t *testing.T) (*engine.Engine, *nft.Fake, ed25519.PrivateKey) {
 		t.Fatal(err)
 	}
 	fw := nft.NewFake()
+	marker, err := panicflag.Open(filepath.Join(dir, "panic-flush"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = marker.Close() })
 	ok := capability.Check{Status: capability.StatusOK}
-	caps := capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok}
-	eng, err := engine.New(engine.Deps{Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, FW: fw, Caps: caps})
+	caps := capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok}
+	eng, err := engine.New(engine.Deps{Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, FW: fw, Caps: caps, Panic: marker})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -226,7 +226,7 @@ func (m *model) setLimit(n int) {
 
 func (m *model) panicFlush() {
 	m.logf("panic-flush")
-	m.must(panicflag.Set(m.e.deps.PanicMarker))
+	m.must(panicflag.Set(m.e.marker))
 	m.must(nft.DeleteTable())
 	m.flushed, m.trouble, m.flushIn = true, true, 0
 }
@@ -248,7 +248,7 @@ func (m *model) newFirewall() nft.Firewall {
 // boot starts the engine like the daemon does, again if a fault stops it.
 func (m *model) boot() {
 	m.flushed = false
-	m.must(panicflag.Clear(m.e.deps.PanicMarker, panicflag.Now()))
+	m.must(m.e.deps.Panic.Clear(panicflag.Now()))
 	_, err := os.Stat(m.state)
 	noState := errors.Is(err, os.ErrNotExist)
 	before := m.kernel()
@@ -867,7 +867,6 @@ func newModel(t *testing.T, seed int64) *model {
 	var err error
 	m.e.deps.Replay, err = replay.Open(m.e.replayP, m.now, m.e.deps.Log)
 	m.must(err)
-	m.e.deps.PanicMarker = filepath.Join(t.TempDir(), "run", "panic-flush")
 	for _, w := range modelProtected {
 		m.protected = append(m.protected, testProtectedWith(t, &m.e.deps.Cfg, w))
 	}

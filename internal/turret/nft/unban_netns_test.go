@@ -30,6 +30,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
+	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/replay"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	"github.com/EForce11/WatchTower/internal/turret/verify"
@@ -144,10 +145,16 @@ func newAdmin(t *testing.T) *admin {
 	if err != nil {
 		t.Fatal(err)
 	}
+	marker, err := panicflag.Open(filepath.Join(dir, "panic-flush"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = marker.Close() })
 	ok := capability.Check{Status: capability.StatusOK}
 	a.deps = engine.Deps{
 		Cfg: cfg, Keys: keys, Replay: rc, Protected: prot, Log: discard,
-		Caps: capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok},
+		Caps: capability.Report{NFTables: ok, FloodExprs: ok, Pidfd: ok, Isolation: ok},
+		Panic: marker,
 	}
 	return a
 }

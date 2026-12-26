@@ -58,7 +58,7 @@ func TestBackgroundStopsWithParent(t *testing.T) {
 
 func floodingFake(t *testing.T) {
 	t.Helper()
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	fw := nft.NewFake()
 	fw.SetOffenders([]nft.Offender{{Meter: nft.MeterSYN, Addr: netip.MustParseAddr("198.51.100.7"), Expires: time.Now().Add(time.Hour)}})
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
@@ -109,7 +109,7 @@ func (f unwatchedFirewall) Offenders(context.Context) ([]nft.Offender, error) {
 }
 
 func TestServeDoesNotWatchWhenOff(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: func() error { return errors.New("no connlimit") }, Pidfd: pass, Isolation: pass})
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
 		return unwatchedFirewall{nft.NewFake(), t}, nil
 	})
@@ -154,7 +154,7 @@ func (f *slowFirewall) Close() error {
 }
 
 func TestServeWaitsForPollBeforeClosing(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	fw := &slowFirewall{Fake: nft.NewFake(), t: t}
 	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
 	serveUntil(t, t.TempDir(), func(string) bool { return fw.polling.Load() })
@@ -166,7 +166,7 @@ func TestServeWaitsForPollBeforeClosing(t *testing.T) {
 // A command that hangs in the firewall also holds the lock that saving the state
 // needs. The daemon must end nevertheless.
 func TestServeEndsWhenFirewallHangs(t *testing.T) {
-	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass})
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass})
 	stubMarker(t)
 	old := closeTimeout
 	closeTimeout = 100 * time.Millisecond

@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,8 +67,8 @@ func TestStuckHandlerDoesNotBlockShutdown(t *testing.T) {
 			t.Errorf("no %q in the log:\n%s", want, logs.String())
 		}
 	}
-	if _, err := os.Lstat(path); err == nil {
-		t.Error("the socket is still there")
+	if _, err := net.Dial("unix", path); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("connecting afterwards: %v", err)
 	}
 }
 

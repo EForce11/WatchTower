@@ -14,6 +14,8 @@ import (
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
 // Status is the outcome of one check, or of a whole report.
@@ -41,11 +43,12 @@ func (c Check) OK() bool { return c.Status == StatusOK }
 // is not Complete, and its Level is StatusUnavailable.
 type Report struct {
 	NFTables, FloodExprs, Pidfd Check
+	Isolation                   Check // of the threads that can hang, see package bounded
 }
 
 // Checks returns the checks in display order.
 func (r Report) Checks() []Check { //nolint:gocritic // value receiver is the specified API
-	return []Check{r.NFTables, r.FloodExprs, r.Pidfd}
+	return []Check{r.NFTables, r.FloodExprs, r.Pidfd, r.Isolation}
 }
 
 // Complete reports whether every check has a result.
@@ -64,7 +67,7 @@ func (r Report) Level() Status { //nolint:gocritic // value receiver is the spec
 	switch {
 	case !r.NFTables.OK():
 		return StatusUnavailable
-	case !r.FloodExprs.OK() || !r.Pidfd.OK():
+	case !r.FloodExprs.OK() || !r.Pidfd.OK() || !r.Isolation.OK():
 		return StatusDegraded
 	default:
 		return StatusOK
@@ -76,6 +79,8 @@ type Prober struct {
 	NFT   func() error
 	Flood func() error // only run when NFT succeeded
 	Pidfd func() error
+	// Isolation runs on a thread of its own, so nothing of the process changes.
+	Isolation func() error
 }
 
 // DefaultProber returns the checks against the running kernel.
@@ -84,6 +89,8 @@ func DefaultProber() Prober {
 		NFT:   func() error { return probeNFT(nil) },
 		Flood: func() error { return probeFlood(nil) },
 		Pidfd: probePidfd,
+
+		Isolation: probeIsolation,
 	}
 }
 
@@ -92,6 +99,8 @@ func (p Prober) Run() Report {
 	r := Report{
 		NFTables: result("nf_tables", StatusUnavailable, p.NFT()),
 		Pidfd:    result("pidfd", StatusDegraded, p.Pidfd()),
+
+		Isolation: result("thread_isolation", StatusDegraded, p.Isolation()),
 	}
 	var floodErr error
 	if r.NFTables.OK() {
@@ -117,6 +126,13 @@ func probePidfd() error {
 		return fmt.Errorf("pidfd_open: %w", err)
 	}
 	_ = unix.Close(fd)
+	return nil
+}
+
+func probeIsolation() error {
+	if err := bounded.Probe(); err != nil {
+		return fmt.Errorf("kills work, but if one hangs in the kernel when Turret ends, no new Turret can start until it returns: %w", err)
+	}
 	return nil
 }
 
