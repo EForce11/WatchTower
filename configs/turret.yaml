@@ -34,6 +34,11 @@ wireguard_cidr: 10.8.0.0/24
 # Per-source kernel rate meters.
 flood_guard:
   # off (no meters), audit (record offenders, drop nothing) or enforce (drop them).
+  # In audit a flood from outside can fill the connection tracking table of the
+  # kernel. Then new connections fail for everybody, protected and whitelisted
+  # addresses included. On a host that is reachable from the internet, raise
+  # net.netfilter.nf_conntrack_max, and switch to enforce once the reports show
+  # that it would block nobody who should get through.
   mode: audit
   # New TCP connections per second from one source.
   syn_rate: 100
