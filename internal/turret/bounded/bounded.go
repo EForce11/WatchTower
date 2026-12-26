@@ -52,7 +52,8 @@ func NewShared(name string, limit time.Duration) *Call {
 // everything in its result: it goes on when nobody waits for it any more.
 func Do[T any](c *Call, f func() (T, error)) (T, error) { return do(c, -1, f) }
 
-// DoWith is Do, but f can also use the descriptor fd of the process.
+// DoWith is Do, but f can also use the descriptor fd of the process. Nothing here
+// has a copy of it when DoWith returns, except for an f that hangs.
 func DoWith[T any](c *Call, fd int, f func() (T, error)) (T, error) { return do(c, fd, f) }
 
 func do[T any](c *Call, fd int, f func() (T, error)) (T, error) {
@@ -68,24 +69,27 @@ func do[T any](c *Call, fd int, f func() (T, error)) (T, error) {
 		err error
 	}
 	done := make(chan result, 1)
+	var r result
 	work := func() {
-		r := result{err: errors.New("the call did not end")}
 		defer func() {
 			if p := recover(); p != nil {
 				r = result{err: fmt.Errorf("%s: panic: %v", c.name, p)}
 			}
-			<-c.place
-			done <- r
 		}()
 		r.v, r.err = f()
 	}
+	finish := func() {
+		<-c.place
+		done <- r
+	}
+	both := func() { work(); finish() }
 	switch {
 	case c.shared:
-		go work()
+		go both()
 	case fd >= 0:
-		onNewThread(work, fd)
+		onThreadWith(fd, work, finish)
 	default:
-		OnThread(work)
+		OnThread(both)
 	}
 	select {
 	case r := <-done:

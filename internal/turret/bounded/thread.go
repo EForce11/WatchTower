@@ -40,36 +40,50 @@ func OnThread(f func()) {
 	select {
 	case next <- f:
 	default:
-		onNewThread(f, -1)
+		onNewThread(f)
 	}
 }
 
-// onNewThread is OnThread for a thread that also gets fd, unless that is
-// negative. Then no other function runs on it.
-func onNewThread(f func(), fd int) {
-	keep := []int{procfs.Root()}
-	if fd >= 0 {
-		keep = append(keep, fd)
-	}
+func onNewThread(f func()) {
+	keep := procfs.Root()
 	ownThread(func() {
-		if err := leaveFiles(keep...); err != nil {
-			warns.Do(func() {
-				slog.Warn("system calls that hang will keep the files of a dead wt-turret open, so that no new one can start", "err", err)
-			})
+		if err := leaveFiles(keep); err != nil {
+			warnShared(err)
 			f()
 			return
 		}
 		for {
 			f()
-			if fd >= 0 || idle.Add(1) > maxIdle {
-				if fd < 0 {
-					idle.Add(-1)
-				}
+			if idle.Add(1) > maxIdle {
+				idle.Add(-1)
 				return
 			}
 			f = <-next
 			idle.Add(-1)
 		}
+	})
+}
+
+// onThreadWith runs f like OnThread, but with fd, on a thread that nothing else
+// uses. It calls finish when the thread does not have fd any more.
+func onThreadWith(fd int, f, finish func()) {
+	keep := procfs.Root()
+	ownThread(func() {
+		err := leaveFiles(keep, fd)
+		if err != nil {
+			warnShared(err)
+		}
+		f()
+		if err == nil { // else it is the one of the process
+			_ = unix.Close(fd)
+		}
+		finish()
+	})
+}
+
+func warnShared(err error) {
+	warns.Do(func() {
+		slog.Warn("system calls that hang will keep the files of a dead wt-turret open, so that no new one can start", "err", err)
 	})
 }
 

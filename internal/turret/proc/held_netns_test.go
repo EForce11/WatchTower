@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/EForce11/WatchTower/internal/testenv/heldlock"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Two processes with a path that exists only for them, in a directory that is
@@ -96,6 +98,10 @@ func TestHeldProcDoesNotStopKills(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			defer func() { _ = cmd.Process.Kill() }()
+			waitUntil(t, "the program", func() bool { // Start can return before
+				exe, _ := procfs.Readlink(strconv.Itoa(cmd.Process.Pid) + "/exe")
+				return exe == bin
+			})
 			if !whole {
 				release = heldlock.Dir(t, procDir(cmd.Process.Pid))
 			}
