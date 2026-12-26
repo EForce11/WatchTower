@@ -7,6 +7,9 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // openTemp opens the executable of a process for reading if it lies in one of
@@ -41,14 +44,14 @@ func openTemp(path string, exe *os.File, tempDirs []string) (*os.File, error) {
 // get one while the file is executed, so the target has ended or runs something
 // else, and trying again would not help.
 func openRead(f *os.File) (*os.File, error) {
-	fd, err := unix.Open(fdPath(f), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	r, err := procfs.Open(fdLink(f), unix.O_RDONLY|unix.O_NONBLOCK)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return nil, fmt.Errorf("proc: open exe: another process has a lease on the file: %w", err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("proc: open exe: %w", err)
 	}
-	return os.NewFile(uintptr(fd), f.Name()), nil //nolint:gosec // a valid descriptor
+	return r, nil
 }
 
 // findTemp opens what is at path on this host with O_PATH, see openTemp.
@@ -65,6 +68,8 @@ func findTemp(path string, tempDirs []string) (*os.File, error) {
 			continue
 		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
 			reason = "this host has no file at %q"
+		case errors.Is(err, unix.EAGAIN):
+			reason = "no file that runs is at %q on this host, or there is a mount below the temp directory"
 		case errors.Is(err, unix.ELOOP):
 			reason = "there is a symbolic link in %q"
 		case errors.Is(err, unix.EXDEV):
@@ -91,7 +96,7 @@ func openIn(dir, path string) (*os.File, error) {
 	}
 	d := os.NewFile(uintptr(fd), dir) //nolint:gosec // a valid descriptor
 	defer d.Close()
-	target, err := os.Readlink(fdPath(d))
+	target, err := procfs.Readlink(fdLink(d))
 	if err != nil {
 		return nil, err
 	}
@@ -105,15 +110,26 @@ func openIn(dir, path string) (*os.File, error) {
 	return openBeneath(d, rest)
 }
 
-var openat2 = unix.Openat2 // replaced in tests
-
 // openBeneath opens rest, a path relative to dir, with O_PATH and follows
 // neither symbolic links nor mounts.
+//
+// A path that exists only where the process runs may lead into a directory here
+// that another process keeps locked, and looking there would hang. But the kernel
+// has the path of a running file in its cache, whatever the file system and
+// however little memory there is: the process holds on to the file and to all
+// directories above it. So looking there is enough, and EAGAIN means that the
+// file which runs is not at this path, or behind a mount.
 func openBeneath(dir *os.File, rest string) (*os.File, error) {
-	fd, err := openat2(int(dir.Fd()), rest, &unix.OpenHow{ //nolint:gosec // fd fits int
-		Flags:   unix.O_PATH | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
-	})
+	const resolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV
+	at := int(dir.Fd()) //nolint:gosec // fd fits int
+	fd, err := bounded.OpenCached(at, rest, unix.O_PATH, resolve)
+	if errors.Is(err, unix.EAGAIN) {
+		loadPermissions(at, rest, resolve)
+		fd, err = bounded.OpenCached(at, rest, unix.O_PATH, resolve)
+	}
+	if errors.Is(err, unix.EINVAL) { // before Linux 5.12
+		fd, err = bounded.Openat2(at, rest, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: resolve})
+	}
 	// It needs Linux 5.6, and seccomp filters that do not know it answer EPERM.
 	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 		return walkBeneath(dir, rest)
@@ -122,6 +138,26 @@ func openBeneath(dir *os.File, rest string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(fd), rest), nil //nolint:gosec // a valid descriptor
+}
+
+var faccessat = unix.Faccessat // replaced in tests
+
+// loadPermissions makes the kernel load the ACL of each directory on the way to
+// rest. Some file systems, like ext4, do not say that there is none until they are
+// asked, and until then the cache alone does not answer. This takes no lock that
+// a reader of the directory can hold.
+func loadPermissions(dir int, rest string, resolve uint64) {
+	for i, c := range rest {
+		if c != '/' {
+			continue
+		}
+		fd, err := bounded.OpenCached(dir, rest[:i], unix.O_PATH, resolve)
+		if err != nil {
+			return
+		}
+		_ = faccessat(fd, "", unix.X_OK, unix.AT_EMPTY_PATH)
+		_ = unix.Close(fd)
+	}
 }
 
 // walkBeneath is openBeneath without openat2.
@@ -175,7 +211,7 @@ func openChild(dir *os.File, name, mount string) (*os.File, error) {
 // mountID returns the number of the mount that f was opened on. A bind mount has
 // one of its own, but the device of what it shows.
 func mountID(f *os.File) (string, error) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/thread-self/fdinfo/%d", f.Fd()))
+	b, err := procfs.ReadFile(fmt.Sprintf("thread-self/fdinfo/%d", f.Fd()))
 	if err != nil {
 		return "", err
 	}
@@ -219,7 +255,7 @@ func otherNames(f *os.File, path string) (string, error) {
 	if st.Nlink != 1 {
 		return fmt.Sprintf("it has %d hard links, so it may be a system file as well", st.Nlink), nil
 	}
-	now, err := os.Readlink(fdPath(f))
+	now, err := procfs.Readlink(fdLink(f))
 	if err != nil {
 		return "", fmt.Errorf("proc: read exe: %w", err)
 	}

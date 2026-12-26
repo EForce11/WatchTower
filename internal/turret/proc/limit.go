@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
 // maxKillTime is the longest that it may take until the process gets its signal.
@@ -84,17 +86,13 @@ func limited(places chan struct{}, begin func() error, f func(*attempt) outcome)
 	}
 	done := make(chan outcome, 1)
 	started = true
-	onOwnThread(func() {
+	bounded.OnThread(func() {
 		defer a.free()
 		defer func() {
 			if r := recover(); r != nil {
 				done <- outcome{err: fmt.Errorf("proc: panic: %v", r)}
 			}
 		}()
-		if err := leaveFiles(); err != nil {
-			done <- outcome{err: err}
-			return
-		}
 		done <- f(a)
 	})
 	timer := time.NewTimer(killTime)

@@ -546,3 +546,9 @@ func TestInspectLiveFileNamedDeleted(t *testing.T) {
 		t.Fatalf("misflagged: %+v", i)
 	}
 }
+
+func procDir(pid int) string { return fmt.Sprintf("/proc/%d", pid) }
+
+func fdPath(f *os.File) string { return "/proc/" + fdLink(f) }
+
+func openPath(path string) (*os.File, error) { return os.OpenFile(path, unix.O_PATH, 0) }

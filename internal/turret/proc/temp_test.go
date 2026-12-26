@@ -2,8 +2,10 @@ package proc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
 const roleExec = "exec" // exec:<flag>:<program>: run the program once the file <flag> exists
@@ -28,7 +31,12 @@ func init() {
 	}
 }
 
-// atStep runs f when KillTempMalware gets to the step.
+type panicked struct{ value any }
+
+func (panicked) Error() string { return "panic" }
+
+// atStep runs f when KillTempMalware gets to the step. The thread of the kill does
+// not have the files of the test, so f runs on another one.
 func atStep(t *testing.T, name string, f func() error) {
 	t.Helper()
 	var reached atomic.Bool
@@ -37,7 +45,20 @@ func atStep(t *testing.T, name string, f func() error) {
 			return
 		}
 		reached.Store(true)
-		if err := f(); err != nil {
+		done := make(chan error)
+		go func() {
+			defer func() {
+				if p := recover(); p != nil {
+					done <- panicked{p}
+				}
+			}()
+			done <- f()
+		}()
+		switch err := (<-done).(type) {
+		case nil:
+		case panicked:
+			panic(err.value)
+		default:
 			t.Error(err)
 		}
 	}
@@ -249,24 +270,37 @@ func TestKillTempMalwareInLinkedTempDir(t *testing.T) {
 	}
 }
 
+func withOpenat2(t *testing.T, f func(int, string, *unix.OpenHow) (int, error)) {
+	t.Helper()
+	bounded.Openat2 = f
+	t.Cleanup(func() { bounded.Openat2 = unix.Openat2 })
+}
+
 // eachOpen runs f with openat2 and with what replaces it on older kernels.
 func eachOpen(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
 	t.Run("openat2", func(t *testing.T) {
-		openat2 = func(dirfd int, path string, how *unix.OpenHow) (int, error) {
+		withOpenat2(t, func(dirfd int, path string, how *unix.OpenHow) (int, error) {
 			fd, err := unix.Openat2(dirfd, path, how)
-			if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-				testenv.Skip(t, "no openat2")
+			if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EINVAL) {
+				testenv.Skip(t, "no openat2 with RESOLVE_CACHED")
 			}
 			return fd, err
-		}
-		t.Cleanup(func() { openat2 = unix.Openat2 })
+		})
+		f(t)
+	})
+	t.Run("openat2 before Linux 5.12", func(t *testing.T) {
+		withOpenat2(t, func(dirfd int, path string, how *unix.OpenHow) (int, error) {
+			if how.Resolve&^0x1f != 0 { // more than the flags of Linux 5.6
+				return -1, unix.EINVAL
+			}
+			return unix.Openat2(dirfd, path, how)
+		})
 		f(t)
 	})
 	for name, no := range map[string]error{"walk": unix.ENOSYS, "walk, seccomp": unix.EPERM} {
 		t.Run(name, func(t *testing.T) {
-			openat2 = func(int, string, *unix.OpenHow) (int, error) { return -1, no }
-			t.Cleanup(func() { openat2 = unix.Openat2 })
+			withOpenat2(t, func(int, string, *unix.OpenHow) (int, error) { return -1, no })
 			f(t)
 		})
 	}
@@ -304,7 +338,9 @@ func TestOpenBeneath(t *testing.T) {
 
 var errAny = errors.New("any error")
 
-// checkOpenBeneath expects the very file at rest, or an error.
+// checkOpenBeneath expects the very file at rest, or an error. Instead of saying
+// that there is no file, or a mount, openat2 can say that the cache of the kernel
+// is not enough to open it.
 func checkOpenBeneath(t *testing.T, dir, rest string, want error) {
 	t.Helper()
 	d, err := openPath(dir)
@@ -317,6 +353,9 @@ func checkOpenBeneath(t *testing.T, dir, rest string, want error) {
 		defer f.Close()
 	}
 	if want != nil {
+		if errors.Is(err, unix.EAGAIN) && (want == unix.ENOENT || want == unix.ENOTDIR || want == unix.EXDEV) {
+			return
+		}
 		if err == nil || want != errAny && !errors.Is(err, want) {
 			t.Errorf("%q: err = %v, want %v", rest, err, want)
 		}
@@ -328,5 +367,46 @@ func checkOpenBeneath(t *testing.T, dir, rest string, want error) {
 	}
 	if got, err := os.Readlink(fdPath(f)); err != nil || got != filepath.Join(dir, rest) {
 		t.Errorf("%q: opened %q (%v)", rest, got, err)
+	}
+}
+
+// On ext4 and others the kernel knows the ACL of a directory only after it was
+// asked for it without the restriction to its cache.
+func TestOpenBeneathLoadsPermissions(t *testing.T) {
+	dir := t.TempDir()
+	if err := errors.Join(os.MkdirAll(dir+"/a/b", 0o755), os.WriteFile(dir+"/a/b/file", nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	loaded := map[string]bool{}
+	name := func(dirfd int) string {
+		path, err := os.Readlink(fmt.Sprintf("/proc/thread-self/fd/%d", dirfd))
+		if err != nil {
+			t.Error(err)
+		}
+		return strings.TrimPrefix(path, dir+"/")
+	}
+	faccessat = func(dirfd int, path string, mode uint32, flags int) error {
+		loaded[name(dirfd)] = true
+		return unix.Faccessat(dirfd, path, mode, flags)
+	}
+	t.Cleanup(func() { faccessat = unix.Faccessat })
+	withOpenat2(t, func(dirfd int, path string, how *unix.OpenHow) (int, error) {
+		for i, c := range path {
+			if c == '/' && !loaded[path[:i]] {
+				return -1, unix.EAGAIN
+			}
+		}
+		return unix.Openat2(dirfd, path, how)
+	})
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	checkOpenBeneath(t, dir, "a/b/file", nil)
+	d, err := openPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := unix.Faccessat(int(d.Fd()), "", unix.X_OK, unix.AT_EMPTY_PATH); err != nil && !errors.Is(err, unix.ENOSYS) {
+		t.Errorf("the real call: %v", err)
 	}
 }

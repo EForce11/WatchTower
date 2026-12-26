@@ -29,11 +29,13 @@ func init() {
 }
 
 // ownMounts is what any user can do.
-func ownMounts() *syscall.SysProcAttr {
+func ownMounts() *syscall.SysProcAttr { return ownMountsOf(asUser) }
+
+func ownMountsOf(uid int) *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: asUser, Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: asUser, Size: 1}},
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: uid, Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: uid, Size: 1}},
 	}
 }
 
