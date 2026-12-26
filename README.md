@@ -200,7 +200,7 @@ sudo ./wt-turret serve --config /etc/watchtower/turret.yaml
 
 Until Core exists (Phase 3), nothing sends it commands, so the Flood Guard is the only part that acts by itself.
 
-**Review before you enforce.** In the default `audit` mode the Flood Guard drops nothing. Let it run for a while, then see which sources it would have blocked, and on which meter (`syn`, `pkt` or `conn`). This command needs `jq`:
+**Review before you enforce.** In the default `audit` mode the Flood Guard drops nothing. A flood can therefore fill the connection tracking table of the kernel, and then new connections fail for everybody, whitelisted addresses included ([§9](docs/architecture.md)). Let it run for a while, then see which sources it would have blocked, and on which meter (`syn`, `pkt` or `conn`). This command needs `jq`:
 
 ```bash
 sudo jq -r 'select(.kind == "offender_started") | "\(.source) \(.meter)"' \
