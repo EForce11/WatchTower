@@ -430,6 +430,51 @@ func TestRestartReappliesUnexpiredBans(t *testing.T) {
 	e.expect(req, replayRef)
 }
 
+// A command can wait for the engine after its signature and time were checked.
+// By then its id may be forgotten.
+func TestCommandThatExpiresWhileItWaits(t *testing.T) {
+	e := newEnv(t)
+	e.expect(e.admin("b0", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.9", 3600), okRes)
+	late := false
+	now := e.deps.Now
+	e.deps.Now = func() time.Time {
+		t := now()
+		if late {
+			late = false
+			e.clk.Advance(2 * time.Hour)
+		}
+		return t
+	}
+	e.start()
+	for i, c := range []struct {
+		action synapsev1.Action
+		target string
+	}{
+		{synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5"},
+		{synapsev1.Action_ACTION_UNBAN, "203.0.113.9"},
+		{synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242"},
+	} {
+		req := e.admin(fmt.Sprint("used", i), c.action, c.target, 600)
+		e.expect(req, okRes)
+		unused := e.admin(fmt.Sprint("unused", i), c.action, c.target, 600)
+		calls, kills := len(e.fw.Calls()), len(e.kills)
+		late = true
+		e.expect(req, sigRef)
+		e.clk.Advance(-2 * time.Hour)
+		late = true
+		e.expect(unused, sigRef)
+		e.clk.Advance(-2 * time.Hour)
+		for _, call := range e.fw.Calls()[calls:] {
+			if call.Op == "Add" || call.Op == "Remove" {
+				t.Errorf("%s: %+v", c.action, call)
+			}
+		}
+		if len(e.kills) != kills {
+			t.Errorf("%s: killed again", c.action)
+		}
+	}
+}
+
 func TestRestartKeepsReplayedIDRefused(t *testing.T) {
 	e := newEnv(t)
 	req := e.auto("c1", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60)

@@ -183,16 +183,40 @@ func TestFileModeAfterSecondWrite(t *testing.T) {
 
 func TestRecordPrunesExpired(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.json")
-	c, _ := Open(path, fixed(now), slog.Default())
+	cur := now.Add(-2 * time.Hour)
+	c, _ := Open(path, func() time.Time { return cur }, slog.Default())
 	if err := c.Record("stale", now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	cur = now
 	if err := c.Record("fresh", now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
 	if strings.Contains(string(b), "stale") {
 		t.Fatalf("not pruned: %s", b)
+	}
+}
+
+// An id that has expired is forgotten, so it must not be accepted as a new one.
+func TestRecordRefusesExpired(t *testing.T) {
+	exp := now.Add(time.Minute)
+	cur := exp
+	path := filepath.Join(t.TempDir(), "replay.json")
+	c, _ := Open(path, func() time.Time { return cur }, slog.Default())
+	if err := c.Record("a", exp); err != nil { // the last moment, as in verify
+		t.Fatal(err)
+	}
+	for _, late := range []time.Duration{time.Millisecond, time.Second, time.Hour} {
+		cur = exp.Add(late)
+		for _, id := range []string{"a", "new"} {
+			if err := c.Record(id, exp); !errors.Is(err, ErrExpired) && !errors.Is(err, ErrSeen) {
+				t.Errorf("%s, %v late: %v", id, late, err)
+			}
+		}
+	}
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "new") {
+		t.Fatalf("recorded: %s", b)
 	}
 }
 

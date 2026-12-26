@@ -1108,7 +1108,7 @@ Because Sentry only forwards `SignedCommand` bytes, a compromised Sentry can dro
 
 #### 5.2.1 Replay cache
 
-`replay.Cache.Record` is atomic: the duplicate check, the insert and the atomic file write happen under one lock, and `Record` returns only after the cache is persisted. If persisting fails the cache is rolled back and the command is refused, so a restart can never forget an ID that was accepted. Entries are kept until the command's `expires_at`.
+`replay.Cache.Record` is atomic: the duplicate check, the insert and the atomic file write happen under one lock, and `Record` returns only after the cache is persisted. If persisting fails the cache is rolled back and the command is refused, so a restart can never forget an ID that was accepted. Entries are kept until the command's `expires_at`. A command can wait after its time was checked, so `Record` checks `expires_at` again and refuses an expired one (`REFUSED_SIGNATURE`): otherwise a copy of an applied command could run once its ID is forgotten.
 
 #### 5.2.2 Signed IOC bundle (`proto/watchtower/synapse/v1/ioc.proto`)
 
