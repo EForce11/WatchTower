@@ -227,8 +227,17 @@ func (s *Server) waitHandlers() {
 		_ = proto.Unmarshal(b.req.GetSigned().GetPayload(), &p)
 		s.log.Error("shutting down: a request was cut off; whether it had an effect is unknown", "uid", b.uid,
 			"running_for", time.Since(b.since).Round(time.Millisecond),
-			"unverified_id", p.GetCommandId(), "action", p.GetAction().String(), "target", p.GetTarget())
+			"unverified_id", shorten(p.GetCommandId()), "action", p.GetAction().String(), "target", shorten(p.GetTarget()))
 	}
+}
+
+// shorten limits a string that nobody has checked for the log.
+func shorten(s string) string {
+	const most = 64 // what the engine accepts
+	if len(s) <= most {
+		return s
+	}
+	return s[:most] + "..."
 }
 
 // call runs the handler and keeps the request on record meanwhile.

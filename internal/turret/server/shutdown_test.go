@@ -86,3 +86,13 @@ func TestShutdownWaitsForHandler(t *testing.T) {
 		t.Errorf("log:\n%s", logs.String())
 	}
 }
+
+// Nobody has checked the fields of a request that is cut off.
+func TestLogOfCutOffRequestIsShort(t *testing.T) {
+	if got := shorten(strings.Repeat("\u00e9", 100)); len(got) > 80 || !strings.HasPrefix(got, "\u00e9") {
+		t.Errorf("%d bytes: %q", len(got), got)
+	}
+	if got := shorten("pid:4242"); got != "pid:4242" {
+		t.Errorf("%q", got)
+	}
+}

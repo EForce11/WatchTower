@@ -600,7 +600,7 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 func requestID(req *synapsev1.TurretRequest) string {
 	if sc := req.GetSigned(); sc != nil {
 		var p synapsev1.CommandPayload
-		if proto.Unmarshal(sc.GetPayload(), &p) == nil {
+		if proto.Unmarshal(sc.GetPayload(), &p) == nil && malformed(&p) == "" {
 			return p.GetCommandId()
 		}
 	}
@@ -620,9 +620,9 @@ func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResp
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, err.Error())
 	}
 	p := v.Payload
-	if p.GetCommandId() == "" {
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", "missing command_id")
-		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, "missing command_id")
+	if reason := malformed(p); reason != "" {
+		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", reason)
+		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, reason)
 	}
 	id, exp := p.GetCommandId(), time.Unix(p.GetExpiresAt(), 0)
 	ttl, clamped := ttlOf(p.GetTtlSeconds())
@@ -638,6 +638,25 @@ func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResp
 		record:  func() error { return e.d.Replay.Record(id, exp) },
 	}
 	return e.finish(c, e.dispatch(c))
+}
+
+// maxField is the longest command_id and target in bytes. An id is a UUID, and
+// the longest target is an IPv6 prefix. A signed command can have up to 64 KiB,
+// and every id goes to the disk again with each command until it expires.
+const maxField = 64
+
+// malformed returns why a command is refused before anything of it is recorded,
+// logged or sent back. The other strings in it are only compared.
+func malformed(p *synapsev1.CommandPayload) string {
+	switch {
+	case p.GetCommandId() == "":
+		return "missing command_id"
+	case len(p.GetCommandId()) > maxField:
+		return fmt.Sprintf("command_id longer than %d bytes", maxField)
+	case len(p.GetTarget()) > maxField:
+		return fmt.Sprintf("target longer than %d bytes", maxField)
+	}
+	return ""
 }
 
 type outcome struct {
