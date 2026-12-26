@@ -175,6 +175,25 @@ func TestParseStat(t *testing.T) {
 	}
 }
 
+// A user who starts a setuid program is still its real user.
+func TestRealUID(t *testing.T) {
+	for status, want := range map[string]int{
+		"Name:\tsu\nUid:\t1000\t0\t0\t0\nGid:\t7\t7\t7\t7\n":      1000,
+		"Name:\tUid:\\n\nUid:\t1001\t1002\t1003\t1004\nGid:\t7\n": 1001,
+		"Name:\tx\nUid:\t1000\n":                                  -1,
+		"Name:\tx\n":                                              -1,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := realUID(dir)
+		if want < 0 && err == nil || want >= 0 && (err != nil || got != want) {
+			t.Errorf("%q: uid = %d, err = %v, want %d", status, got, err, want)
+		}
+	}
+}
+
 func TestProtectedName(t *testing.T) {
 	const service = 990
 	cases := []struct {

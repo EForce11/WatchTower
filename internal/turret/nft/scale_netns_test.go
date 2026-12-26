@@ -708,3 +708,28 @@ func TestExtendingABanPushesNoOtherOut(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A longer deadline for a ban that is not enforced must not be reported as a
+// success when there is still no room for it.
+func TestExtendingALeftOutBanNeedsRoom(t *testing.T) {
+	fw := ensured(t)
+	SetHooks(Hooks{Limit: recordSpec("ban4").transactionSize(2, 2)}) // two separate bans
+	t.Cleanup(func() { SetHooks(Hooks{}) })
+	now := time.Now()
+	bans := []Entry{
+		{Kind: KindBan, Prefix: mp("203.0.113.1/32"), Deadline: now.Add(9 * time.Hour)},
+		{Kind: KindBan, Prefix: mp("203.0.113.5/32"), Deadline: now.Add(8 * time.Hour)},
+		{Kind: KindBan, Prefix: mp("203.0.113.9/32"), Deadline: now.Add(2 * time.Hour)},
+	}
+	if err := fw.Replace(bans); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Replace = %v, want ErrTooLarge", err)
+	}
+	mustHoldExactly(t, "ban4", bans[:2])
+	if err := fw.Add(KindBan, bans[2].Prefix, 3*time.Hour); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Add = %v, want ErrTooLarge", err)
+	}
+	mustHoldExactly(t, "ban4", bans[:2])
+	if n := unenforced(fw); n != 1 {
+		t.Errorf("%d bans are not enforced, want 1", n)
+	}
+}
