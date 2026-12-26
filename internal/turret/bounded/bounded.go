@@ -82,14 +82,10 @@ func do[T any](c *Call, fd int, f func() (T, error)) (T, error) {
 		<-c.place
 		done <- r
 	}
-	both := func() { work(); finish() }
-	switch {
-	case c.shared:
-		go both()
-	case fd >= 0:
+	if c.shared {
+		go func() { work(); finish() }()
+	} else {
 		onThreadWith(fd, work, finish)
-	default:
-		OnThread(both)
 	}
 	select {
 	case r := <-done:
