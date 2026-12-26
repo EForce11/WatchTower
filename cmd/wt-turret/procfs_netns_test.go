@@ -48,12 +48,11 @@ func withOwnProc(t *testing.T) bool {
 	return false
 }
 
-// withoutSysAdmin returns a program that runs bin without CAP_SYS_ADMIN, so that
-// it gets no instance of procfs of its own.
-func withoutSysAdmin(t *testing.T, bin string) string {
+// without returns a program that runs bin without a capability.
+func without(t *testing.T, capability, bin string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "wt-turret")
-	script := "#!/bin/sh\nexec setpriv --bounding-set=-sys_admin " + bin + " \"$@\"\n"
+	script := "#!/bin/sh\nexec setpriv --bounding-set=-" + capability + " " + bin + " \"$@\"\n"
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -142,8 +141,11 @@ func TestDaemonWithoutPrivateProcfs(t *testing.T) {
 	stubMarker(t)
 	removeTableAfter(t)
 	full := buildDaemon(t)
-	bin := withoutSysAdmin(t, full)
-	for b, want := range map[string]string{full: "✔ private_procfs\n", bin: "✖ private_procfs: "} {
+	bin := without(t, "sys_admin", full)
+	for b, want := range map[string]string{
+		full: "✔ private_procfs\n✔ kill_rights\n", bin: "✖ private_procfs: ",
+		without(t, "kill", full): "✖ kill_rights: without CAP_KILL",
+	} {
 		if out, err := exec.Command(b, "doctor").CombinedOutput(); !strings.Contains(string(out), want) || (err == nil) != (b == full) {
 			t.Errorf("doctor without %q: %v\n%s", want, err, out)
 		}
