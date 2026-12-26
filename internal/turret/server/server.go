@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/turret/bounded"
+	"github.com/EForce11/WatchTower/internal/turret/fewlogs"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -42,6 +43,7 @@ type Server struct {
 	allowed map[int]struct{}
 	h       Handler
 	log     *slog.Logger
+	few     *fewlogs.Logger // for what every client can cause at any time
 	slots   chan struct{}
 	accept  func() (*net.UnixConn, error) // test seam; defaults to ln.AcceptUnix
 	sleep   func(time.Duration)           // test seam; defaults to time.Sleep
@@ -101,7 +103,7 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 		set[u] = struct{}{}
 	}
 	srv := &Server{
-		ln: ln, allowed: set, h: h, log: log,
+		ln: ln, allowed: set, h: h, log: log, few: fewlogs.New(log, "connections"),
 		slots: make(chan struct{}, MaxConns),
 		conns: map[*net.UnixConn]struct{}{},
 		busy:  map[*net.UnixConn]*call{},
@@ -217,7 +219,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		select {
 		case s.slots <- struct{}{}:
 		default:
-			s.log.Warn("turret connection limit reached; dropping connection")
+			s.few.Warn("turret connection limit reached; dropping connection")
 			_ = c.Close()
 			continue
 		}
@@ -340,11 +342,11 @@ func (s *Server) handle(c *net.UnixConn) {
 
 	uid, err := peerUID(c)
 	if err != nil {
-		s.log.Warn("turret peer credentials unavailable", "err", err)
+		s.few.Warn("turret peer credentials unavailable", "err", err)
 		return
 	}
 	if _, ok := s.allowed[uid]; !ok {
-		s.log.Warn("turret connection from disallowed uid", "uid", uid)
+		s.few.Warn("turret connection from disallowed uid", "uid", uid)
 		return
 	}
 	for {
@@ -352,14 +354,14 @@ func (s *Server) handle(c *net.UnixConn) {
 		var req synapsev1.TurretRequest
 		if err := synapsev1.ReadFrame(c, &req); err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				s.log.Warn("turret read frame", "uid", uid, "err", err)
+				s.few.Warn("turret read frame", "uid", uid, "err", err)
 			}
 			return
 		}
 		resp := s.call(c, uid, &req)
 		_ = c.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if err := synapsev1.WriteFrame(c, resp); err != nil {
-			s.log.Warn("turret write frame", "uid", uid, "err", err)
+			s.few.Warn("turret write frame", "uid", uid, "err", err)
 			return
 		}
 	}

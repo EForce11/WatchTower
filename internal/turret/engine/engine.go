@@ -23,6 +23,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
+	"github.com/EForce11/WatchTower/internal/turret/fewlogs"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
@@ -68,6 +69,7 @@ type Deps struct {
 // Engine handles Turret requests. It is safe for concurrent use.
 type Engine struct {
 	d    Deps
+	few  *fewlogs.Logger // for requests that are not verified
 	prot atomic.Pointer[safety.Protected]
 
 	// closed is set by Close, with mu held.
@@ -177,7 +179,7 @@ func New(d Deps) (*Engine, error) {
 	if err := os.MkdirAll(d.Cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine: state dir: %w", err)
 	}
-	e := &Engine{d: d, retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
+	e := &Engine{d: d, few: fewlogs.New(d.Log, "requests that were not verified"), retryEvery: syncRetry, iocCall: bounded.New("read the IOC bundle", iocTimeout)}
 	e.prot.Store(d.Protected)
 	if e.observeOnly() {
 		return e, nil
@@ -613,7 +615,7 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 	sc := req.GetSigned()
 	if sc == nil {
 		const reason = "unsigned requests are not accepted"
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
+		e.few.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SAFETY", "reason", reason)
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY, reason)
 	}
 	return e.handleSigned(sc)
@@ -640,7 +642,7 @@ func reply(id string, r synapsev1.TurretResult, detail string) *synapsev1.Turret
 func (e *Engine) handleSigned(sc *synapsev1.SignedCommand) *synapsev1.TurretResponse {
 	v, err := e.d.Keys.Verify(sc, e.d.Cfg.AgentID, e.d.Now())
 	if err != nil {
-		e.d.Log.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
+		e.few.Warn("turret decision", "origin", "unverified", "result", "REFUSED_SIGNATURE", "reason", err.Error())
 		return reply("", synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE, err.Error())
 	}
 	p := v.Payload

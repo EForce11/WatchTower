@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -296,5 +297,30 @@ func TestBackoff(t *testing.T) {
 	}
 	if isTransient(errors.New("x")) || isTransient(net.ErrClosed) {
 		t.Fatal("misclassified")
+	}
+}
+
+// Who may connect can do it as fast as they want.
+func TestBadConnectionsDoNotFloodTheLog(t *testing.T) {
+	var logs testenv.LogBuffer
+	path := filepath.Join(t.TempDir(), "turret.sock")
+	s, err := New(path, -1, []int{os.Getuid()}, echo, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	for range 200 {
+		c := dial(t, path)
+		_, _ = c.Write([]byte{0, 0, 0, 5, 0xff, 0xff, 0xff, 0xff, 0xff})
+		expectClosed(t, c)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if n := strings.Count(logs.String(), "\n"); n == 0 || n > 50 {
+		t.Errorf("%d entries about 200 connections", n)
 	}
 }
