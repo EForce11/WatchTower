@@ -4,6 +4,7 @@ package panicflag
 
 import (
 	"errors"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,28 +13,80 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
-const fullEnv = "WT_PANICFLAG_FULL"
+const tmpfsEnv = "WT_PANICFLAG_TMPFS"
 
-// An ordinary user can fill /run on some systems. That must not keep an
-// administrator from ending enforcement.
-func TestSetOnFullDisk(t *testing.T) {
-	if os.Getenv(fullEnv) == "" {
+// onTmpfs runs the calling test again in a mount namespace of its own, where it
+// returns a small tmpfs. Outside it returns "".
+func onTmpfs(t *testing.T) (dir string) {
+	t.Helper()
+	if os.Getenv(tmpfsEnv) == "" {
 		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
-		cmd.Env = append(os.Environ(), fullEnv+"=1")
+		cmd.Env = append(os.Environ(), tmpfsEnv+"=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
-		return
+		return ""
 	}
-	dir := t.TempDir()
+	dir = t.TempDir()
 	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""),
 		unix.Mount("tmpfs", dir, "tmpfs", 0, "size=64k")); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = unix.Unmount(dir, unix.MNT_DETACH) }()
+	t.Cleanup(func() { _ = unix.Unmount(dir, unix.MNT_DETACH) })
+	return dir
+}
+
+// Every user can make looks into the kernel's cache of names fail by chance. The
+// file must not count as removed for that: enforcement would be off until the next
+// start.
+func TestFlagIsNotGoneByChance(t *testing.T) {
+	dir := onTmpfs(t)
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, "panic-flush")
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	defer func() { bounded.Openat2 = unix.Openat2 }()
+	for _, percent := range []int{90, 97, 100} {
+		bounded.Openat2 = func(dir int, path string, how *unix.OpenHow) (int, error) {
+			if rand.IntN(100) < percent {
+				return -1, unix.EAGAIN
+			}
+			return unix.Openat2(dir, path, how)
+		}
+		for i := range 100 {
+			marked := i%2 == 1
+			if marked {
+				err = Set(path)
+			} else {
+				err = f.Clear(Now())
+			}
+			if err != nil {
+				t.Fatalf("%d%% fail: %v", percent, err)
+			}
+			if got, err := f.Raised(); got != marked || err != nil {
+				t.Fatalf("%d%% fail: Raised = %v, %v, want %v", percent, got, err, marked)
+			}
+		}
+	}
+}
+
+// An ordinary user can fill /run on some systems. That must not keep an
+// administrator from ending enforcement.
+func TestSetOnFullDisk(t *testing.T) {
+	dir := onTmpfs(t)
+	if dir == "" {
+		return
+	}
 	if err := os.WriteFile(filepath.Join(dir, "full"), make([]byte, 1<<20), 0o600); !errors.Is(err, unix.ENOSPC) {
 		t.Fatalf("err = %v", err)
 	}

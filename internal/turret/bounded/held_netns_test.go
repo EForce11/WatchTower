@@ -4,6 +4,7 @@ package bounded
 
 import (
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -53,9 +54,10 @@ func TestOpenCachedDoesNotHang(t *testing.T) {
 
 const tmpfsEnv = "WT_BOUNDED_TMPFS"
 
-// Without systemd-resolved /run/systemd/resolve is missing. Who keeps /run/systemd
-// locked must not make it look as if nobody knew.
-func TestAbsentFromTmpfs(t *testing.T) {
+// onTmpfs runs the calling test again in a mount namespace of its own, where it
+// returns a tmpfs with the file "there" in it. Outside it returns "".
+func onTmpfs(t *testing.T) (dir string) {
+	t.Helper()
 	if os.Getenv(tmpfsEnv) == "" {
 		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
 		cmd.Env = append(os.Environ(), tmpfsEnv+"=1")
@@ -63,15 +65,25 @@ func TestAbsentFromTmpfs(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
-		return
+		return ""
 	}
-	disk := t.TempDir()
-	dir := t.TempDir()
+	dir = t.TempDir()
 	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""),
 		unix.Mount("tmpfs", dir, "tmpfs", 0, "size=64k"), os.WriteFile(filepath.Join(dir, "there"), nil, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = unix.Unmount(dir, unix.MNT_DETACH) }()
+	t.Cleanup(func() { _ = unix.Unmount(dir, unix.MNT_DETACH) })
+	return dir
+}
+
+// Without systemd-resolved /run/systemd/resolve is missing. Who keeps /run/systemd
+// locked must not make it look as if nobody knew.
+func TestAbsentFromTmpfs(t *testing.T) {
+	dir := onTmpfs(t)
+	if dir == "" {
+		return
+	}
+	disk := t.TempDir()
 	heldlock.Dir(t, dir)
 	heldlock.Dir(t, disk)
 	for path, want := range map[string]bool{
@@ -84,6 +96,69 @@ func TestAbsentFromTmpfs(t *testing.T) {
 			t.Errorf("%s: absent = %v, want %v", path, got, want)
 		}
 	}
+}
+
+// Every user can make looks into the cache fail by chance, most of them even. That
+// proves nothing about a file that is there.
+func TestChanceIsNoEvidence(t *testing.T) {
+	dir := onTmpfs(t)
+	if dir == "" {
+		return
+	}
+	there, none := filepath.Join(dir, "there"), filepath.Join(dir, "none")
+	defer func() { Openat2 = unix.Openat2 }()
+	for _, percent := range []int{50, 90, 97, 100} {
+		Openat2 = func(dir int, path string, how *unix.OpenHow) (int, error) {
+			if rand.IntN(100) < percent {
+				return -1, unix.EAGAIN
+			}
+			return unix.Openat2(dir, path, how)
+		}
+		absent := 0
+		for range 100 {
+			if AbsentFromTmpfs(there) {
+				t.Fatalf("%d%% fail: a file that is there counts as absent", percent)
+			}
+			fd, err := Find(there, 0)
+			if err == nil {
+				_ = unix.Close(fd)
+			} else if percent < 100 || !errors.Is(err, unix.EAGAIN) {
+				t.Fatalf("%d%% fail: Find = %v", percent, err)
+			}
+			if AbsentFromTmpfs(none) {
+				absent++
+			}
+		}
+		if want := percent <= 90; (absent == 100) != want && percent != 97 {
+			t.Errorf("%d%% fail: a missing file was absent in %d of 100 looks", percent, absent)
+		}
+	}
+}
+
+// Where a symbolic link leads is not in the proof, so a target that the cache does
+// not have is no answer.
+func TestFindFollowsLinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := errors.Join(os.Mkdir(filepath.Join(dir, "real"), 0o700), os.Symlink("real", filepath.Join(dir, "link")),
+		os.Symlink("unknown", filepath.Join(dir, "dangling")), os.WriteFile(filepath.Join(dir, "real", "file"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // or each look would have to renew the access time
+	defer heldlock.Dir(t, dir)()
+	for name, want := range map[string]error{"link/file": nil, "link": nil, "dangling": unix.EAGAIN, "unknown/file": ErrNotCached} {
+		fd, err := Find(filepath.Join(dir, name), 0)
+		if err == nil {
+			_ = unix.Close(fd)
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("%s: err = %v, want %v", name, err, want)
+		}
+	}
+	fd, err := Find(filepath.Join(dir, "dangling"), unix.O_NOFOLLOW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Close(fd)
 }
 
 const daemonEnv = "WT_BOUNDED_DAEMON"
