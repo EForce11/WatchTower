@@ -425,9 +425,14 @@ func ownGroup(t *testing.T) string {
 // signedBan is an automation-signed BAN_TEMP of target for the smoke agent.
 func signedBan(t *testing.T, key ed25519.PrivateKey, target string) *synapsev1.TurretRequest {
 	t.Helper()
+	return signedBanWithID(t, key, "smoke-1", target)
+}
+
+func signedBanWithID(t *testing.T, key ed25519.PrivateKey, id, target string) *synapsev1.TurretRequest {
+	t.Helper()
 	now := time.Now().Unix()
 	payload, err := proto.Marshal(&synapsev1.CommandPayload{
-		CommandId: "smoke-1", AgentId: "smoke", IssuedAt: now, ExpiresAt: now + 60,
+		CommandId: id, AgentId: "smoke", IssuedAt: now, ExpiresAt: now + 60,
 		Action: synapsev1.Action_ACTION_BAN_TEMP, Target: target, TtlSeconds: 600,
 	})
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,6 +48,41 @@ func TestOpenCachedDoesNotHang(t *testing.T) {
 	}
 	if AbsentFromTmpfs(filepath.Join(dir, "known")) {
 		t.Error("a file that is there counts as absent")
+	}
+}
+
+const tmpfsEnv = "WT_BOUNDED_TMPFS"
+
+// Without systemd-resolved /run/systemd/resolve is missing. Who keeps /run/systemd
+// locked must not make it look as if nobody knew.
+func TestAbsentFromTmpfs(t *testing.T) {
+	if os.Getenv(tmpfsEnv) == "" {
+		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), tmpfsEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	disk := t.TempDir()
+	dir := t.TempDir()
+	if err := errors.Join(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""),
+		unix.Mount("tmpfs", dir, "tmpfs", 0, "size=64k"), os.WriteFile(filepath.Join(dir, "there"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(dir, unix.MNT_DETACH) }()
+	heldlock.Dir(t, dir)
+	heldlock.Dir(t, disk)
+	for path, want := range map[string]bool{
+		filepath.Join(dir, "resolve", "resolv.conf"): true,
+		filepath.Join(dir, "none"):                   true,
+		filepath.Join(dir, "there"):                  false,
+		filepath.Join(disk, "none"):                  false, // on a disk the cache does not know everything
+	} {
+		if got := AbsentFromTmpfs(path); got != want {
+			t.Errorf("%s: absent = %v, want %v", path, got, want)
+		}
 	}
 }
 
