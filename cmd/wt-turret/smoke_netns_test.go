@@ -250,7 +250,7 @@ func startDaemon(t *testing.T, bin, cfgPath, sock string) (stop func()) {
 func doctorBesideDaemon(t *testing.T) {
 	t.Helper()
 	code, stdout, stderr := runCmd(t, "doctor")
-	if code != 0 || strings.Count(stdout, "✔") != 3 {
+	if code != 0 || strings.Count(stdout, "✔") != 4 {
 		t.Fatalf("doctor code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	c, err := nftables.New()
