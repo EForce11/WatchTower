@@ -15,6 +15,9 @@ import (
 // ErrSeen is returned by Record when the id is already present.
 var ErrSeen = errors.New("command id already seen")
 
+// ErrExpired is returned by Record when the command is no longer valid.
+var ErrExpired = errors.New("command expired")
+
 // Cache maps command_id to its expiry.
 type Cache struct {
 	mu   sync.Mutex
@@ -72,14 +75,19 @@ func (c *Cache) Seen(id string) bool {
 
 // Record atomically checks and stores id until expiresAt and persists the
 // cache before returning. It returns ErrSeen if id is already present and not
-// expired. Expired entries are pruned. On a persist failure the cache is left
-// as it was.
+// expired, and ErrExpired if expiresAt has passed: the command may have waited
+// since that was checked, and an expired id is not remembered. Expired entries
+// are pruned. On a persist failure the cache is left as it was.
 func (c *Cache) Record(id string, expiresAt time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nowUnix := c.now().Unix()
+	now := c.now()
+	nowUnix := now.Unix()
 	if exp, ok := c.ids[id]; ok && exp >= nowUnix {
 		return ErrSeen
+	}
+	if now.After(expiresAt) {
+		return ErrExpired
 	}
 	prev := make(map[string]int64, len(c.ids))
 	for k, v := range c.ids {
