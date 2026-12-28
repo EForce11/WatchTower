@@ -163,6 +163,18 @@ func TestServeWaitsForPollBeforeClosing(t *testing.T) {
 	}
 }
 
+// closeSignal says when the engine has closed the firewall, which is the last
+// thing that it does.
+type closeSignal struct {
+	*nft.Fake
+	closed chan struct{}
+}
+
+func (f closeSignal) Close() error {
+	defer close(f.closed)
+	return f.Fake.Close()
+}
+
 // A command that hangs in the firewall also holds the lock that saving the state
 // needs. The daemon must end nevertheless.
 func TestServeEndsWhenFirewallHangs(t *testing.T) {
@@ -179,7 +191,8 @@ func TestServeEndsWhenFirewallHangs(t *testing.T) {
 			<-release
 		}
 	})
-	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return fw, nil })
+	closed := make(chan struct{})
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return closeSignal{fw, closed}, nil })
 	guard := make(chan os.Signal, 1)
 	signal.Notify(guard, syscall.SIGTERM)
 	defer signal.Stop(guard)
@@ -190,7 +203,16 @@ func TestServeEndsWhenFirewallHangs(t *testing.T) {
 	go func() { exited <- run([]string{"serve", "--config", cfgPath}, &stderr, &stderr) }()
 	c := dialRetry(t, sock)
 	defer c.Close()
-	defer close(release)
+	// The handler and the end of the daemon go on after release, and write into the
+	// directory of the test.
+	defer func() {
+		close(release)
+		select {
+		case <-closed:
+		case <-time.After(20 * time.Second):
+			t.Error("the engine was not closed")
+		}
+	}()
 	if err := synapsev1.WriteFrame(c, signedBan(t, key, "203.0.113.9")); err != nil {
 		t.Fatal(err)
 	}
