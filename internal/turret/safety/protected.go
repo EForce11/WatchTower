@@ -350,8 +350,8 @@ const (
 )
 
 // resolvedServers returns the resolvers systemd-resolved asks. If its file is
-// damaged they are the readable ones and the ones known before, and what is
-// wrong is returned, and logged once. known is false if the file has not answered
+// damaged or cut they are the ones known before and then the readable ones, and
+// what is wrong is returned, and logged once. known is false if the file has not answered
 // since the start.
 func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble string, known bool) {
 	type answer struct {
@@ -363,7 +363,7 @@ func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble strin
 		before = *src.Previous
 	}
 	a, err := bounded.Do(f.call, func() (a answer, _ error) {
-		a.servers, a.trouble = readResolved(src.ResolvedConf, before.resolved)
+		a.servers, a.trouble = readResolved(src.ResolvedConf)
 		return a, nil
 	})
 	switch {
@@ -376,25 +376,33 @@ func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble strin
 		err = nil
 		f.known = true
 	}
+	if err != nil { // a server that is not in it may have been
+		readable := servers
+		servers = slices.Clone(before.resolved)
+		for _, a := range readable {
+			if !slices.Contains(servers, a) {
+				servers = append(servers, a)
+			}
+		}
+	}
+	if len(servers) > maxResolved {
+		err = errors.Join(err, fmt.Errorf("more than %d servers in %s and from before: ignoring the rest", maxResolved, src.ResolvedConf))
+		servers = atMost(maxResolved, servers, before.resolved)
+	}
 	if err == nil {
 		return servers, "", true
 	}
 	trouble = err.Error()
-	for _, a := range before.resolved {
-		if len(servers) < maxResolved && !slices.Contains(servers, a) {
-			servers = append(servers, a)
-		}
-	}
 	if trouble != before.resolvedErr {
 		src.Log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "err", err, "known", len(servers))
 	}
 	return servers, trouble, f.known
 }
 
-// readResolved returns at most maxResolved servers in the first maxResolvedSize
-// bytes of the file, the ones in before first. The error, a short one, says what
-// was wrong or left out. A missing file yields none.
-func readResolved(path string, before []netip.Addr) ([]netip.Addr, error) {
+// readResolved returns the servers in the first maxResolvedSize bytes of the file.
+// The error, a short one, says what was wrong or left out. A missing file yields
+// none.
+func readResolved(path string) ([]netip.Addr, error) {
 	f, err := openRegular(path, unix.O_NOFOLLOW)
 	if f == nil {
 		return nil, err
@@ -423,10 +431,6 @@ func readResolved(path string, before []netip.Addr) ([]netip.Addr, error) {
 		default:
 			servers = append(servers, a)
 		}
-	}
-	if len(servers) > maxResolved {
-		trouble = append(trouble, fmt.Errorf("%s has more than %d servers: ignoring the rest", path, maxResolved))
-		servers = atMost(maxResolved, servers, before)
 	}
 	return servers, errors.Join(trouble...)
 }

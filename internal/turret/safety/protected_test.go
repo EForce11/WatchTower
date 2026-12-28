@@ -334,8 +334,10 @@ func TestKnownResolversAreBounded(t *testing.T) {
 		if n, want := len(p.Prefixes())-len(base.Prefixes()), min(i+1, 32); n != want {
 			t.Fatalf("%d servers after %d files, want %d", n, i+1, want)
 		}
-		if _, hit := p.Overlaps(netip.MustParsePrefix(fmt.Sprintf("203.0.113.%d/32", i))); !hit {
-			t.Fatal("the current server is not protected")
+		for _, n := range []int{0, min(i, 31)} {
+			if _, hit := p.Overlaps(netip.MustParsePrefix(fmt.Sprintf("203.0.113.%d/32", n))); !hit {
+				t.Fatalf("after %d files, server %d is not protected", i+1, n)
+			}
 		}
 		f.src.Previous = p
 	}
@@ -365,5 +367,30 @@ func TestKnownResolversKeepTheirPlace(t *testing.T) {
 			fmt.Fprintf(&b, "nameserver 198.18.0.%d\n", i)
 		}
 		write(t, f.dir, "resolved.conf", b.String()+"nameserver 203.0.113.1\n") // .2 is gone
+	}
+}
+
+// The log says that the known servers stay protected when the file is damaged.
+func TestDamagedFileKeepsKnownResolvers(t *testing.T) {
+	var others strings.Builder
+	for i := range 32 {
+		fmt.Fprintf(&others, "nameserver 198.18.0.%d\n", i)
+	}
+	for name, damaged := range map[string]string{
+		"a bad line": others.String() + "nameserver nonsense\n",
+		"too large":  others.String() + strings.Repeat("#\n", 32<<10) + "nameserver 9.9.9.1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.logTo()
+			f.src.ResolvedConf = write(t, f.dir, "resolved.conf", "nameserver 9.9.9.1\nnameserver 9.9.9.2\n")
+			f.next(t, readTimeout)
+			write(t, f.dir, "resolved.conf", damaged)
+			for range 3 {
+				p := f.next(t, readTimeout)
+				expect(t, p, true, "9.9.9.1", "9.9.9.2", "198.18.0.0", "198.18.0.29")
+				expect(t, p, false, "198.18.0.30")
+			}
+		})
 	}
 }
