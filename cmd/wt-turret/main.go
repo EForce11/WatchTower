@@ -556,6 +556,10 @@ func serve(args []string, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "serve: unexpected argument %q\n%s\n", fs.Arg(0), usage)
+		return 2
+	}
 	// The process has no lock and no socket yet, so if one of these calls hangs and
 	// it ends, nothing keeps the next start from working. The limit counts for each.
 	start := bounded.NewShared("start", startTimeout)

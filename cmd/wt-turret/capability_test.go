@@ -519,3 +519,13 @@ func dialRetry(t *testing.T, sock string) net.Conn {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A forgotten --config must not start the daemon with another configuration.
+func TestServeRejectsArguments(t *testing.T) {
+	for _, args := range [][]string{{"serve", "/nonexistent.yaml"}, {"serve", "--config", "/nonexistent.yaml", "extra"}} {
+		code, _, stderr := runCmd(t, args...)
+		if code != 2 || !strings.Contains(stderr, "unexpected argument") || !strings.Contains(stderr, "usage:") {
+			t.Errorf("%v: code=%d stderr=%q", args, code, stderr)
+		}
+	}
+}
