@@ -125,8 +125,8 @@ func (e *Engine) reinstall() error {
 		return err
 	}
 	err = e.d.FW.Reinstall(e.prot.Load().Prefixes(), entries)
-	unknown := errors.Is(err, nft.ErrOutcomeUnknown)
-	if err != nil && !unknown && !errors.Is(err, nft.ErrTooLarge) {
+	unknown, notFilled := errors.Is(err, nft.ErrOutcomeUnknown), errors.Is(err, nft.ErrNotFilled)
+	if err != nil && !unknown && !notFilled && !errors.Is(err, nft.ErrTooLarge) {
 		return err // nothing has changed
 	}
 	// panic-flush writes its marker before it deletes the table. If it did both
@@ -143,6 +143,10 @@ func (e *Engine) reinstall() error {
 	}
 	e.allowStale = false
 	e.stopSync()
+	if notFilled {
+		e.notEnforced(err)
+		return err
+	}
 	e.d.Log.Info("firewall table reinstalled", "bans", len(entries))
 	if err != nil {
 		e.notEnforced(err)
