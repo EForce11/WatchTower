@@ -286,8 +286,12 @@ func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble strin
 		servers []netip.Addr
 		trouble error
 	}
+	var before Protected
+	if src.Previous != nil {
+		before = *src.Previous
+	}
 	a, err := bounded.Do(f.call, func() (a answer, _ error) {
-		a.servers, a.trouble = readResolved(src.ResolvedConf)
+		a.servers, a.trouble = readResolved(src.ResolvedConf, before.resolved)
 		return a, nil
 	})
 	switch {
@@ -304,10 +308,6 @@ func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble strin
 		return servers, "", true
 	}
 	trouble = err.Error()
-	var before Protected
-	if src.Previous != nil {
-		before = *src.Previous
-	}
 	for _, a := range before.resolved {
 		if len(servers) < maxResolved && !slices.Contains(servers, a) {
 			servers = append(servers, a)
@@ -319,10 +319,10 @@ func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble strin
 	return servers, trouble, f.known
 }
 
-// readResolved returns the first maxResolved servers in the first
-// maxResolvedSize bytes of the file. The error, a short one, says what was wrong
-// or left out. A missing file yields none.
-func readResolved(path string) ([]netip.Addr, error) {
+// readResolved returns at most maxResolved servers in the first maxResolvedSize
+// bytes of the file, the ones in before first. The error, a short one, says what
+// was wrong or left out. A missing file yields none.
+func readResolved(path string, before []netip.Addr) ([]netip.Addr, error) {
 	f, err := openRegular(path, unix.O_NOFOLLOW)
 	if f == nil {
 		return nil, err
@@ -348,12 +348,13 @@ func readResolved(path string) ([]netip.Addr, error) {
 			if bad == 1 {
 				trouble = append(trouble, fmt.Errorf("%s: a nameserver line has no usable address: %.60q", path, strings.TrimSpace(line)))
 			}
-		case len(servers) == maxResolved:
-			trouble = append(trouble, fmt.Errorf("%s has more than %d servers: ignoring the rest", path, maxResolved))
-			return servers, errors.Join(trouble...)
 		default:
 			servers = append(servers, a)
 		}
+	}
+	if len(servers) > maxResolved {
+		trouble = append(trouble, fmt.Errorf("%s has more than %d servers: ignoring the rest", path, maxResolved))
+		servers = atMost(maxResolved, servers, before)
 	}
 	return servers, errors.Join(trouble...)
 }

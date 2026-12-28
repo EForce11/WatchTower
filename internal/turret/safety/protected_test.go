@@ -340,3 +340,30 @@ func TestKnownResolversAreBounded(t *testing.T) {
 		f.src.Previous = p
 	}
 }
+
+// Whoever can write that file must not push out the servers known before.
+func TestKnownResolversKeepTheirPlace(t *testing.T) {
+	f := newFixture(t)
+	f.src.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	f.src.ResolvedConf = write(t, f.dir, "resolved.conf", "nameserver 203.0.113.1\nnameserver 203.0.113.2\n")
+	for range 3 {
+		p, err := Discover(f.cfg, f.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for a, want := range map[string]bool{"203.0.113.1/32": true, "203.0.113.2/32": false} {
+			if _, hit := p.Overlaps(netip.MustParsePrefix(a)); hit != want && f.src.Previous != nil {
+				t.Fatalf("%s protected = %v, want %v", a, hit, want)
+			}
+		}
+		if n := len(p.resolved); n > 32 {
+			t.Fatalf("%d servers", n)
+		}
+		f.src.Previous = p
+		var b strings.Builder
+		for i := range 40 {
+			fmt.Fprintf(&b, "nameserver 198.18.0.%d\n", i)
+		}
+		write(t, f.dir, "resolved.conf", b.String()+"nameserver 203.0.113.1\n") // .2 is gone
+	}
+}
