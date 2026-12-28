@@ -303,7 +303,7 @@ func (f *nftFW) Ensure() error {
 // noteHandle remembers which table is ours. Without a handle Verify compares
 // only the layout.
 func (f *nftFW) noteHandle() {
-	h, err := tableHandle()
+	h, err := currentHandle()
 	if err != nil {
 		h = 0
 		f.log.Warn("cannot tell the firewall table from a copy of it", "err", err)
@@ -382,11 +382,11 @@ func (f *nftFW) verify() error {
 	if t == nil {
 		return ErrNoTable
 	}
-	h, err := tableHandle()
+	h, handleErr := currentHandle()
 	switch {
-	case errors.Is(err, unix.ENOENT):
+	case errors.Is(handleErr, unix.ENOENT):
 		return ErrNoTable
-	case err == nil && f.handle != 0 && h != f.handle:
+	case handleErr == nil && f.handle != 0 && h != f.handle:
 		return fmt.Errorf("%w: it was created anew", ErrTableChanged)
 	}
 	ok, err := f.layout.matches(c, t)
@@ -395,6 +395,8 @@ func (f *nftFW) verify() error {
 		return fmt.Errorf("%w: comparing it failed: %w", ErrTableChanged, err)
 	case !ok:
 		return fmt.Errorf("%w: its layout is not the wanted one", ErrTableChanged)
+	case handleErr != nil: // it could be a copy
+		return fmt.Errorf("nft: tell the firewall table from a copy of it: %w", handleErr)
 	}
 	return nil
 }

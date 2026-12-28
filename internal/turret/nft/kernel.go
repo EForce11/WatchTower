@@ -18,4 +18,6 @@ func sendLimit() (int, error) { return socketLimit() }
 
 func flush(c *nftables.Conn) error { return c.Flush() }
 
+func currentHandle() (uint64, error) { return tableHandle() }
+
 func afterFunc(d time.Duration, f func()) *time.Timer { return time.AfterFunc(d, f) }
