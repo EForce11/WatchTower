@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/turret/fewlogs"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -397,5 +398,48 @@ func TestBadConnectionsDoNotFloodTheLog(t *testing.T) {
 				t.Errorf("%d entries about %d connections", got, n)
 			}
 		})
+	}
+}
+
+// Who may connect can bring about a panic again and again, and failed accepts
+// when file handles or memory are short.
+func TestServerFaultsDoNotFloodTheLog(t *testing.T) {
+	const n = 200
+	var logs testenv.LogBuffer
+	path := filepath.Join(t.TempDir(), "turret.sock")
+	s, err := New(path, -1, []int{os.Getuid()}, func(*synapsev1.TurretRequest) *synapsev1.TurretResponse {
+		panic("boom")
+	}, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fails atomic.Int32
+	accept := s.accept
+	s.accept = func() (*net.UnixConn, error) {
+		if fails.Add(1) <= n {
+			return nil, &net.OpError{Op: "accept", Err: syscall.ENFILE}
+		}
+		return accept()
+	}
+	s.sleep = func(time.Duration) {}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	for range n {
+		c := dial(t, path)
+		if err := synapsev1.WriteFrame(c, request("a")); err != nil {
+			t.Fatal(err)
+		}
+		expectClosed(t, c)
+		_ = c.Close()
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	for _, msg := range []string{"turret accept failed", "turret connection handler panic"} {
+		if got := strings.Count(logs.String(), msg); got == 0 || got > fewlogs.Burst {
+			t.Errorf("%d entries %q", got, msg)
+		}
 	}
 }

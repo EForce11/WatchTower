@@ -15,7 +15,7 @@ const (
 	interval = time.Minute
 )
 
-// Logger writes warnings to a log, but only a few. What it leaves out it counts,
+// Logger writes warnings and errors to a log, but only a few. What it leaves out it counts,
 // and it logs the number at the end of the interval.
 type Logger struct {
 	log  *slog.Logger
@@ -37,6 +37,13 @@ func New(log *slog.Logger, what string, most int) *Logger {
 
 // Warn is like the one of slog.Logger.
 func (l *Logger) Warn(msg string, args ...any) { l.WarnOnce("", msg, args...) }
+
+// Error is like the one of slog.Logger.
+func (l *Logger) Error(msg string, args ...any) {
+	if l.take("") {
+		l.log.Error(msg, args...)
+	}
+}
 
 // WarnOnce is Warn, but leaves out all entries with the same key after the first
 // one in an interval, unless the key is empty. So one that is repeated cannot hide

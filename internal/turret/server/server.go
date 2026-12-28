@@ -44,6 +44,8 @@ type Server struct {
 	h       Handler
 	log     *slog.Logger
 	few     *fewlogs.Logger // for what every client can cause at any time
+	accepts *fewlogs.Logger // failed accepts, which a flood of connections can bring about
+	panics  *fewlogs.Logger
 	slots   chan struct{}
 	accept  func() (*net.UnixConn, error) // test seam; defaults to ln.AcceptUnix
 	sleep   func(time.Duration)           // test seam; defaults to time.Sleep
@@ -104,10 +106,12 @@ func New(path string, gid int, allowed []int, h Handler, log *slog.Logger) (*Ser
 	}
 	srv := &Server{
 		ln: ln, allowed: set, h: h, log: log, few: fewlogs.New(log, "connections", fewlogs.Burst),
-		slots: make(chan struct{}, MaxConns),
-		conns: map[*net.UnixConn]struct{}{},
-		busy:  map[*net.UnixConn]*call{},
-		sleep: time.Sleep, drain: drainTimeout,
+		accepts: fewlogs.New(log, "failed accepts", fewlogs.Burst),
+		panics:  fewlogs.New(log, "panics of connection handlers", fewlogs.Burst),
+		slots:   make(chan struct{}, MaxConns),
+		conns:   map[*net.UnixConn]struct{}{},
+		busy:    map[*net.UnixConn]*call{},
+		sleep:   time.Sleep, drain: drainTimeout,
 	}
 	srv.accept = ln.AcceptUnix
 	return srv, nil
@@ -208,7 +212,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			if isTransient(err) {
 				backoff = nextBackoff(backoff)
-				s.log.Warn("turret accept failed; retrying", "err", err, "backoff", backoff)
+				s.accepts.Warn("turret accept failed; retrying", "err", err, "backoff", backoff)
 				s.sleep(backoff)
 				continue
 			}
@@ -336,7 +340,7 @@ func (s *Server) handle(c *net.UnixConn) {
 	defer c.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			s.log.Error("turret connection handler panic", "panic", fmt.Sprint(r))
+			s.panics.Error("turret connection handler panic", "panic", fmt.Sprint(r))
 		}
 	}()
 
