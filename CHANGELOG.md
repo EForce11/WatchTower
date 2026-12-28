@@ -33,6 +33,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - Installing the Flood Guard, also in `audit`, enables connection tracking in the host's network namespace. In `audit` a flood can fill its table, and then new connections fail for protected addresses too (`docs/architecture.md` §9)
 - Log entries that a client of the socket can cause as often as it wants are limited, below 1,400 per minute in all, so that journald does not drop entries about commands that were carried out. Per minute at most 20 about connections, 20 about requests without a valid signature, 20 about signed commands that are expired or otherwise not valid, one for each command that was already processed (at most 1000), and one for each command that is refused or fails before it is recorded (at most 100 of each), followed by the number of those left out. Every result of a command that was recorded is logged
 - `wt-turret serve` limits itself to 1024 open files
+- `wt-turret serve` refuses an argument that it does not take, with exit code 2. Before, `serve /path/to/turret.yaml` without `--config` started with the default configuration
 - Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
 - `wt-turret` leaves its socket file in place when it ends; the next start replaces it
 - Turret sets the mode of its state directory to `0700`. It does not start if others can read the directory and it holds files but no `turret.lock`
