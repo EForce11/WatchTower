@@ -4,10 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // resolveCached is RESOLVE_CACHED (Linux 5.12): look only for names that the
@@ -21,8 +25,13 @@ const resolveCached = 0x20
 // Openat2 is replaced in tests.
 var Openat2 = unix.Openat2
 
-// ErrNotCached means that the cache surely does not have a path.
+// ErrNotCached means that the cache surely does not have a path. Only file
+// systems that the kernel does not ask again about a name it has can say that,
+// see keepsNames.
 var ErrNotCached = errors.New("not in the kernel's cache of names")
+
+// errRevalidates is an EAGAIN: see keepsNames.
+var errRevalidates = fmt.Errorf("whether the kernel's cache has this name cannot be told on this file system: %w", unix.EAGAIN)
 
 // errUnclear is an EAGAIN.
 var errUnclear = fmt.Errorf("the kernel's cache of names gives no clear answer, mounts may be changing all the time: %w", unix.EAGAIN)
@@ -120,6 +129,9 @@ func findIn(dir int, name string, flags uint64) (int, error) {
 		_ = unix.Close(fd)
 		found++
 		if found == enough {
+			if !keepsNames(dir) {
+				return -1, errRevalidates
+			}
 			return -1, ErrNotCached
 		}
 	}
@@ -164,4 +176,37 @@ func AbsentFromTmpfs(path string) bool {
 		_ = unix.Close(fd)
 	}
 	return errors.Is(err, ErrNotCached) && tmpfs
+}
+
+// keepingNames are the file systems on which a look into the cache answers
+// EAGAIN for a name that it has only by chance. Others, like NFS and FUSE, ask
+// the server again before they use a name, which such a look cannot do: it
+// answers EAGAIN, while one for the directory itself succeeds. overlayfs does so
+// if a file system below it does, which its name does not tell.
+var keepingNames = []string{"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs", "ramfs", "squashfs"}
+
+// keepsNames reports whether dir is on one of keepingNames. It asks only the
+// kernel: statfs would wait for the server of the file system. If it cannot
+// tell, it says no.
+func keepsNames(dir int) bool {
+	var st unix.Statx_t
+	err := unix.Statx(dir, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st)
+	if err != nil || st.Mask&unix.STATX_MNT_ID == 0 { // before Linux 5.8
+		return false
+	}
+	mounts, err := procfs.ReadFile("thread-self/mountinfo")
+	if err != nil {
+		return false
+	}
+	id := strconv.FormatUint(st.Mnt_id, 10) + " "
+	for line := range strings.Lines(string(mounts)) {
+		if !strings.HasPrefix(line, id) {
+			continue
+		}
+		// The type is the first field after " - ". Paths have no spaces here.
+		_, after, _ := strings.Cut(line, " - ")
+		kind, _, _ := strings.Cut(after, " ")
+		return slices.Contains(keepingNames, kind)
+	}
+	return false
 }

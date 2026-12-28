@@ -86,7 +86,9 @@ func protectedName(i Info, serviceUIDs []int) bool {
 // The path can also be one that a process made up to make Turret hang while it
 // looks for it. The kernel has the path of a running file in its cache, so if it
 // surely has not, the file is not here either. If that cannot be told, the error
-// keeps the process alive.
+// keeps the process alive. It cannot be told on a file system that is asked about
+// its names again, like NFS or overlayfs (see bounded.Find). The process chooses
+// its path, but not the file systems that are here below systemPrefixes.
 func installed(i Info, exe *os.File) (bool, error) {
 	fd, err := bounded.Find(i.Exe, 0)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
