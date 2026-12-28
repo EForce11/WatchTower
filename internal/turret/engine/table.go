@@ -31,7 +31,8 @@ func tableTrouble(err error) bool {
 // CheckTable makes sure that the firewall table is there and has its layout. If
 // another program removed or changed it, for example a reload of
 // nftables.service, it is reinstalled with everything that is recorded, unless
-// panic-flush was used. The daemon calls it at a fixed interval.
+// panic-flush was used. It also saves the bans if that failed before. The daemon
+// calls it at a fixed interval.
 func (e *Engine) CheckTable() error {
 	if e.observeOnly() {
 		return nil
@@ -39,6 +40,7 @@ func (e *Engine) CheckTable() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	_, err := e.checkTable()
+	e.saveAgain()
 	return err
 }
 
