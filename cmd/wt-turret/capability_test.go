@@ -93,14 +93,14 @@ func TestDoctor(t *testing.T) {
 // doctor beside a daemon that listens on the default socket.
 func TestDoctorNamesDisabledDaemon(t *testing.T) {
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
-	oldSocket, oldExists := daemonSocket, tableExists
-	t.Cleanup(func() { daemonSocket, tableExists = oldSocket, oldExists })
+	oldSocket, oldExists, oldProc := daemonSocket, tableExists, readProc
+	t.Cleanup(func() { daemonSocket, tableExists, readProc = oldSocket, oldExists, oldProc })
 	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
 	const checks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✔ thread_isolation\n✔ private_procfs\n✔ kill_rights\n"
 	for _, tt := range []struct {
 		name                   string
 		running, table, marker bool
-		err                    error
+		err, procErr           error
 		foreign                bool   // something else is at the place of the marker
 		want                   string // in the extra line, "" for none
 	}{
@@ -110,13 +110,19 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 		{name: "table missing", running: true, want: "its firewall table is missing"},
 		{name: "panic-flushed", running: true, marker: true, want: "because of panic-flush"},
 		{name: "marker beside a table", running: true, table: true, marker: true, want: "panic-flush"},
-		{name: "cannot look", running: true, err: errors.New("no permission")},
+		{name: "cannot look", running: true, err: errors.New("no permission"), want: "is unknown: look for its firewall table: no permission"},
+		{name: "cannot look, no daemon", err: errors.New("no permission")},
+		{name: "cannot list the sockets", running: true, table: true, procErr: errors.New("no permission"), want: "is unknown: list the sockets: no permission"},
 		{name: "cannot read the marker", running: true, table: true, foreign: true, want: "is unknown: panic-flush marker"},
 		{name: "table missing, cannot read the marker", running: true, foreign: true, want: "its firewall table is missing"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stubMarker(t)
 			tableExists = func() (bool, error) { return tt.table, tt.err }
+			readProc = oldProc
+			if tt.procErr != nil {
+				readProc = func(string) ([]byte, error) { return nil, tt.procErr }
+			}
 			if tt.marker {
 				if err := panicflag.Set(panicMarker); err != nil {
 					t.Fatal(err)
