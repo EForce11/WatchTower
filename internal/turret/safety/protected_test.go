@@ -61,6 +61,7 @@ func TestDiscoverProtects(t *testing.T) {
 	}
 	for _, s := range []string{
 		"127.0.0.1/32", "::1/128", "169.254.1.1/32", "fe80::5/128", // hardcoded
+		"0.0.0.0/32", "::/128", "0.0.0.0/16", "::/32", // no address yet
 		"192.168.1.23/32",                                 // interface address
 		"192.168.1.1/32",                                  // v4 default gateway
 		"2001:db8:ffff::1/128",                            // v6 default gateway (global, not hardcoded)
