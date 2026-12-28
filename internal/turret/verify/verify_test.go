@@ -17,7 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
-	"github.com/EForce11/WatchTower/pkg/synapse/v1"
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 var t0 = time.Unix(1_800_000_000, 0)
