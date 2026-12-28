@@ -22,6 +22,8 @@ import (
 // mount namespace of their own. So EAGAIN alone never means that a name is missing.
 const resolveCached = 0x20
 
+var faccessat = unix.Faccessat // replaced in tests
+
 // Openat2 is replaced in tests.
 var Openat2 = unix.Openat2
 
@@ -65,8 +67,17 @@ func OpenCached(dir int, path string, flags, resolve uint64) (int, error) {
 // ENOENT, are certain. Kernels that do not know RESOLVE_CACHED return EINVAL.
 //
 // The proof that the cache does not have a name reads /proc, which others can
-// lock where Turret has no procfs of its own: only for a thread that may hang.
-func Find(path string, flags uint64) (int, error) { return find(path, flags, keepsNames) }
+// lock where Turret has no procfs of its own, and loading the permissions of a
+// directory can wait for the server of its file system: only for a thread that
+// may hang.
+func Find(path string, flags uint64) (int, error) {
+	return find(path, flags, keepsNames, loadPermissions)
+}
+
+// loadPermissions makes the cache answer in a directory on file systems like ext4,
+// which do not say that it has no ACL until they are asked. Asking takes no lock
+// that a reader of the directory can hold.
+func loadPermissions(dir int) { _ = faccessat(dir, "", unix.X_OK, unix.AT_EMPTY_PATH) }
 
 // FindOnTmpfs is Find with a proof that works only on a tmpfs, like all of /run,
 // and reads nothing: elsewhere a missing name gives EAGAIN. It does not hang if
@@ -79,11 +90,16 @@ func Find(path string, flags uint64) (int, error) { return find(path, flags, kee
 // /run/systemd/resolve/resolv.conf, which belongs to systemd-resolve. Whoever has
 // that account could put a FUSE file system on it; it can make fstatfs wait only
 // if it lets root in (allow_other), which fuse.conf forbids users by default.
-func FindOnTmpfs(path string, flags uint64) (int, error) { return find(path, flags, isTmpfs) }
+//
+// It does not load permissions like Find, because that could wait in the same way.
+// A tmpfs always has them.
+func FindOnTmpfs(path string, flags uint64) (int, error) {
+	return find(path, flags, isTmpfs, func(int) {})
+}
 
 // find is Find. keeps says whether the cache of a directory can be trusted to
-// keep its names.
-func find(path string, flags uint64, keeps func(dir int) bool) (int, error) {
+// keep its names, and load is called when a first look into a directory fails.
+func find(path string, flags uint64, keeps func(dir int) bool, load func(dir int)) (int, error) {
 	dir, err := unix.Open("/", unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
@@ -94,7 +110,7 @@ func find(path string, flags uint64, keeps func(dir int) bool) (int, error) {
 		if more {
 			last = 0
 		}
-		fd, err := findIn(dir, name, last, keeps)
+		fd, err := findIn(dir, name, last, keeps, load)
 		_ = unix.Close(dir)
 		if err != nil || !more {
 			return fd, err
@@ -120,11 +136,12 @@ const (
 // itself. If the cache had the name, each look that succeeds would be one for the
 // name with a chance of at least 1/2, however many fail and whenever they do. So
 // the chance that the first 64 are all for the directory is at most 2^-64.
-func findIn(dir int, name string, flags uint64, keeps func(dir int) bool) (int, error) {
+func findIn(dir int, name string, flags uint64, keeps func(dir int) bool, load func(dir int)) (int, error) {
 	fd, err := look(dir, name, unix.O_PATH|flags, 0)
 	if !errors.Is(err, unix.EAGAIN) {
 		return fd, err
 	}
+	load(dir)
 	found := 0
 	for range maxLooks {
 		if rand.IntN(2) == 0 { //nolint:gosec // nobody can predict it
