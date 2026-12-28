@@ -519,7 +519,7 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 		switch {
 		case err != nil:
 			log.Error("protected set refresh failed; keeping previous set", "err", err)
-			if due {
+			if due || len(cur.Missing()) > 0 {
 				wait = soon()
 			}
 		case !due && slices.Equal(next.Prefixes(), cur.Prefixes()) && slices.Equal(next.Missing(), cur.Missing()):
