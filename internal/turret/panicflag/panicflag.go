@@ -89,8 +89,9 @@ func Open(path string) (*Flag, error) {
 	return &Flag{f, path}, nil
 }
 
-// Raised reports whether there is a marker. It looks only at the open file and
-// into the kernel's cache of names, so it cannot hang.
+// Raised reports whether there is a marker. It looks only at the open file, into
+// the kernel's cache of names and at the file system of a directory on the way,
+// see bounded.FindOnTmpfs, so it cannot hang: the engine calls it locked.
 func (f *Flag) Raised() (bool, error) {
 	fi, err := f.f.Stat()
 	if err != nil {
@@ -104,12 +105,12 @@ func (f *Flag) Raised() (bool, error) {
 
 // moved reports whether the path surely does not lead to the open file st any
 // more, which can still have another name. If the cache does not tell, on Linux
-// before 5.12 for example, it says no: a wrong yes would end enforcement until the
+// before 5.12 or if the path is not on a tmpfs for example, it says no: a wrong yes would end enforcement until the
 // next start.
 func (f *Flag) moved(st *syscall.Stat_t) bool {
-	fd, err := bounded.Find(f.path, unix.O_NOFOLLOW)
+	fd, err := bounded.FindOnTmpfs(f.path, unix.O_NOFOLLOW)
 	if err != nil {
-		return errors.Is(err, unix.ENOENT) || bounded.AbsentFromTmpfs(f.path)
+		return errors.Is(err, unix.ENOENT) || errors.Is(err, bounded.ErrNotCached)
 	}
 	defer unix.Close(fd)
 	var now unix.Stat_t
