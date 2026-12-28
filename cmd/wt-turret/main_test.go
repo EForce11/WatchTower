@@ -316,9 +316,17 @@ func TestServeSecondInstanceExits2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Close()
+	// The running one heeds the marker of a panic-flush, so it must stay.
+	if err := panicflag.Set(panicMarker); err != nil {
+		t.Fatal(err)
+	}
+	stubStart(t, panicflag.Now())
 	code, _, stderr := runCmd(t, "serve", "--config", cfg)
 	if code != 2 || !strings.Contains(stderr, "another wt-turret is running") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if !markerPresent(t) {
+		t.Fatal("a second daemon removed the marker of the running one")
 	}
 }
 
