@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -120,14 +121,14 @@ func openIn(dir, path string) (*os.File, error) {
 // directories above it. So looking there is enough. EAGAIN means that the file
 // which runs is not at this path, or behind a mount, or that others changed mounts
 // at each look. Nothing is killed then.
+//
+// It looks for one name at a time. A look fails if a mount changes while it
+// goes on, anywhere and in any namespace, so that one look for a path of many
+// names fails every time while somebody changes mounts in a loop.
 func openBeneath(dir *os.File, rest string) (*os.File, error) {
 	const resolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV
 	at := int(dir.Fd()) //nolint:gosec // fd fits int
-	fd, err := bounded.OpenCached(at, rest, unix.O_PATH, resolve)
-	if errors.Is(err, unix.EAGAIN) {
-		loadPermissions(at, rest, resolve)
-		fd, err = bounded.OpenCached(at, rest, unix.O_PATH, resolve)
-	}
+	fd, err := lookBeneath(at, rest, resolve)
 	if errors.Is(err, unix.EINVAL) { // before Linux 5.12
 		fd, err = bounded.Openat2(at, rest, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: resolve})
 	}
@@ -143,21 +144,36 @@ func openBeneath(dir *os.File, rest string) (*os.File, error) {
 
 var faccessat = unix.Faccessat // replaced in tests
 
-// loadPermissions makes the kernel load the ACL of each directory on the way to
-// rest. Some file systems, like ext4, do not say that there is none until they are
-// asked, and until then the cache alone does not answer. This takes no lock that
-// a reader of the directory can hold.
-func loadPermissions(dir int, rest string, resolve uint64) {
-	for i, c := range rest {
-		if c != '/' {
-			continue
+// How long lookBeneath tries: each name so many times, which takes about 20 ms if
+// the cache does not have it, and all of them together for so long.
+const (
+	looksPerName = 5000
+	lookTime     = 5 * time.Second
+)
+
+// lookBeneath is openBeneath with only what the kernel has in its cache of names.
+func lookBeneath(dir int, rest string, resolve uint64) (int, error) {
+	end := time.Now().Add(lookTime)
+	at := dir
+	for {
+		name, after, more := strings.Cut(rest, "/")
+		fd, err := bounded.LookCached(at, name, unix.O_PATH, resolve)
+		for i := 1; errors.Is(err, unix.EAGAIN) && i < looksPerName && time.Now().Before(end); i++ {
+			// Some file systems, like ext4, do not say that a directory has no ACL
+			// until they are asked, and until then the cache alone does not answer.
+			// Asking takes no lock that a reader of the directory can hold.
+			if i == 1 {
+				_ = faccessat(at, "", unix.X_OK, unix.AT_EMPTY_PATH)
+			}
+			fd, err = bounded.LookCached(at, name, unix.O_PATH, resolve)
 		}
-		fd, err := bounded.OpenCached(dir, rest[:i], unix.O_PATH, resolve)
-		if err != nil {
-			return
+		if at != dir {
+			_ = unix.Close(at)
 		}
-		_ = faccessat(fd, "", unix.X_OK, unix.AT_EMPTY_PATH)
-		_ = unix.Close(fd)
+		if err != nil || !more {
+			return fd, err
+		}
+		at, rest = fd, after
 	}
 }
 

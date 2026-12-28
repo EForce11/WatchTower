@@ -40,6 +40,11 @@ func look(dir int, path string, flags, resolve uint64) (int, error) {
 	return Openat2(dir, path, &unix.OpenHow{Flags: flags | unix.O_CLOEXEC, Resolve: resolve | resolveCached})
 }
 
+// LookCached is OpenCached, but looks only once.
+func LookCached(dir int, path string, flags, resolve uint64) (int, error) {
+	return look(dir, path, flags, resolve)
+}
+
 // OpenCached is openat2 for a file whose path the kernel has in its cache, as it
 // has the path of every file that is open or executed. Otherwise it returns
 // EAGAIN. That can also happen by chance, though it tries for a while: use Find if
