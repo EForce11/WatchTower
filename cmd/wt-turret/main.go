@@ -484,6 +484,9 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
+	// Whether the last set given to SetProtected was not applied. The engine has
+	// it, so cur is not what it has, and the kernel lacks an update.
+	due := false
 	for {
 		select {
 		case <-stop:
@@ -495,7 +498,10 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 		switch {
 		case err != nil:
 			log.Error("protected set refresh failed; keeping previous set", "err", err)
-		case slices.Equal(next.Prefixes(), cur.Prefixes()) && slices.Equal(next.Missing(), cur.Missing()):
+			if due {
+				wait = soon()
+			}
+		case !due && slices.Equal(next.Prefixes(), cur.Prefixes()) && slices.Equal(next.Missing(), cur.Missing()):
 			if len(cur.Missing()) > 0 {
 				wait = soon()
 			} else {
@@ -508,11 +514,12 @@ func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.
 				// protected address may still hit an existing ban. Keep cur
 				// and retry soon with backoff instead of waiting a full
 				// interval.
+				due = true
 				wait = soon()
 				log.Error("applying protected set failed; retrying", "err", err, "in", wait)
 				break
 			}
-			cur = next
+			cur, due = next, false
 			retry = protectedRetryMin
 			log.Info("protected set updated", "prefixes", fmt.Sprint(next.Prefixes()), "no_answer_from", next.Missing())
 			if len(cur.Missing()) > 0 {
