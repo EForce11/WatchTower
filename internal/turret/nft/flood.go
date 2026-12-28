@@ -43,6 +43,10 @@ var ErrStateLost = errors.New("nft: table replaced, but not all of its entries c
 // Unenforced returns it as the reason for what is left out.
 var ErrTooLarge = errors.New("nft: too many entries for one transaction")
 
+// ErrNotFilled is wrapped by an error of Reinstall that means the new table and
+// its allow list are in place, but not the entries, although not for lack of room.
+var ErrNotFilled = errors.New("nft: the table was replaced, but its entries could not be added")
+
 // ErrAllowStale is wrapped by an error that means recorded entries are kept out
 // of the kernel because its allow list may be out of date: the last SetAllow
 // failed, or the answer to a Reinstall was lost. They may cover an address that is

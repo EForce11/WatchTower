@@ -278,7 +278,7 @@ func (e *Engine) installFirewall(haveState bool) error {
 		return nil
 	}
 	err := e.sync()
-	if errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) {
+	if errors.Is(err, nft.ErrTooLarge) || errors.Is(err, nft.ErrOutcomeUnknown) || errors.Is(err, nft.ErrNotFilled) {
 		return nil // sync logged it and tries again; not starting would protect even less
 	}
 	if err != nil {

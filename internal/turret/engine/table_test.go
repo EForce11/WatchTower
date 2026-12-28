@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -447,10 +448,51 @@ func TestReinstallThatDoesNotFitIsContinued(t *testing.T) {
 	waitFor(t, "the rest", func() bool { return e.blocked("203.0.113.4") && e.blocked("203.0.113.5") })
 }
 
-// tightReinstall has no room for the bans in its first reinstall.
+// If the bans could not be added for another reason, the table is not restored
+// yet, and the sync goes on with them.
+func TestReinstallWithoutItsBans(t *testing.T) {
+	retryFast(t)
+	e, logs := tableEnv(t)
+	fw := &tightReinstall{Fake: e.fw, err: nft.ErrNotFilled}
+	e.deps.FW = fw
+	e.start()
+	fw.tight.Store(true)
+	e.fw.Break(nft.ErrNoTable)
+	if err := e.eng.CheckTable(); !errors.Is(err, nft.ErrNotFilled) {
+		t.Fatalf("err = %v: the bans are not enforced", err)
+	}
+	mustLog(t, logs, 0, "INFO", "firewall table reinstalled")
+	waitFor(t, "the rest", func() bool { return e.blocked("203.0.113.4") && e.blocked("203.0.113.5") })
+}
+
+// The same during a start, which goes on: not starting would protect even less.
+func TestStartWithReinstallWithoutItsBans(t *testing.T) {
+	retryFast(t)
+	e, _ := tableEnv(t)
+	fw := &tightReinstall{Fake: e.fw, err: nft.ErrNotFilled}
+	fw.tight.Store(true)
+	e.deps.FW = &tableLostOnce{tightReinstall: fw}
+	e.start()
+	waitFor(t, "the bans", func() bool { return e.blocked("203.0.113.4") && e.blocked("203.0.113.5") })
+}
+
+// tableLostOnce loses its table just before the first Replace.
+type tableLostOnce struct {
+	*tightReinstall
+	once sync.Once
+}
+
+func (f *tableLostOnce) Replace(entries []nft.Entry) error {
+	f.once.Do(func() { f.Break(nft.ErrNoTable) })
+	return f.tightReinstall.Replace(entries)
+}
+
+// tightReinstall leaves the bans out of its reinstalls and returns err, or that
+// there is no room for them.
 type tightReinstall struct {
 	*nft.Fake
 	tight atomic.Bool
+	err   error
 }
 
 func (f *tightReinstall) Reinstall(allow []netip.Prefix, entries []nft.Entry) error {
@@ -460,7 +502,7 @@ func (f *tightReinstall) Reinstall(allow []netip.Prefix, entries []nft.Entry) er
 	if err := f.Fake.Reinstall(allow, nil); err != nil {
 		return err
 	}
-	return nft.ErrTooLarge
+	return cmp.Or(f.err, nft.ErrTooLarge)
 }
 
 // A reinstall whose answer got lost may or may not have happened.

@@ -109,8 +109,8 @@ type Firewall interface {
 	// allow and entries (see Replace), in one transaction. If that does not fit,
 	// the first transaction leaves the entries out and they are added as Replace
 	// does it. An error wrapping ErrTooLarge then means that the new table and
-	// allow are in place, but not all entries, whatever the reason: call Replace
-	// again. After one wrapping ErrOutcomeUnknown either table may be there.
+	// allow are in place with the entries that fit, one wrapping ErrNotFilled that
+	// they are without them, for another reason: call Replace again. After one wrapping ErrOutcomeUnknown either table may be there.
 	// After any other error nothing has changed. It fails after Close.
 	Reinstall(allow []netip.Prefix, entries []Entry) error
 	// Imported returns the bans, permanent bans and rate limits Ensure found in

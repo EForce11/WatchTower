@@ -44,8 +44,8 @@ func TestReinstallThatFailsHalfway(t *testing.T) {
 	ban := hourBan("203.0.113.9/32")
 	failing(t, FaultTooLarge, FaultNone, FaultRefused)
 	err := fw.Reinstall([]netip.Prefix{mp("192.0.2.1/32")}, []Entry{ban})
-	if !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("err = %v, want ErrTooLarge", err)
+	if !errors.Is(err, ErrNotFilled) || errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrNotFilled, because there is room", err)
 	}
 	if err := fw.Verify(); err != nil {
 		t.Fatal(err)
@@ -57,6 +57,42 @@ func TestReinstallThatFailsHalfway(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustHoldExactly(t, "ban4", []Entry{ban})
+}
+
+// If it fails because another program put its own table there meanwhile, what that
+// one blocks counts, and can be lifted.
+func TestReinstallThatFindsAnotherTable(t *testing.T) {
+	fw, other := ensured(t), newFWWith(t, auditPolicy())
+	deleteTable(t)
+	ban := hourBan("203.0.113.9/32")
+	step := 0
+	withHooks(t, Hooks{Fault: func() Fault {
+		step++
+		switch step {
+		case 1:
+			return FaultTooLarge
+		case 3: // the entries
+			SetHooks(Hooks{})
+			deleteTable(t)
+			if err := errors.Join(other.Ensure(), other.Add(KindBan, ban.Prefix, time.Hour)); err != nil {
+				t.Error(err)
+			}
+			return FaultRefused
+		}
+		return FaultNone
+	}})
+	if err := fw.Reinstall(nil, []Entry{ban}); !errors.Is(err, ErrNotFilled) {
+		t.Fatalf("err = %v, want ErrNotFilled", err)
+	}
+	if o, err := fw.Overlap(ban.Prefix); err != nil || len(o.Covering) != 1 {
+		t.Fatalf("overlap = %+v, %v", o, err)
+	}
+	if err := fw.Remove(ban.Prefix); err != nil {
+		t.Fatal(err)
+	}
+	if hasStart(t, "ban4", ban.Prefix.Addr()) {
+		t.Fatal("Remove reported success, but the kernel still blocks the address")
+	}
 }
 
 // A refused reinstall changes nothing, and that includes what is known.

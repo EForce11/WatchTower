@@ -75,8 +75,8 @@ type nftFW struct {
 	//	          what is in left must stay out            answer of Reinstall
 	//	merged    per set: recs was read back, and the     reading the kernel, if it      Replace, Reinstall
 	//	          kernel had merged and cut the entries    held anything
-	//	unknown   recs is nil because an answer was lost:  a lost answer                  reading the kernel, Reinstall, Flush
-	//	          the expiry timer reads it again
+	//	unknown   recs is nil because an answer was lost:  a lost answer, a Reinstall     reading the kernel, Reinstall, Flush
+	//	          the expiry timer reads it again          that ends with ErrNotFilled
 	//	imported  what Ensure found, for the engine to     Ensure                         Replace, Reinstall, Flush
 	//	          take over if it has no bans.json
 	//
@@ -452,7 +452,9 @@ func (f *nftFW) Reinstall(allow []netip.Prefix, entries []Entry) error {
 	}
 	err = f.replace(c, es)
 	if err != nil && !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrOutcomeUnknown) {
-		return fmt.Errorf("%w: the table was replaced, but its entries could not be added: %w", ErrTooLarge, err)
+		// Perhaps another program put its own table there: read what is in it.
+		f.recs, f.left, f.unknown = nil, nil, true
+		return fmt.Errorf("%w: %w", ErrNotFilled, err)
 	}
 	return err
 }
