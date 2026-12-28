@@ -164,6 +164,44 @@ func TestNinthConnectionClosed(t *testing.T) {
 	}
 }
 
+// Clients that send nothing, or not all of a frame, must not keep their places.
+func TestIdleConnectionsAreClosed(t *testing.T) {
+	t.Parallel() // it takes ReadTimeout
+	s := start(t, []int{os.Getuid()})
+	begin := time.Now()
+	var held []*net.UnixConn
+	for i := range MaxConns {
+		c := dial(t, s.path)
+		if i%2 == 0 { // the others send nothing
+			if _, err := c.Write([]byte{0, 0}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		held = append(held, c)
+	}
+	for i, c := range held {
+		_ = c.SetReadDeadline(begin.Add(ReadTimeout + 10*time.Second))
+		_, err := c.Read(make([]byte, 1))
+		var ne net.Error
+		if err == nil || errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("connection %d was not closed: %v", i, err)
+		}
+	}
+	if d := time.Since(begin); d < ReadTimeout-time.Second {
+		t.Fatalf("closed after %v already", d)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if r, err := roundTrip(t, dial(t, s.path), "y"); err == nil && r.GetId() == "y" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no place was freed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestDisallowedUIDClosedWithoutResponse(t *testing.T) {
 	s := start(t, []int{os.Getuid() + 1})
 	c := dial(t, s.path)
