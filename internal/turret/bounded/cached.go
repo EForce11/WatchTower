@@ -205,6 +205,8 @@ func isTmpfs(dir int) bool {
 // if a file system below it does, which its name does not tell.
 var keepingNames = []string{"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs", "ramfs", "squashfs"}
 
+var readProc = procfs.ReadFile // replaced in tests
+
 // keepsNames reports whether dir is on one of keepingNames. It asks only the
 // kernel: statfs would wait for the server of the file system. If it cannot
 // tell, it says no.
@@ -214,7 +216,7 @@ func keepsNames(dir int) bool {
 	if err != nil || st.Mask&unix.STATX_MNT_ID == 0 { // before Linux 5.8
 		return false
 	}
-	mounts, err := procfs.ReadFile("thread-self/mountinfo")
+	mounts, err := readProc("thread-self/mountinfo")
 	if err != nil {
 		return false
 	}
