@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -76,7 +77,6 @@ func TestPanicFlushLeavesMarkerFirst(t *testing.T) {
 	}
 }
 
-// A daemon that started just before panic-flush can take the marker for an old one.
 // A script can start the daemon at once. The kernel rounds the time of that start
 // down, and the marker must be older nevertheless, or enforcement stays off.
 func TestStartRightAfterPanicFlush(t *testing.T) {
@@ -95,6 +95,7 @@ func TestStartRightAfterPanicFlush(t *testing.T) {
 	}
 }
 
+// A daemon that started just before panic-flush can take the marker for an old one.
 func TestPanicFlushRepeatsIfMarkerDisappears(t *testing.T) {
 	flushes := 0
 	stubFlush(t, func() error {
@@ -520,6 +521,45 @@ func TestPanicFlushClearStateMovesBans(t *testing.T) {
 	m, _ := filepath.Glob(filepath.Join(dir, "bans.json.flushed-*"))
 	if len(m) != 1 || !strings.Contains(stdout, m[0]) {
 		t.Fatalf("flushed files=%v stdout=%q", m, stdout)
+	}
+}
+
+// The name of a copy has the time in seconds, and no copy may be lost to a second
+// one within the same second.
+func TestPanicFlushClearStateNeverOverwrites(t *testing.T) {
+	stubFlush(t, func() error { return nil })
+	dir := t.TempDir()
+	bans := filepath.Join(dir, "bans.json")
+	taken := map[string]bool{}
+	for now, i := time.Now().Unix(), int64(0); i < 10; i++ {
+		name := fmt.Sprintf("%s.flushed-%d", bans, now+i)
+		taken[name] = true
+		if err := os.WriteFile(name, []byte("earlier"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, content := range []string{"first", "second"} {
+		if err := os.WriteFile(bans, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := runCmd(t, "panic-flush", "--clear-state", "--state-dir", dir); code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+	}
+	m, _ := filepath.Glob(filepath.Join(dir, "bans.json.flushed-*"))
+	got := map[string]int{}
+	for _, name := range m {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if taken[name] && string(b) != "earlier" {
+			t.Errorf("%s was overwritten with %q", name, b)
+		}
+		got[string(b)]++
+	}
+	if got["earlier"] != 10 || got["first"] != 1 || got["second"] != 1 {
+		t.Errorf("copies = %v", got)
 	}
 }
 

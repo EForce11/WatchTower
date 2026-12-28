@@ -256,8 +256,8 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 	src := filepath.Join(*stateDir, "bans.json")
 	moved, err := bounded.Do(bounded.NewShared("clear state", clearTimeout), func() (m movedState, err error) {
 		m.inUse = stateInUse(*stateDir)
-		m.to = fmt.Sprintf("%s.flushed-%d", src, time.Now().Unix())
-		return m, os.Rename(src, m.to)
+		m.to, err = moveAside(src, fmt.Sprintf("%s.flushed-%d", src, time.Now().Unix()))
+		return m, err
 	})
 	if moved.inUse {
 		fmt.Fprintf(stderr, "panic-flush: WARNING: wt-turret is running and will write its bans to %s again. "+
@@ -276,6 +276,28 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// moveAside renames src to name, or to name with a number if that is taken: it
+// never overwrites an earlier copy.
+func moveAside(src, name string) (to string, err error) {
+	to = name
+	for n := 2; ; n++ {
+		err = unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) { // the file system cannot
+			if err = os.Link(src, to); err == nil {
+				err = os.Remove(src)
+			}
+		}
+		if !errors.Is(err, os.ErrExist) || n > 1000 {
+			break
+		}
+		to = fmt.Sprintf("%s-%d", name, n)
+	}
+	if err != nil {
+		return to, fmt.Errorf("move %s to %s: %w", src, to, err)
+	}
+	return to, nil
 }
 
 type movedState struct {
