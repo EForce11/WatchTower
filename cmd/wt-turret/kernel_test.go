@@ -96,3 +96,73 @@ func TestServeWhileRtnetlinkHangs(t *testing.T) {
 		t.Errorf("logged %d times, want once for each:\n%s", n, stderr.String())
 	}
 }
+
+// The first look at nf_tables after a boot can load kernel modules, which waits
+// for the same lock.
+func TestCapabilityChecksHang(t *testing.T) {
+	stubTimeout(t, &startTimeout, 200*time.Millisecond)
+	stubTimeout(t, &clearTimeout, 200*time.Millisecond)
+	hang := make(chan struct{})
+	defer close(hang)
+	stubProber(t, capability.Prober{NFT: func() error { <-hang; return nil }, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) {
+		t.Error("went on without an answer")
+		return nft.NewFake(), nil
+	})
+
+	t.Run("serve", func(t *testing.T) {
+		stubMarker(t)
+		stubStart(t, panicflag.Now())
+		cfgPath, _, _ := writeServeConfig(t, t.TempDir())
+		within(t, 10*time.Second, func() {
+			// Not observe-only: nobody knows whether the kernel can do it.
+			if code, _, stderr := runCmd(t, "serve", "--config", cfgPath); code != 1 || !strings.Contains(stderr, "no answer from the kernel") {
+				t.Errorf("code=%d stderr=%q", code, stderr)
+			}
+		})
+	})
+	t.Run("doctor", func(t *testing.T) {
+		within(t, 10*time.Second, func() {
+			if code, stdout, _ := runCmd(t, "doctor"); code != 2 || !strings.Contains(stdout, "no answer from the kernel") {
+				t.Errorf("code=%d stdout=%q", code, stdout)
+			}
+		})
+	})
+}
+
+// Deleting a table does not wait for that lock, but loading nf_tables does. Then
+// there is no table, and the administrator must be told something.
+func TestPanicFlushHangs(t *testing.T) {
+	stubMarker(t)
+	stubTimeout(t, &flushTimeout, 200*time.Millisecond)
+	hang := make(chan struct{})
+	defer close(hang)
+	stubFlush(t, func() error { <-hang; return nil })
+	within(t, 10*time.Second, func() {
+		code, stdout, stderr := runCmd(t, "panic-flush")
+		if code != 1 || strings.Contains(stdout, "removed") || !strings.Contains(stderr, "no answer from the kernel") {
+			t.Errorf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+	if !markerPresent(t) {
+		t.Error("no marker: a running daemon would restore the table")
+	}
+}
+
+func stubTimeout(t *testing.T, v *time.Duration, d time.Duration) {
+	t.Helper()
+	old := *v
+	*v = d
+	t.Cleanup(func() { *v = old })
+}
+
+func within(t *testing.T, d time.Duration, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("still running after %v", d)
+	}
+}
