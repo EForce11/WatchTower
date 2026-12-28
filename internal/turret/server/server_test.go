@@ -169,7 +169,7 @@ func TestIdleConnectionsAreClosed(t *testing.T) {
 	t.Parallel() // it takes ReadTimeout
 	s := start(t, []int{os.Getuid()})
 	begin := time.Now()
-	var held []*net.UnixConn
+	held := make([]*net.UnixConn, 0, MaxConns)
 	for i := range MaxConns {
 		c := dial(t, s.path)
 		if i%2 == 0 { // the others send nothing
