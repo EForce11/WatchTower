@@ -411,12 +411,24 @@ type flakySetter struct {
 	calls int
 	last  []netip.Prefix
 	ok    chan struct{}
+	at    [2]time.Time // of the first two calls
+}
+
+// between returns the time from the first call, which failed, to the second. The
+// wait before the first one does not count: under load it can take long.
+func (f *flakySetter) between() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.at[1].Sub(f.at[0])
 }
 
 func (f *flakySetter) SetProtected(p *safety.Protected) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if f.calls <= len(f.at) {
+		f.at[f.calls-1] = time.Now()
+	}
 	if f.calls == 1 {
 		return errors.New("setallow failed")
 	}
@@ -480,12 +492,11 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 	protectedRetryMin = 5 * time.Millisecond
 	t.Cleanup(func() { protectedRetryMin = prev })
 
-	const interval = 400 * time.Millisecond
+	const interval = time.Second
 	old, next := mk("10.1.0.5/24"), mk("10.2.0.5/24")
 	set := &flakySetter{ok: make(chan struct{}, 1)}
 	stop := make(chan struct{})
 	finished := make(chan struct{})
-	start := time.Now()
 	go func() {
 		refreshProtected(stop, interval, old, func() (*safety.Protected, error) { return next, nil }, set, discardLogger())
 		close(finished)
@@ -495,13 +506,10 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed SetProtected was never retried")
 	}
-	elapsed := time.Since(start)
 	close(stop)
 	<-finished
-	// First attempt at ~interval, retry ~5 ms later; without the fast retry
-	// the second attempt would come at ~2×interval.
-	if elapsed >= interval+interval/2 {
-		t.Fatalf("retry took %v, want well under %v", elapsed, 2*interval)
+	if d := set.between(); d >= interval {
+		t.Fatalf("retry after %v, want about %v", d, protectedRetryMin)
 	}
 }
 
@@ -557,7 +565,7 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	protectedRetryMin = 5 * time.Millisecond
 	t.Cleanup(func() { protectedRetryMin = prev })
 
-	const interval = 400 * time.Millisecond
+	const interval = time.Second
 	old, next := protectedOf(t, "10.1.0.5/24"), protectedOf(t, "10.2.0.5/24")
 	set := &flakySetter{ok: make(chan struct{}, 1)}
 	calls := 0
@@ -570,7 +578,6 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	}
 	stop := make(chan struct{})
 	finished := make(chan struct{})
-	start := time.Now()
 	go func() {
 		refreshProtected(stop, interval, old, discover, set, discardLogger())
 		close(finished)
@@ -581,8 +588,8 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed SetProtected was never retried")
 	}
-	if elapsed := time.Since(start); elapsed >= interval+interval/2 {
-		t.Fatalf("retry took %v, want well under %v", elapsed, 2*interval)
+	if d := set.between(); d >= interval {
+		t.Fatalf("retry after %v, want about %v", d, 2*protectedRetryMin)
 	}
 }
 
