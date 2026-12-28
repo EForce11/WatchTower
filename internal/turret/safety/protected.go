@@ -161,6 +161,10 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		netip.MustParsePrefix("::1/128"),
 		linkLocal4,
 		linkLocal6,
+		// Hosts without an address yet use these: DHCP, and the kernel when it looks
+		// whether an IPv6 address is taken.
+		netip.MustParsePrefix("0.0.0.0/32"),
+		netip.MustParsePrefix("::/128"),
 	}
 
 	var missing []string
