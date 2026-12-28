@@ -505,6 +505,85 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 	}
 }
 
+// protectedOf is the protected set of a host with the address a.
+func protectedOf(t *testing.T, a string) *safety.Protected {
+	t.Helper()
+	p, err := safety.Discover(testCfg(), safety.Sources{
+		InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
+		RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+		ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The engine has a set whose apply failed, so going back to the one before is a
+// change for it, although not for the refresh.
+func TestRefreshProtectedAppliesAfterAFailureAndARevert(t *testing.T) {
+	old, next := protectedOf(t, "10.1.0.5/24"), protectedOf(t, "10.2.0.5/24")
+	set := &flakySetter{ok: make(chan struct{}, 1)}
+	calls := 0
+	discover := func() (*safety.Protected, error) {
+		if calls++; calls == 1 {
+			return next, nil
+		}
+		return old, nil
+	}
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		refreshProtected(stop, time.Millisecond, old, discover, set, discardLogger())
+		close(finished)
+	}()
+	defer func() { close(stop); <-finished }()
+	select {
+	case <-set.ok:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the old set was not applied again")
+	}
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if !slices.Equal(set.last, old.Prefixes()) {
+		t.Fatalf("last applied = %v, want %v", set.last, old.Prefixes())
+	}
+}
+
+// While an apply is due, a discover that fails is tried again soon.
+func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
+	prev := protectedRetryMin
+	protectedRetryMin = 5 * time.Millisecond
+	t.Cleanup(func() { protectedRetryMin = prev })
+
+	const interval = 400 * time.Millisecond
+	old, next := protectedOf(t, "10.1.0.5/24"), protectedOf(t, "10.2.0.5/24")
+	set := &flakySetter{ok: make(chan struct{}, 1)}
+	calls := 0
+	discover := func() (*safety.Protected, error) {
+		if calls++; calls == 2 {
+			return nil, errors.New("transient")
+		}
+		return next, nil
+	}
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	start := time.Now()
+	go func() {
+		refreshProtected(stop, interval, old, discover, set, discardLogger())
+		close(finished)
+	}()
+	defer func() { close(stop); <-finished }()
+	select {
+	case <-set.ok:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed SetProtected was never retried")
+	}
+	if elapsed := time.Since(start); elapsed >= interval+interval/2 {
+		t.Fatalf("retry took %v, want well under %v", elapsed, 2*interval)
+	}
+}
+
 func TestPanicFlushClearStateMovesBans(t *testing.T) {
 	stubFlush(t, func() error { return nil })
 	dir := t.TempDir()
