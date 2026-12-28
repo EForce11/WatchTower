@@ -84,6 +84,8 @@ var daemonSocket = "/run/watchtower/turret.sock"
 // tableExists looks for the Turret firewall table; replaced in tests.
 var tableExists = nft.TableExists
 
+var readProc = procfs.ReadFile // replaced in tests
+
 // newProber returns the capability checks; replaced in tests.
 var newProber = capability.DefaultProber
 
@@ -174,8 +176,9 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 	}
 	if caps.NFTables.OK() {
 		note, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (string, error) {
-			if !daemonRunning() {
-				return "", nil
+			running, err := daemonRunning()
+			if err != nil || !running {
+				return "", err
 			}
 			return disabledNote()
 		})
@@ -206,26 +209,27 @@ func checkCapabilities(call *bounded.Call) (capability.Report, error) {
 
 // daemonRunning reports whether a process in this network namespace, which is the
 // one whose firewall doctor sees, listens on the default socket.
-func daemonRunning() bool {
-	b, err := procfs.ReadFile("net/unix")
+func daemonRunning() (bool, error) {
+	b, err := readProc("net/unix")
 	if err != nil {
-		return false
+		return false, fmt.Errorf("list the sockets: %w", err)
 	}
 	const listening = "00010000" // the flag __SO_ACCEPTCON
 	for line := range strings.Lines(string(b)) {
 		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && f[7] == daemonSocket {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-// disabledNote says why a running daemon enforces nothing, or returns "". The
+// disabledNote says why a running daemon enforces nothing, or returns "". An error
+// means that this cannot be told. The
 // exit code of doctor is only about what the host supports.
 func disabledNote() (string, error) {
 	exists, err := tableExists()
 	if err != nil {
-		return "", nil
+		return "", fmt.Errorf("look for its firewall table: %w", err)
 	}
 	flushed, err := panicflag.Present(panicMarker)
 	switch {
