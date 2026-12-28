@@ -20,6 +20,19 @@ import (
 // rest are counted in one summary line; every sink still gets every event.
 const maxLoggedPerPoll = 20
 
+// Listing very large offenders sets takes a second or so. So the pause after a
+// poll is at least pauseFactor times as long as the poll took, which leaves the
+// polls a small part of one CPU core, but not longer than maxPause.
+const (
+	pauseFactor = 10
+	maxPause    = 30 * time.Second
+)
+
+// pause returns how long to wait after a poll that took this long.
+func pause(every, took time.Duration) time.Duration {
+	return max(every, min(pauseFactor*took, maxPause))
+}
+
 // sourceID identifies one lifecycle: the same address on two meters is two.
 type sourceID struct {
 	meter nft.Meter
@@ -59,17 +72,17 @@ func NewWatcher(list func(context.Context) ([]nft.Offender, error), mode config.
 	}
 }
 
-// Run polls immediately and then every interval until ctx is done. It emits no
+// Run polls immediately and then, after a pause of at least every, again and
+// again until ctx is done; see pause. It emits no
 // ended events on shutdown: the kernel entries are still there. A poll in
 // flight is cut short, so its remaining events may be missing from the sinks.
 func (w *Watcher) Run(ctx context.Context, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
 	for ctx.Err() == nil {
+		start := time.Now()
 		_ = w.poll(ctx) // logs its own failures
 		select {
 		case <-ctx.Done():
-		case <-t.C:
+		case <-time.After(pause(every, time.Since(start))):
 		}
 	}
 }
