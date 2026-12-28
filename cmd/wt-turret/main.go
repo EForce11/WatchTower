@@ -29,6 +29,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
 	"github.com/EForce11/WatchTower/internal/turret/flood"
+	"github.com/EForce11/WatchTower/internal/turret/logqueue"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
@@ -63,8 +64,11 @@ var errLocked = errors.New("another wt-turret is running")
 
 // flush deletes the Turret firewall table; replaced in tests.
 var flush = func() error {
+	// Nothing may wait for whoever reads the output before the table is gone.
+	logs := logqueue.New(os.Stderr)
+	defer logs.Close(logTimeout)
 	// Flush only deletes the table; the policy does not matter.
-	fw, err := nft.NewNFT(nft.FloodPolicy{Mode: config.FloodOff}, slog.Default())
+	fw, err := nft.NewNFT(nft.FloodPolicy{Mode: config.FloodOff}, slog.New(slog.NewTextHandler(logs, nil)))
 	if err != nil {
 		return err
 	}
@@ -570,7 +574,48 @@ func checkTable(stop <-chan struct{}, interval time.Duration, check func() error
 	}
 }
 
+// logTimeout is how long the end of serve waits for the log.
+const logTimeout = 2 * time.Second
+
+// logOutput returns where the log of serve goes. If that is the standard error of
+// the process and a pipe or a socket, like the one to journald, the descriptor is
+// set not to block: the runtime of Go writes there itself when the process
+// crashes, and would hang, with the lock of the state directory, if nobody reads.
+// What does not fit into the buffer of the kernel is lost then. The log goes
+// through a copy, for which Go waits by itself.
+func logOutput(stderr io.Writer) io.Writer {
+	if stderr != io.Writer(os.Stderr) { // in tests
+		return stderr
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(unix.Stderr, &st); err != nil ||
+		(st.Mode&unix.S_IFMT != unix.S_IFIFO && st.Mode&unix.S_IFMT != unix.S_IFSOCK) {
+		return stderr // others may use a terminal as well
+	}
+	fd, err := unix.FcntlInt(uintptr(unix.Stderr), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return stderr
+	}
+	if err := unix.SetNonblock(unix.Stderr, true); err != nil {
+		_ = unix.Close(fd)
+		return stderr
+	}
+	return os.NewFile(uintptr(fd), "log") //nolint:gosec // a valid descriptor
+}
+
 func serve(args []string, stderr io.Writer) int {
+	// Everything goes through the queue, so that no output can hold up anything.
+	// It is also written if serve panics.
+	logs := logqueue.New(logOutput(stderr))
+	defer logs.Close(logTimeout)
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	if stderr == io.Writer(os.Stderr) {
+		slog.SetDefault(log) // for packages without a logger of their own
+	}
+	return serveLogged(args, logs, log)
+}
+
+func serveLogged(args []string, stderr *logqueue.Queue, log *slog.Logger) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "/etc/watchtower/turret.yaml", "path to turret.yaml")
@@ -601,8 +646,6 @@ func serve(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "no allowed socket peers: set allowed_uids or create the watchtower user")
 		return 2
 	}
-	log := slog.New(slog.NewTextHandler(stderr, nil))
-
 	fail := func(err error) int {
 		log.Error("wt-turret failed", "err", err)
 		return 1
@@ -633,7 +676,7 @@ func serve(args []string, stderr io.Writer) int {
 	if err := marker.Clear(started); err != nil {
 		log.Error("removing the marker of an earlier panic-flush failed; nothing is enforced while it exists", "err", err)
 	}
-	if err := runDaemon(&cfg, gid, marker, log); err != nil {
+	if err := runDaemon(&cfg, gid, marker, log, stderr); err != nil {
 		return fail(err)
 	}
 	return 0
@@ -727,7 +770,7 @@ func newFloodWatcher(cfg *config.Config, caps *capability.Report, eng *engine.En
 
 // runDaemon serves until a signal arrives. The process holds the lock now, so
 // what can hang runs on threads without its files.
-func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Logger) error {
+func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Logger, logs *logqueue.Queue) error {
 	if err := bounded.LimitFiles(); err != nil {
 		return err
 	}
@@ -803,6 +846,18 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 	}}
 	if w := newFloodWatcher(cfg, &caps, eng, log); w != nil {
 		jobs = append(jobs, func(ctx context.Context) { w.Run(ctx, floodPoll) })
+	}
+	for i, job := range jobs {
+		jobs[i] = func(ctx context.Context) {
+			returned := false
+			defer func() {
+				if !returned { // a panic, which ends the process
+					logs.Flush(logTimeout)
+				}
+			}()
+			job(ctx)
+			returned = true
+		}
 	}
 	stopJobs := runInBackground(ctx, jobs...)
 
