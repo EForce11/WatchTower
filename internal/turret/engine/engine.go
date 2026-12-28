@@ -1104,6 +1104,10 @@ func (e *Engine) killAction(c *cmd) outcome {
 	if e.closed.Load() {
 		return failed("%v", errClosed)
 	}
+	// Before it costs a look at the IOC bundle or the place of another kill.
+	if e.d.Replay.Seen(c.id) {
+		return replayed()
+	}
 	// The command is recorded only once there is a place for its kill, so one that
 	// is refused because Turret is busy can be sent again.
 	var notBegun *outcome
