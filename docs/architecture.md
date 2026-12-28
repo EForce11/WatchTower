@@ -465,16 +465,20 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 
 While Turret runs, it sees the marker in a file that it keeps open, and the check of the firewall table does not wait for anything in this table. `/proc` is read through an instance of procfs of its own that is mounted nowhere, so that nobody else can lock its directories (needs `CAP_SYS_ADMIN` and Linux ≥ 5.8, otherwise Turret uses `/proc`, and `doctor` says so, §3.4.6). What can still hang is in §9.
 
-**Log:** whoever may connect to the socket can send requests without a valid signature, and send signed commands that they have seen again, as fast as they want. So that this cannot fill the disk, these entries have limits, and the entries of one line of the table cannot use up those of another. When a limit is reached, Turret logs at the end of the minute how many entries it left out.
+**Log:** whoever may connect to the socket can send anything as fast as it wants, also signed commands that it has seen. journald drops entries of a service that writes too many (by default more than 10,000 in 30 s), and so could drop those about commands that were carried out. Therefore every entry that does not follow the record of a `command_id` has a limit, and the entries of one line of the table cannot use up those of another. When a limit is reached, Turret logs at the end of the minute how many entries it left out.
 
 | Entries about | Limit per minute |
 |---|---|
 | Connections (foreign uid, bad frame, too many, answer not taken) | 20 |
+| Failed accepts | 20 |
+| Panics of connection handlers, and of the request handler | 20 each |
 | Requests without a valid signature | 20 |
 | Commands with a valid signature that are not valid otherwise: expired, not valid yet, for another agent, malformed | 20 different commands, each once |
 | Commands that were already processed (`REFUSED_REPLAY`) | 1000 different commands, each once |
+| Commands that are refused, or that fail, before their `command_id` is recorded | 100 different commands of each, each once |
+| The IOC bundle not answering in time | 1 |
 
-Every other decision on a command with a valid signature is logged. A command that the Safety Layer refuses, or that fails before its `command_id` is recorded, is not a replay when it comes again, so until it expires each copy of it is logged (§9).
+Together that is below 1,400 entries per minute. `APPLIED`, and every result of a command whose `command_id` was recorded, has no limit: each `command_id` gets that far only once, so these entries are as many as the signed commands. Entries about the state of the firewall are written when the state changes, not for each request.
 
 **Design goal:** small, boring, heavily tested. Turret parses one message type, `SignedCommand` (cryptographically authenticated). Apart from the kernel Flood Guard (§3.4.3), Turret never acts without a valid signed command.
 
@@ -1367,7 +1371,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Tunnel endpoint:** the public address of the management tunnel's other end is not protected automatically, only the subnet inside the tunnel. A ban on it cuts the tunnel. Put it in `whitelist_file`. Automatic protection is planned with the tunnel setup (v0.8.0).
 - **Unwritable state dir at runtime:** the Flood Guard keeps working (it lives in the kernel), but every signed command fails (`FAILED`) because the replay record cannot be persisted. This fails closed; use `wt-turret panic-flush` to recover. A start with a full disk works the same way: the recorded bans are enforced, and commands fail until there is room.
 - **A process can dodge `KILL_PROCESS` by its path:** the command names the executable's path, and Turret refuses when it does not match. A process that keeps renaming its own executable, or whose path is longer than the 4096 bytes that `/proc` can show, is therefore not killed. The answer says so (`REFUSED_SAFETY` or `FAILED`), and it has to be stopped by hand. The same goes for a path that is not valid UTF-8, because no command can name it.
-- **What a compromised Sentry can still do to the log (§3.4):** it sees every command that it forwards. It can send one that the Safety Layer refuses again and again until it expires (2 minutes, or 1 hour with an admin key), and each copy is logged. With 20 expired commands per minute it can keep the refusals of others like them out of the log, except for their number. It cannot hide a command that is carried out.
+- **What a compromised Sentry can still do to the log (§3.4):** it sees every command that it forwards, and can send it again. With 100 different commands that are refused before they are recorded, for example bans of protected addresses, it can keep others of that kind out of the log, except for their number; with 100 that fail, or 20 expired ones, the same for those kinds. It cannot keep out a result of a command whose `command_id` was recorded, and so not of one that is carried out.
 - **Renaming in a loop also helps against `KILL_TEMP_MALWARE`:** if the file is renamed between the moment Turret reads its path and the moment it opens it there, the answer is `REFUSED_SAFETY`. A process that does this all the time is refused in part of the attempts. Later renames do not matter.
 - **`KILL_TEMP_MALWARE` does not apply to scripts:** the executable of a running script is its interpreter, for example `/usr/bin/python3`, which is not in a temp directory. The answer is `REFUSED_SAFETY`. An admin-signed `KILL_PROCESS` that names the interpreter works.
 - **An attacker can keep the malware file executable:** any user can keep the inode of a file they can read locked (§3.4). The `chmod` of `KILL_TEMP_MALWARE` then hangs. The malware is killed and the answer is `APPLIED`, but it says that the mode may still change, or, while 4 others hang, that it was not changed (§3.4.4). Other kills and commands for the firewall are not affected.

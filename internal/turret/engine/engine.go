@@ -69,11 +69,16 @@ type Deps struct {
 // Engine handles Turret requests. It is safe for concurrent use.
 type Engine struct {
 	d Deps
-	// Log entries that whoever may use the socket can cause as often as they want.
-	// None of these can use up the entries of another one.
+	// Log entries that whoever may use the socket can cause as often as they want:
+	// all that is not about a command whose id was recorded. None of these can use
+	// up the entries of another one.
 	unsigned *fewlogs.Logger // no valid signature
 	invalid  *fewlogs.Logger // signed, but not a valid command, or not any more
 	replays  *fewlogs.Logger
+	refusals *fewlogs.Logger // refused, and nothing recorded
+	failures *fewlogs.Logger // failed, and nothing recorded
+	panics   *fewlogs.Logger
+	lateIOC  *fewlogs.Logger // the IOC bundle did not answer
 	prot     atomic.Pointer[safety.Protected]
 
 	// closed is set by Close, with mu held.
@@ -141,7 +146,7 @@ func (e *Engine) iocSetCached() (*ioc.Set, error) {
 		return l, err
 	})
 	if errors.Is(err, bounded.ErrNoAnswer) && have.known {
-		e.d.Log.Warn("using the IOC bundle as it was last read", "err", err)
+		e.lateIOC.Warn("using the IOC bundle as it was last read", "err", err)
 		return have.set, nil
 	}
 	e.iocSet = nil
@@ -161,6 +166,10 @@ const iocTimeout = 2 * time.Second
 // processed. For each of them there was a decision before, so these entries are
 // not many more than those.
 const maxReplayLogs = 1000
+
+// maxRefusalLogs is how many different commands can be logged per minute as
+// refused, and as many as failed, if nothing of them was recorded.
+const maxRefusalLogs = 100
 
 // New validates deps, loads persisted bans, prepares the firewall, installs
 // the allow list and re-applies unexpired bans. When observe-only it only
@@ -192,6 +201,10 @@ func New(d Deps) (*Engine, error) {
 	e.unsigned = fewlogs.New(d.Log, "requests without a valid signature", fewlogs.Burst)
 	e.invalid = fewlogs.New(d.Log, "signed commands that are not valid", fewlogs.Burst)
 	e.replays = fewlogs.New(d.Log, "commands that were already processed", maxReplayLogs)
+	e.refusals = fewlogs.New(d.Log, "refused commands of which nothing was recorded", maxRefusalLogs)
+	e.failures = fewlogs.New(d.Log, "failed commands of which nothing was recorded", maxRefusalLogs)
+	e.panics = fewlogs.New(d.Log, "requests that made the handler panic", fewlogs.Burst)
+	e.lateIOC = fewlogs.New(d.Log, "the IOC bundle not answering", 1)
 	e.prot.Store(d.Protected)
 	if e.observeOnly() {
 		return e, nil
@@ -559,6 +572,9 @@ type cmd struct {
 	exe     string
 	start   int64
 	record  func() error // replay recording
+	// recorded means that record succeeded. The same command cannot get that far
+	// again.
+	recorded bool
 }
 
 func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
@@ -620,7 +636,7 @@ func (e *Engine) Handle(req *synapsev1.TurretRequest) (resp *synapsev1.TurretRes
 	id := requestID(req)
 	defer func() {
 		if r := recover(); r != nil {
-			e.d.Log.Error("turret handler panic", "panic", fmt.Sprint(r), "id", id)
+			e.panics.Error("turret handler panic", "panic", fmt.Sprint(r), "id", id)
 			resp = reply(id, synapsev1.TurretResult_TURRET_RESULT_FAILED, "internal error")
 		}
 	}()
@@ -731,13 +747,21 @@ func (e *Engine) finish(c *cmd, o outcome) *synapsev1.TurretResponse {
 		"origin", originName(c.origin), "action", c.action.String(), "target", c.target,
 		"id", c.id, "result", o.result.String(), "reason", o.detail,
 	}
-	switch o.result {
-	case synapsev1.TurretResult_TURRET_RESULT_APPLIED:
+	// Without the record the same command can come again, as often as whoever has
+	// it wants. With it there is one entry for each command that was signed.
+	switch {
+	case o.result == synapsev1.TurretResult_TURRET_RESULT_APPLIED:
 		e.d.Log.Info(msg, args...)
-	case synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY:
-		e.replays.WarnOnce(c.id, msg, args...)
-	default:
+	case c.recorded:
 		e.d.Log.Warn(msg, args...)
+	case o.result == synapsev1.TurretResult_TURRET_RESULT_REFUSED_REPLAY:
+		e.replays.WarnOnce(c.id, msg, args...)
+	case o.result == synapsev1.TurretResult_TURRET_RESULT_REFUSED_SIGNATURE: // it expired meanwhile
+		e.invalid.WarnOnce(c.id, msg, args...)
+	case o.result == synapsev1.TurretResult_TURRET_RESULT_FAILED:
+		e.failures.WarnOnce(c.id, msg, args...)
+	default:
+		e.refusals.WarnOnce(c.id, msg, args...)
 	}
 	return reply(c.id, o.result, o.detail)
 }
@@ -752,6 +776,7 @@ func (e *Engine) commit(c *cmd) (outcome, bool) {
 	err := c.record()
 	switch {
 	case err == nil:
+		c.recorded = true
 		return outcome{}, true
 	case errors.Is(err, replay.ErrSeen):
 		return replayed(), false
