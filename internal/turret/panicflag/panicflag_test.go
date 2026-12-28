@@ -95,13 +95,19 @@ func TestFlagSeesMarker(t *testing.T) {
 
 // A file that others can write to is not used: they could remove the marker.
 func TestUnsafeFileIsReplaced(t *testing.T) {
+	for _, mode := range []os.FileMode{0o602, 0o620} {
+		t.Run(mode.String(), func(t *testing.T) { testUnsafeFile(t, mode) })
+	}
+}
+
+func testUnsafeFile(t *testing.T, mode os.FileMode) {
 	path := filepath.Join(t.TempDir(), "panic-flush")
 	old, err := os.Create(path) // kept open, or the new file could get its inode number
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer old.Close()
-	if err := old.Chmod(0o622); err != nil {
+	if err := old.Chmod(mode); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Present(path); !errors.Is(err, errNotOurs) {
