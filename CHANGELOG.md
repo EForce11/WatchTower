@@ -13,6 +13,8 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 **Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
 
+**Upgrading:** stop `wt-sentry` before you restart Turret. v0.4.0 let the group `watchtower` read `/run/watchtower`, and a process that opened the directory then can keep the new Turret from starting (`docs/architecture.md` §9). Also set `/etc/watchtower` to `0710 root:watchtower` and create the whitelist file there, even an empty one; otherwise a local user can make Turret refuse new bans after a start.
+
 **Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know.
 
 ### Added
