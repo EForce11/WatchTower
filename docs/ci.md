@@ -44,11 +44,13 @@ The build tag `netns` replaces `internal/turret/nft/kernel.go` with `kernel_netn
 
 ## Environment assumptions
 
-- **Runner:** `ubuntu-latest` (x86-64, little-endian; `/proc/net/route` parsing relies on this), non-root user with passwordless `sudo`.
+- **Runner:** `ubuntu-latest` (x86-64), non-root user with passwordless `sudo`.
 - **Go:** the version from `go.mod` (`toolchain` line), installed by `setup-go`.
 - **Netns job:**
   - Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, so the job sets `kernel.apparmor_restrict_unprivileged_userns=0`.
   - It loads `nf_tables`.
+  - The tests of the default gateways need `ip` (iproute2) with nexthop objects. They have a network namespace of their own.
+  - No test may hold a lock that is global in the kernel, like `rtnl_mutex`: that would stop the network configuration of the whole machine, namespaces included. Injected functions that hang stand in for it.
   - The tests with locked files and directories (`internal/testenv/heldlock`) need `/dev/fuse`, open to every user as usual. They lock only directories of their own, or a `/proc` in a PID namespace of their own.
   - What `SIGKILL` does to a hanging call depends on the kernel: a `chmod` ends since Linux 6.16, looking for a name in a locked directory does not, at least up to 7.0. `TestKilledWithStuckChmod` accepts both outcomes; `TestKilledWhileCallHangs` is the one that fails on every kernel tested if a hanging thread keeps the lock of the daemon.
   - It raises `net.core.wmem_max` and `net.core.rmem_max` to 32 MiB. One transaction with 50 000 bans needs a netlink send buffer of about 4 MB. The daemon gets it as root (`SO_SNDBUFFORCE`), but root in a user namespace is bound to these limits. Without them the 50 000 ban tests skip locally, and the 4 000–5 000 ban ones still run.

@@ -136,7 +136,7 @@ func newAdmin(t *testing.T) *admin {
 	// Not the real addresses of this host: the test clients are among them.
 	prot, err := safety.Discover(cfg, safety.Sources{
 		InterfaceAddrs: func() ([]netip.Prefix, error) { return nil, nil },
-		RouteFiles:     [2]string{"/nonexistent", "/nonexistent"}, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
+		Gateways:       func() ([]netip.Addr, error) { return nil, nil }, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -380,7 +380,7 @@ func TestProtectedAddressStaysReachableWithStaleAllowList(t *testing.T) {
 		InterfaceAddrs: func() ([]netip.Prefix, error) {
 			return []netip.Prefix{netip.MustParsePrefix(unbanFirst + "/32")}, nil
 		},
-		RouteFiles: [2]string{"/nonexistent", "/nonexistent"}, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
+		Gateways: func() ([]netip.Addr, error) { return nil, nil }, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {
 		t.Fatal(err)

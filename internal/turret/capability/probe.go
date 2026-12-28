@@ -147,7 +147,7 @@ func probeIsolation() error {
 
 func probeProcfs() error {
 	if err := procfs.Private(); err != nil {
-		return fmt.Errorf("kills work, but every user can make them hang until their time is over, and keep new default gateways from being noticed, by locking directories of /proc: %w", err)
+		return fmt.Errorf("kills work, but every user can make them hang until their time is over, and starts fail, by locking directories of /proc: %w", err)
 	}
 	return nil
 }

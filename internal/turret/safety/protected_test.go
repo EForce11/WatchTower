@@ -26,13 +26,6 @@ func write(t *testing.T, dir, name, body string) string {
 	return p
 }
 
-const route4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
-	"eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n" +
-	"eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
-
-const route6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8ffff00000000000000000001 00000400 00000001 00000000 00000003 eth0\n" +
-	"fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n"
-
 type fixture struct {
 	cfg config.Config
 	src Sources
@@ -51,7 +44,9 @@ func newFixture(t *testing.T) fixture {
 		InterfaceAddrs: func() ([]netip.Prefix, error) {
 			return []netip.Prefix{netip.MustParsePrefix("192.168.1.23/24")}, nil
 		},
-		RouteFiles: [2]string{write(t, d, "route", route4), write(t, d, "ipv6_route", route6)},
+		Gateways: func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("2001:db8:ffff::1")}, nil
+		},
 		ResolvConf: write(t, d, "resolv.conf", "# c\nsearch example\nnameserver 9.9.9.9\nnameserver 2620:fe::fe\nnameserver 2620:fe::9%eth0\nnameserver fe80::53%eth0\n"),
 	}
 	src.ResolvedConf = filepath.Join(d, "none")
@@ -109,7 +104,6 @@ func TestDiscoverOverlap(t *testing.T) {
 func TestDiscoverMissingFiles(t *testing.T) {
 	f := newFixture(t)
 	f.cfg.WhitelistFile = filepath.Join(f.dir, "absent")
-	f.src.RouteFiles = [2]string{filepath.Join(f.dir, "no4"), filepath.Join(f.dir, "no6")}
 	f.src.ResolvConf = filepath.Join(f.dir, "noresolv")
 	if _, err := Discover(f.cfg, f.src); err != nil {
 		t.Fatalf("missing files must not be an error: %v", err)
@@ -176,11 +170,6 @@ func TestDiscoverStripsZonesAndRejectsBadInputs(t *testing.T) {
 	f.src.ResolvConf = write(t, f.dir, "badresolv", "nameserver not-an-ip\n")
 	if _, err := Discover(f.cfg, f.src); err == nil {
 		t.Error("bad nameserver must error")
-	}
-	f = newFixture(t)
-	f.src.InterfaceAddrs = func() ([]netip.Prefix, error) { return nil, os.ErrInvalid }
-	if _, err := Discover(f.cfg, f.src); err == nil {
-		t.Error("interface error must propagate")
 	}
 	f = newFixture(t)
 	f.cfg.WhitelistFile = write(t, f.dir, "wide.txt", "::ffff:0:0/64\n")

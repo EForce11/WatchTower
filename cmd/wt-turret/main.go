@@ -54,7 +54,7 @@ const (
 // hang (docs/architecture.md §3.4). Variables for tests.
 var (
 	startTimeout  = 10 * time.Second
-	markerTimeout = 2 * time.Second // panic-flush must delete the table soon
+	markerTimeout = 2 * time.Second  // panic-flush must delete the table soon
 	clearTimeout  = 5 * time.Second
 )
 
@@ -84,6 +84,9 @@ var newProber = capability.DefaultProber
 
 // newFirewall opens the firewall for serve; replaced in tests.
 var newFirewall = nft.NewNFT
+
+// protectedSources are where the protected addresses come from; replaced in tests.
+var protectedSources = func() safety.Sources { return safety.Sources{} }
 
 // processStart returns when this process was started, as a time of
 // panicflag.Now; replaced in tests.
@@ -724,7 +727,9 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 	}
 	var last *safety.Protected
 	discover := func() (*safety.Protected, error) { // never called concurrently
-		p, err := safety.Discover(*cfg, safety.Sources{Previous: last, Log: log})
+		src := protectedSources()
+		src.Previous, src.Log = last, log
+		p, err := safety.Discover(*cfg, src)
 		if err == nil {
 			last = p
 		}

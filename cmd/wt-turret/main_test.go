@@ -364,7 +364,7 @@ func TestRefreshProtectedKeepsOldSetOnError(t *testing.T) {
 		return func() (*safety.Protected, error) {
 			return safety.Discover(testCfg(), safety.Sources{
 				InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
-				RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+				Gateways:       func() ([]netip.Addr, error) { return nil, nil },
 				ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 			})
 		}
@@ -432,7 +432,7 @@ func TestRefreshProtectedRetriesFailedApply(t *testing.T) {
 	mk := func(a string) *safety.Protected {
 		p, err := safety.Discover(testCfg(), safety.Sources{
 			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
-			RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+			Gateways:       func() ([]netip.Addr, error) { return nil, nil },
 			ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 		})
 		if err != nil {
@@ -468,7 +468,7 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 	mk := func(a string) *safety.Protected {
 		p, err := safety.Discover(testCfg(), safety.Sources{
 			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
-			RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+			Gateways:       func() ([]netip.Addr, error) { return nil, nil },
 			ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 		})
 		if err != nil {
@@ -510,7 +510,7 @@ func protectedOf(t *testing.T, a string) *safety.Protected {
 	t.Helper()
 	p, err := safety.Discover(testCfg(), safety.Sources{
 		InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
-		RouteFiles:     [2]string{"/nonexistent4", "/nonexistent6"},
+		Gateways:       func() ([]netip.Addr, error) { return nil, nil },
 		ResolvConf:     "/nonexistent", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {

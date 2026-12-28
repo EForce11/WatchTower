@@ -3,7 +3,6 @@ package safety
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,18 +19,18 @@ import (
 
 	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	"github.com/EForce11/WatchTower/internal/turret/config"
-	"github.com/EForce11/WatchTower/internal/turret/procfs"
 )
 
 // Sources are the system inputs of Discover; injectable for tests.
 //
-// Reading each file has a limit of readTimeout, because others can make it hang.
-// If there is no answer, what the file said last stays protected. If it has not
-// said anything yet, Protected.Missing names it.
+// Asking each of them has a limit of readTimeout, because others can make it hang.
+// If there is no answer, what it said last stays protected. If it has not said
+// anything yet, Protected.Missing names it. For the first two, which ask the
+// kernel, an error is the same as no answer.
 type Sources struct {
-	InterfaceAddrs func() ([]netip.Prefix, error)
-	RouteFiles     [2]string // default net/route and net/ipv6_route in package procfs
-	ResolvConf     string    // default /etc/resolv.conf
+	InterfaceAddrs func() ([]netip.Prefix, error) // default systemInterfaceAddrs
+	Gateways       func() ([]netip.Addr, error)   // default systemGateways; see maxGateways
+	ResolvConf     string                         // default /etc/resolv.conf
 	// ResolvedConf is where systemd-resolved lists the resolvers it asks; its
 	// /etc/resolv.conf names only itself. Default /run/systemd/resolve/resolv.conf.
 	// Its directory does not belong to root, so a symbolic link is not followed,
@@ -47,6 +45,9 @@ type Sources struct {
 func (src *Sources) fillDefaults() {
 	if src.InterfaceAddrs == nil {
 		src.InterfaceAddrs = systemInterfaceAddrs
+	}
+	if src.Gateways == nil {
+		src.Gateways = systemGateways
 	}
 	if src.ResolvConf == "" {
 		src.ResolvConf = "/etc/resolv.conf"
@@ -70,8 +71,8 @@ type Protected struct {
 	files *[numFiles]file // shared with the next Discover, which nobody reads meanwhile
 }
 
-// Missing returns the files that have not answered yet since the first Discover.
-// Then the set may lack addresses.
+// Missing returns the sources that have not answered yet since the first Discover,
+// or have more than Turret takes. Then the set may lack addresses.
 func (p *Protected) Missing() []string { return p.missing }
 
 // Incomplete returns p as if these files had not answered yet, for tests of what
@@ -82,23 +83,36 @@ func Incomplete(p *Protected, files ...string) *Protected {
 	return &q
 }
 
-// The files that Discover reads.
+// What Discover asks.
 const (
-	fileRoute4 = iota
-	fileRoute6
+	fileAddrs = iota // not a file, like the next one
+	fileGateways
 	fileResolv
 	fileResolved
 	fileWhitelist
 	numFiles
 )
 
-// readTimeout is how long Discover waits for each file.
+// readTimeout is how long Discover waits for each of them.
 const readTimeout = 2 * time.Second
 
-// file is one of the files, over all calls of Discover.
+// maxGateways is how many default gateways are protected. If there are more, the
+// ones that were protected before stay so, and Protected.Missing says that others
+// may be unknown. Link-local ones do not count: they are always protected, and
+// every machine on the link can announce itself as such a router.
+const maxGateways = 256
+
+var (
+	// errUnsure means that the answer cannot be used.
+	errUnsure = errors.New("no usable answer")
+	// errTooMany comes with the first part of an answer.
+	errTooMany = errors.New("too many addresses")
+)
+
+// file is one of the sources, over all calls of Discover.
 type file struct {
 	call   *bounded.Call
-	known  bool           // it has answered once
+	known  bool           // it has answered once, and the last answer was complete
 	last   []netip.Prefix // what it said then
 	silent bool           // it did not answer the last time, which was logged
 }
@@ -106,28 +120,30 @@ type file struct {
 func newFiles() *[numFiles]file {
 	var fs [numFiles]file
 	for i := range fs {
-		fs[i].call = bounded.New("read a file with protected addresses", readTimeout)
+		fs[i].call = bounded.New("read protected addresses", readTimeout)
 	}
 	return &fs
 }
 
 // read returns what parse makes of the file, or what it was the last time if there
-// is no answer in time.
-func (f *file) read(path string, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
+// is no usable answer in time.
+func (f *file) read(name string, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
-	if errors.Is(err, bounded.ErrNoAnswer) {
-		if !f.silent {
-			log.Error("reading a file with protected addresses failed; trying again", "file", path, "err", err, "known", f.known, "last", len(f.last))
-		}
-		f.silent = true
-		return f.last, nil
-	}
-	f.silent = false
-	if err != nil {
+	switch {
+	case err == nil:
+		f.known, f.silent, f.last = true, false, ps
+		return ps, nil
+	case errors.Is(err, errTooMany):
+		f.known, f.last = false, ps
+	case !errors.Is(err, bounded.ErrNoAnswer) && !errors.Is(err, errUnsure):
+		f.silent = false
 		return nil, err
 	}
-	f.known, f.last = true, ps
-	return ps, nil
+	if !f.silent {
+		log.Error("reading protected addresses failed; trying again", "from", name, "err", err, "known", f.known, "last", len(f.last))
+	}
+	f.silent = true
+	return f.last, nil
 }
 
 // Discover collects every self-preservation range for cfg.
@@ -143,34 +159,25 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	ps := []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("::1/128"),
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("fe80::/10"),
-	}
-
-	addrs, err := src.InterfaceAddrs()
-	if err != nil {
-		return nil, fmt.Errorf("interface addresses: %w", err)
-	}
-	for _, p := range addrs {
-		a := p.Addr().Unmap().WithZone("")
-		ps = append(ps, netip.PrefixFrom(a, a.BitLen()))
+		linkLocal4,
+		linkLocal6,
 	}
 
 	var missing []string
-	read := func(i int, path, def string, parse func(string) ([]netip.Prefix, error)) error {
-		name := cmp.Or(path, def)
-		more, err := files[i].read(name, src.Log, func() ([]netip.Prefix, error) { return parse(path) })
+	read := func(i int, name string, parse func(string) ([]netip.Prefix, error)) error {
+		more, err := files[i].read(name, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
 		if err == nil && !files[i].known {
 			missing = append(missing, name)
 		}
 		ps = append(ps, more...)
 		return err
 	}
+	before := files[fileGateways].last
 	if err := errors.Join(
-		read(fileRoute4, src.RouteFiles[0], "/proc/net/route", singles(parseRoute4)),
-		read(fileRoute6, src.RouteFiles[1], "/proc/net/ipv6_route", singles(parseRoute6)),
-		read(fileResolv, src.ResolvConf, "", singles(parseResolv)),
-		read(fileWhitelist, cfg.WhitelistFile, "", parseWhitelist),
+		read(fileAddrs, "the interface addresses of the kernel", func(string) ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) }),
+		read(fileGateways, "the routes of the kernel", func(string) ([]netip.Prefix, error) { return gateways(src.Gateways, before) }),
+		read(fileResolv, src.ResolvConf, singles(parseResolv)),
+		read(fileWhitelist, cfg.WhitelistFile, parseWhitelist),
 	); err != nil {
 		return nil, err
 	}
@@ -201,6 +208,55 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	ps = append(ps, wgn)
 
 	return &Protected{prefixes: dedupe(ps), missing: missing, resolved: resolved, resolvedErr: resolvedErr, files: files}, nil
+}
+
+var linkLocal4, linkLocal6 = netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("fe80::/10")
+
+// hostAddrs returns the addresses of the interfaces, without their networks.
+func hostAddrs(ask func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
+	ps, err := ask()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUnsure, err)
+	}
+	as := make([]netip.Addr, 0, len(ps))
+	for _, p := range ps {
+		as = append(as, p.Addr())
+	}
+	return appendAddrs(nil, as), nil
+}
+
+// gateways returns at most maxGateways default gateways that are not link-local,
+// the ones in before first.
+func gateways(ask func() ([]netip.Addr, error), before []netip.Prefix) ([]netip.Prefix, error) {
+	as, err := ask()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUnsure, err)
+	}
+	ps := slices.DeleteFunc(dedupe(appendAddrs(nil, as)), func(p netip.Prefix) bool {
+		return linkLocal4.Overlaps(p) || linkLocal6.Overlaps(p)
+	})
+	if n := len(ps); n > maxGateways {
+		return atMost(maxGateways, ps, before), fmt.Errorf("%w: %d default gateways, only %d are protected", errTooMany, n, maxGateways)
+	}
+	return ps, nil
+}
+
+// atMost returns n of all, which has more. The ones in before come first.
+func atMost[T comparable](n int, all, before []T) []T {
+	known := map[T]bool{}
+	for _, v := range before {
+		known[v] = true
+	}
+	slices.SortStableFunc(all, func(a, b T) int {
+		switch {
+		case known[a] == known[b]:
+			return 0
+		case known[a]:
+			return -1
+		}
+		return 1
+	})
+	return all[:n:n]
 }
 
 // singles makes a parser of addresses one of prefixes.
@@ -356,22 +412,6 @@ func dedupe(ps []netip.Prefix) []netip.Prefix {
 	return out
 }
 
-func systemInterfaceAddrs() ([]netip.Prefix, error) {
-	as, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]netip.Prefix, 0, len(as))
-	for _, a := range as {
-		p, err := netip.ParsePrefix(a.String())
-		if err != nil {
-			return nil, fmt.Errorf("interface address %q: %w", a.String(), err)
-		}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
 // openRegular opens a file for reading; a missing one yields nil. Anything but a
 // regular file is refused, and opening it does not block: a FIFO would hang the
 // caller, and not every directory read here belongs to root.
@@ -394,23 +434,9 @@ func openRegular(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-// readRoutes returns the lines of path, or of name in package procfs if path is
-// empty. In a network namespace without IPv6 one of them is missing.
-func readRoutes(path, name string) ([]string, error) {
-	if path != "" {
-		return readLines(path)
-	}
-	f, err := procfs.Open(name, os.O_RDONLY)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	return linesOf(f, err)
-}
-
 // readLines returns the file's lines; a missing file yields none.
-func readLines(path string) ([]string, error) { return linesOf(openRegular(path, 0)) }
-
-func linesOf(f *os.File, err error) ([]string, error) {
+func readLines(path string) ([]string, error) {
+	f, err := openRegular(path, 0)
 	if f == nil {
 		return nil, err
 	}
@@ -424,59 +450,6 @@ func linesOf(f *os.File, err error) ([]string, error) {
 		return nil, fmt.Errorf("read %s: %w", f.Name(), err)
 	}
 	return lines, nil
-}
-
-// parseRoute4 extracts default gateways from /proc/net/route. The gateway is
-// a host-order hex word, decoded as little-endian (amd64/arm64 hosts only);
-// only the main routing table is visible there.
-func parseRoute4(path string) ([]netip.Addr, error) {
-	lines, err := readRoutes(path, "net/route")
-	if err != nil {
-		return nil, err
-	}
-	gws := make([]netip.Addr, 0, 2)
-	for _, l := range lines {
-		f := strings.Fields(l)
-		if len(f) < 3 || f[1] != "00000000" {
-			continue
-		}
-		g, err := strconv.ParseUint(f[2], 16, 32)
-		if err != nil || g == 0 {
-			continue
-		}
-		gws = append(gws, netip.AddrFrom4([4]byte{byte(g), byte(g >> 8), byte(g >> 16), byte(g >> 24)}))
-	}
-	return gws, nil
-}
-
-// parseRoute6 extracts default next hops from /proc/net/ipv6_route.
-func parseRoute6(path string) ([]netip.Addr, error) {
-	lines, err := readRoutes(path, "net/ipv6_route")
-	if err != nil {
-		return nil, err
-	}
-	const zero32 = "00000000000000000000000000000000"
-	gws := make([]netip.Addr, 0, 2)
-	for _, l := range lines {
-		f := strings.Fields(l)
-		if len(f) < 5 || f[0] != zero32 || f[1] != "00" || f[4] == zero32 || len(f[4]) != 32 {
-			continue
-		}
-		var b [16]byte
-		ok := true
-		for i := range b {
-			v, err := strconv.ParseUint(f[4][2*i:2*i+2], 16, 8)
-			if err != nil {
-				ok = false
-				break
-			}
-			b[i] = byte(v)
-		}
-		if ok {
-			gws = append(gws, netip.AddrFrom16(b))
-		}
-	}
-	return gws, nil
 }
 
 // parseResolv extracts nameserver addresses.
