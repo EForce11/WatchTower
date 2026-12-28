@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+
+	"github.com/EForce11/WatchTower/internal/turret/config"
 )
 
 func withHooks(t *testing.T, h Hooks) {
@@ -222,4 +224,37 @@ func TestVerifyLooksTwice(t *testing.T) {
 	if err := fw.Verify(); err != nil || opened != 2 {
 		t.Fatalf("after %d looks: %v", opened, err)
 	}
+}
+
+// The unspecified addresses are protected, and they are where an address space
+// begins, which interval sets treat in a special way.
+func TestAllowUnspecifiedAddresses(t *testing.T) {
+	allow := []netip.Prefix{mp("0.0.0.0/32"), mp("::/128"), mp("192.0.2.1/32"), mp("2001:db8::1/128")}
+	check := func() {
+		t.Helper()
+		for name, want := range map[string][]string{"allow4": {"0.0.0.0", "192.0.2.1"}, "allow6": {"::", "2001:db8::1"}} {
+			got, err := ReadSet(name)
+			if err != nil || len(got) != len(want) {
+				t.Fatalf("%s = %v, %v, want %v", name, got, err, want)
+			}
+			for i, a := range want {
+				if got[i].lo != netip.MustParseAddr(a) || got[i].hi != got[i].lo.Next() {
+					t.Fatalf("%s = %v, want %v", name, got, want)
+				}
+			}
+		}
+	}
+	fw := ensured(t)
+	if err := fw.SetAllow(allow); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := newFWWith(t, lowPolicy(config.FloodEnforce)).Ensure(); err != nil { // carries them over
+		t.Fatal(err)
+	}
+	check()
+	if err := fw.Reinstall(allow, nil); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
