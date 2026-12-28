@@ -1217,7 +1217,17 @@ func TestIOCBundleThatHangs(t *testing.T) {
 	<-sets
 
 	write("a")
-	e.expect(e.auto("k0", kill, "pid:4242", 0), okRes) // the id was not used up
+	// The released read gives its place back only after IOC has returned; a kill
+	// before that gets no answer. The id is not used up by it.
+	req := e.auto("k0", kill, "pid:4242", 0)
+	for end := time.Now().Add(10 * time.Second); strings.Contains(e.eng.Handle(req).GetDetail(), "no answer"); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the released read did not give its place back")
+		}
+	}
+	if used == nil {
+		t.Fatal("no kill after the read")
+	}
 	first := <-sets
 	if used != first {
 		t.Fatal("another set")
