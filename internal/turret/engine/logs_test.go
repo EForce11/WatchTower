@@ -164,8 +164,8 @@ func TestExpiredCommandsDoNotHideReplays(t *testing.T) {
 	}
 }
 
-// While the file system hangs every KILL_TEMP_MALWARE is told so at once, also
-// one that was processed before.
+// While the file system hangs, a KILL_TEMP_MALWARE that nothing records can come
+// again and again.
 func TestHangingIOCBundleDoesNotFloodTheLog(t *testing.T) {
 	e := newEnv(t)
 	var logs testenv.LogBuffer
@@ -184,15 +184,22 @@ func TestHangingIOCBundleDoesNotFloodTheLog(t *testing.T) {
 		}
 		return &ioc.Set{}, nil
 	}
+	temp := e.deps.KillTemp
+	e.deps.KillTemp = func(pid int, s *ioc.Set, begin func() error) (string, string, error) {
+		if hangs.Load() {
+			return "", "", proc.ErrBusy // so that the command can be sent again
+		}
+		return temp(pid, s, begin)
+	}
 	e.start()
+	e.expect(e.auto("first", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0), okRes)
 	cmd := e.auto("temp", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0)
-	e.expect(cmd, okRes)
 	hangs.Store(true)
 	if err := os.WriteFile(bundle, []byte("22"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for range 100 {
-		e.expect(cmd, replayRef)
+		e.expect(cmd, failedRes)
 	}
 	if got := strings.Count(logs.String(), "using the IOC bundle as it was last read"); got != 1 {
 		t.Errorf("%d entries about the IOC bundle", got)
@@ -233,4 +240,35 @@ func TestReplayIsNotRefusedForWhatChangedSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.expect(ban, replayRef)
+}
+
+// A replay costs neither a look at the IOC bundle nor a place for a kill.
+func TestReplayedKillIsAnsweredFirst(t *testing.T) {
+	e := newEnv(t)
+	bundles, places := 0, 0
+	kill, temp := e.deps.Kill, e.deps.KillTemp
+	e.deps.IOC = func() (*ioc.Set, error) { bundles++; return &ioc.Set{}, nil }
+	e.deps.Kill = func(pid int, exe string, start uint64, begin func() error) error {
+		places++
+		return kill(pid, exe, start, begin)
+	}
+	e.deps.KillTemp = func(pid int, s *ioc.Set, begin func() error) (string, string, error) {
+		places++
+		return temp(pid, s, begin)
+	}
+	e.start()
+	for _, req := range []*synapsev1.TurretRequest{
+		e.auto("t", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:888", 0),
+		e.admin("p", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0),
+	} {
+		bundles, places = 0, 0
+		e.expect(req, okRes)
+		before := bundles
+		if r := e.expect(req, replayRef); r.GetDetail() != "command already processed" {
+			t.Errorf("detail = %q", r.GetDetail())
+		}
+		if bundles != before || places != 1 {
+			t.Errorf("%s: %d looks at the bundle and %d places for a replay", req.GetSigned().GetKeyId(), bundles-before, places-1)
+		}
+	}
 }
