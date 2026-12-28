@@ -729,6 +729,25 @@ func runInBackground(ctx context.Context, jobs ...func(context.Context)) (stop f
 	}
 }
 
+// withLastWords returns the jobs, but one that panics, which ends the process,
+// writes the log first.
+func withLastWords(logs *logqueue.Queue, jobs []func(context.Context)) []func(context.Context) {
+	out := make([]func(context.Context), 0, len(jobs))
+	for _, job := range jobs {
+		out = append(out, func(ctx context.Context) {
+			returned := false
+			defer func() {
+				if !returned {
+					logs.Flush(logTimeout)
+				}
+			}()
+			job(ctx)
+			returned = true
+		})
+	}
+	return out
+}
+
 // closeTimeout is how long the shutdown waits for the background jobs and the
 // engine after the server has ended. Writing the largest ban sets on a slow
 // machine takes less. Together with the time that the server waits it is far
@@ -851,19 +870,7 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 	if w := newFloodWatcher(cfg, &caps, eng, log); w != nil {
 		jobs = append(jobs, func(ctx context.Context) { w.Run(ctx, floodPoll) })
 	}
-	for i, job := range jobs {
-		jobs[i] = func(ctx context.Context) {
-			returned := false
-			defer func() {
-				if !returned { // a panic, which ends the process
-					logs.Flush(logTimeout)
-				}
-			}()
-			job(ctx)
-			returned = true
-		}
-	}
-	stopJobs := runInBackground(ctx, jobs...)
+	stopJobs := runInBackground(ctx, withLastWords(logs, jobs)...)
 
 	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version, "flood_mode", cfg.FloodGuard.Mode)
 	serveErr := srv.Serve(ctx)

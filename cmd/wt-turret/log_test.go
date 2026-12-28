@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +16,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
+	"github.com/EForce11/WatchTower/internal/turret/logqueue"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
@@ -162,3 +165,24 @@ func TestLastWords(t *testing.T) {
 		})
 	}
 }
+
+// A background job that panics ends the process as well.
+func TestPanicOfAJobWritesTheLog(t *testing.T) {
+	var out testenv.LogBuffer
+	slow := make(chan struct{})
+	logs := logqueue.New(writerFunc(func(p []byte) (int, error) { <-slow; return out.Write(p) }))
+	defer logs.Close(logTimeout)
+	log := textLogger(logs)
+	jobs := withLastWords(logs, []func(context.Context){func(context.Context) { log.Error("last"); close(slow); panic("boom") }})
+	func() {
+		defer func() { _ = recover() }()
+		jobs[0](context.Background())
+	}()
+	if !strings.Contains(out.String(), "msg=last") {
+		t.Fatalf("log = %q", out.String())
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
