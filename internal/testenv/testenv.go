@@ -20,3 +20,14 @@ func Skip(t testing.TB, reason string) {
 	}
 	t.Skip(reason)
 }
+
+// KeyDir is t.TempDir for the public keys of Turret, which refuses keys in a
+// directory that others can write to. With a umask of 002 they can in t.TempDir.
+func KeyDir(t testing.TB) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // like /etc/watchtower
+		t.Fatal(err)
+	}
+	return dir
+}

@@ -10,8 +10,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // KeyClass is the trust class of a key.
@@ -62,8 +64,30 @@ func ParsePublicKeyPEM(b []byte) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
+// onlyOwnerWrites returns an error unless path, which is a key or its directory,
+// belongs to root or to this process's user and nobody else can write to it.
+// Whoever can do that can sign commands.
+func onlyOwnerWrites(path string, fi os.FileInfo) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
+		return fmt.Errorf("%s does not belong to root, so others could replace a key; check it, then: chown root %s", path, path)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s has mode %v, so others than root could replace a key; check it, then: chmod go-w %s", path, fi.Mode().Perm(), path)
+	}
+	return nil
+}
+
+func checkKeyDir(dir string) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	return onlyOwnerWrites(dir, fi)
+}
+
 func loadKeyFile(path string) (ed25519.PublicKey, error) {
-	b, err := os.ReadFile(path) //nolint:gosec // operator-configured key path
+	b, err := readKeyFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read key %s: %w", path, err)
 	}
@@ -74,20 +98,43 @@ func loadKeyFile(path string) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
+func readKeyFile(path string) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // operator-configured key path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := onlyOwnerWrites(path, fi); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
+
 // LoadKeyring loads the automation key file and every *.pub file in
-// adminDir (non-recursive). A missing adminDir yields no admin keys.
+// adminDir (non-recursive). A missing adminDir yields no admin keys. A key that
+// others can write, or put another one in place of, is an error.
 func LoadKeyring(automationPEM, adminDir string) (*Keyring, error) {
+	if err := checkKeyDir(filepath.Dir(automationPEM)); err != nil {
+		return nil, fmt.Errorf("directory of the automation key: %w", err)
+	}
 	pub, err := loadKeyFile(automationPEM)
 	if err != nil {
 		return nil, err
 	}
 	k := &Keyring{keys: map[string]entry{KeyID(pub): {pub: pub, class: KeyAutomation}}}
 
-	des, err := os.ReadDir(adminDir)
-	if err != nil {
+	if err := checkKeyDir(adminDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return k, nil
 		}
+		return nil, fmt.Errorf("directory of the admin keys: %w", err)
+	}
+	des, err := os.ReadDir(adminDir)
+	if err != nil {
 		return nil, fmt.Errorf("read admin key dir %s: %w", adminDir, err)
 	}
 	for _, de := range des {

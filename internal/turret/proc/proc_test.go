@@ -396,7 +396,7 @@ func hashOf(t *testing.T, path string) [32]byte {
 func iocSet(t *testing.T, hashes ...[32]byte) *ioc.Set {
 	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	der, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
 		t.Fatal(err)

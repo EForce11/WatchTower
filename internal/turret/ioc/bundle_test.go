@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/verify"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -38,7 +39,7 @@ func newFx(t *testing.T) *fx {
 	t.Helper()
 	ap, apriv, _ := ed25519.GenerateKey(rand.Reader)
 	dp, dpriv, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	autoPath := filepath.Join(dir, "automation.pub")
 	if err := os.WriteFile(autoPath, pemOf(t, ap), 0o600); err != nil {
 		t.Fatal(err)

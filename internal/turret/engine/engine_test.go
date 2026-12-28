@@ -113,7 +113,7 @@ func openMarker(t *testing.T, path string) *panicflag.Flag {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	e := &env{t: t, clk: newClock(), state: filepath.Join(dir, "state"), replayP: filepath.Join(dir, "replay.json"), marker: filepath.Join(dir, "panic-flush")}
 	var err error
 	e.autoPub, e.autoKey, _ = ed25519.GenerateKey(rand.Reader)

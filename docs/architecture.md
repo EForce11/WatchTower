@@ -1123,7 +1123,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO wt_grafana;
 | Administrator Approval Key(s) | Admin workstation (`~/.config/watchtower/admin.key`, passphrase-encrypted) or a passkey (Web Console, Phase 5) | T3 commands, `RELEASE_HOST`, `UNBAN` of permanent bans | Full response authority — protect accordingly |
 | Agent key | Agent, `/etc/watchtower/agent.key` (`0600 watchtower`) | mTLS client auth | Impersonate that one agent |
 
-Turret holds only public keys: `/etc/watchtower/automation.pub` and `/etc/watchtower/admin_keys.d/*.pub`, written by the installer (root-owned, `0644`). Adding an admin key to a host is a root operation on that host, not something Core can push.
+Turret holds only public keys: `/etc/watchtower/automation.pub` and `/etc/watchtower/admin_keys.d/*.pub`, written by the installer (root-owned, `0644`). Whoever can change one can sign commands. So Turret does not start if a key, its directory or `admin_keys.d` does not belong to root or can be written by others (group included), and names the file and the command that corrects it. It checks the file that a symbolic link leads to, but not the directory of that file. Adding an admin key to a host is a root operation on that host, not something Core can push.
 
 ### 5.2 Signed Commands (`proto/watchtower/synapse/v1/command.proto`)
 
