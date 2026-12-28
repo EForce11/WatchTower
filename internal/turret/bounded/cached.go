@@ -181,15 +181,15 @@ func follow(dir int, name string, fd int) (int, error) {
 	return -1, errUnclear
 }
 
-// AbsentFromTmpfs reports whether FindOnTmpfs proves that path is missing on a
-// tmpfs, which keeps every name in the cache of the kernel. If it cannot tell, it
-// says no.
+// AbsentFromTmpfs reports whether path is surely missing: because the kernel says
+// so, or because FindOnTmpfs proves it for a tmpfs, which keeps every name in the
+// cache of the kernel. If it cannot tell, it says no.
 func AbsentFromTmpfs(path string) bool {
 	fd, err := FindOnTmpfs(path, unix.O_NOFOLLOW)
 	if err == nil {
 		_ = unix.Close(fd)
 	}
-	return errors.Is(err, ErrNotCached)
+	return errors.Is(err, ErrNotCached) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
 }
 
 // isTmpfs reports whether dir is on a tmpfs, see FindOnTmpfs.
