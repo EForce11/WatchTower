@@ -526,7 +526,8 @@ func TestRefreshProtectedAppliesAfterAFailureAndARevert(t *testing.T) {
 	set := &flakySetter{ok: make(chan struct{}, 1)}
 	calls := 0
 	discover := func() (*safety.Protected, error) {
-		if calls++; calls == 1 {
+		calls++
+		if calls == 1 {
 			return next, nil
 		}
 		return old, nil
@@ -561,7 +562,8 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	set := &flakySetter{ok: make(chan struct{}, 1)}
 	calls := 0
 	discover := func() (*safety.Protected, error) {
-		if calls++; calls == 2 {
+		calls++
+		if calls == 2 {
 			return nil, errors.New("transient")
 		}
 		return next, nil
