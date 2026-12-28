@@ -858,6 +858,10 @@ func (e *Engine) netAction(c *cmd) outcome {
 	if e.closed.Load() { // the server does not wait for every handler
 		return failed("%v", errClosed)
 	}
+	// A command that was processed stays that, whatever would refuse it now.
+	if e.d.Replay.Seen(c.id) {
+		return replayed()
+	}
 	// UNBAN is allowed to touch protected ranges so stale bans can be lifted.
 	if c.action != synapsev1.Action_ACTION_UNBAN {
 		prot := e.prot.Load()
