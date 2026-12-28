@@ -91,6 +91,11 @@ func parseRecord(r BanRecord) (recKey, error) {
 	if k == nft.KindRateLimit && p.Bits() != p.Addr().BitLen() {
 		return recKey{}, fmt.Errorf("ratelimit record %q is not a single address", r.Prefix)
 	}
+	// Only a permanent ban has no expiry. Another one would be neither enforced
+	// nor ever removed, and no version has written one.
+	if k != nft.KindPerm && r.ExpiresAt == 0 {
+		return recKey{}, fmt.Errorf("%s record %q has no expiry", r.Kind, r.Prefix)
+	}
 	return recKey{p, k}, nil
 }
 

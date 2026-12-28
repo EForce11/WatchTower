@@ -600,7 +600,9 @@ func TestStateFileModeAndMerge(t *testing.T) {
 
 func TestCorruptStateFailsClosed(t *testing.T) {
 	e := newEnv(t)
-	for _, body := range []string{"{not json", "null", `[{"prefix":"bad","kind":"ban"}]`, `[{"prefix":"1.2.3.4/32","kind":"weird"}]`} {
+	for _, body := range []string{"{not json", "null", `[{"prefix":"bad","kind":"ban"}]`, `[{"prefix":"1.2.3.4/32","kind":"weird"}]`,
+		// Nothing enforces these, and nothing would ever remove them.
+		`[{"prefix":"203.0.113.0/24","kind":"ban"}]`, `[{"prefix":"203.0.113.9/32","kind":"ratelimit","expires_at":0}]`} {
 		if err := os.WriteFile(filepath.Join(e.state, stateFile), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
