@@ -329,3 +329,45 @@ func TestWatcherRunStopsBetweenEvents(t *testing.T) {
 		t.Fatalf("the skipped events are not logged:\n%s", logs.String())
 	}
 }
+
+// Listing very large offenders sets takes long, and doing it again at once would
+// keep a CPU core busy.
+func TestSlowPollsAreSpacedOut(t *testing.T) {
+	const took = 30 * time.Millisecond
+	var starts []time.Time
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	w := NewWatcher(func(context.Context) ([]nft.Offender, error) {
+		starts = append(starts, time.Now())
+		if len(starts) == 3 {
+			cancel()
+		}
+		time.Sleep(took)
+		return nil, nil
+	}, config.FloodAudit, nil, slog.New(slog.DiscardHandler), time.Now)
+	w.Run(ctx, time.Millisecond)
+	if len(starts) != 3 {
+		t.Fatalf("%d polls", len(starts))
+	}
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(starts[i-1]); gap < 10*took {
+			t.Errorf("poll %d came %s after the one before, which took %s", i, gap, took)
+		}
+	}
+}
+
+func TestPause(t *testing.T) {
+	for _, tc := range []struct{ took, want time.Duration }{
+		{time.Millisecond, time.Second},
+		{100 * time.Millisecond, time.Second},
+		{time.Second, 10 * time.Second},
+		{time.Minute, maxPause},
+	} {
+		if got := pause(time.Second, tc.took); got != tc.want {
+			t.Errorf("after %s: pause = %s, want %s", tc.took, got, tc.want)
+		}
+	}
+	if got := pause(2*maxPause, time.Minute); got != 2*maxPause {
+		t.Errorf("an interval above the maximum: pause = %s", got)
+	}
+}
