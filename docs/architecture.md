@@ -457,11 +457,12 @@ Behind Cloudflare Tunnel, a remote reverse proxy or a load balancer, the connect
 
 | Call | Limit | Result without an answer |
 |---|---|---|
-| Start: configuration, socket group, runtime directory with the marker, lock, keys, socket | 10 s each | Turret says which and exits (2 for the configuration, else 1). A firewall table that is there stays and goes on enforcing. Without the marker nobody knows whether `panic-flush` was used, so the firewall is not touched before it was read. |
+| Start: configuration, socket group, runtime directory with the marker, lock, capability checks (§3.4.6), keys, socket | 10 s each | Turret says which and exits (2 for the configuration, else 1). A firewall table that is there stays and goes on enforcing. Without the marker nobody knows whether `panic-flush` was used, so the firewall is not touched before it was read. |
 | Each file with protected addresses (§3.4.1) | 2 s | The addresses it gave last stay protected, and it is read again at the next refresh. |
 | The addresses of the interfaces, and the default gateways, from the kernel (§3.4.1) | 2 s each | The same. The files are read and applied all the same. |
 | IOC bundle | 2 s | The last verified one counts. If there is none, the kill is `FAILED` and its `command_id` is not used up. |
 | Marker in `panic-flush` | 2 s | The table is deleted, with a warning that a running Turret may restore it. |
+| Deleting the table in `panic-flush` | 30 s | An error. This waits for others only if `nf_tables` has to be loaded first, and then there is no table. |
 | Moving `bans.json` in `panic-flush --clear-state`, after the table is gone | 5 s | An error, which says that the file may still be moved later. |
 
 While Turret runs, it sees the marker in a file that it keeps open, and the check of the firewall table does not wait for anything in this table. `/proc` is read through an instance of procfs of its own that is mounted nowhere, so that nobody else can lock its directories (needs `CAP_SYS_ADMIN` and Linux ≥ 5.8, otherwise Turret uses `/proc`, and `doctor` says so, §3.4.6). What can still hang is in §9.
@@ -657,7 +658,7 @@ Turret checks what it can actually do itself, at startup and on demand. It does 
 
 `KILL_TEMP_MALWARE` opens the executable with `openat2` (Linux ≥ 5.6). Without it, Turret opens the path one component at a time with `O_NOFOLLOW` and compares the mount number after each step, which is as strict. Before Linux 5.12 it cannot restrict itself to the cache of names, so such a kill can hang (§9). So this is not a degraded mode, and `doctor` has no check for it.
 
-The result is logged at startup and printed by `wt-turret doctor`, which runs every check and exits `0` (full), `1` (degraded) or `2` (cannot run). If a Turret listens on the default socket while its table is missing or the `panic-flush` marker exists, `doctor` says so in an extra line; this does not change the exit code. From Phase 3 it is also reported to Core with the heartbeat. Turret never fails silently into a weaker mode: every degraded capability is named.
+The result is logged at startup and printed by `wt-turret doctor`, which runs every check and exits `0` (full), `1` (degraded) or `2` (cannot run). If the checks do not end within 10 seconds, `doctor` says so and exits with `2`, and `serve` ends with an error instead of going on in observe-only mode: no answer does not mean that the kernel cannot enforce. If a Turret listens on the default socket while its table is missing or the `panic-flush` marker exists, `doctor` says so in an extra line; this does not change the exit code. From Phase 3 it is also reported to Core with the heartbeat. Turret never fails silently into a weaker mode: every degraded capability is named.
 
 **Platform expectations for Turret** (kernel features, not distributions):
 - **Full support:** Linux ≥ 5.3 with nf_tables; before 5.8 `doctor` reports `private_procfs` as missing. That covers Debian 11+, Ubuntu 20.04+, RHEL/Rocky 9, current Fedora and Arch.

@@ -55,6 +55,7 @@ const (
 var (
 	startTimeout  = 10 * time.Second
 	markerTimeout = 2 * time.Second  // panic-flush must delete the table soon
+	flushTimeout  = 30 * time.Second // deleting the largest table takes far less
 	clearTimeout  = 5 * time.Second
 )
 
@@ -155,7 +156,11 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doctor: unexpected argument %q\n%s\n", args[0], usage)
 		return 2
 	}
-	caps := newProber().Run()
+	caps, err := checkCapabilities(bounded.NewShared("check what the kernel can do", startTimeout))
+	if err != nil {
+		fmt.Fprintf(stdout, "✖ %v\n", err)
+		return 2
+	}
 	for _, c := range caps.Checks() {
 		if c.OK() {
 			fmt.Fprintf(stdout, "✔ %s\n", c.Name)
@@ -185,6 +190,14 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 	default:
 		return 2
 	}
+}
+
+// checkCapabilities runs the checks. The first use of nf_tables after a boot can
+// load kernel modules, which waits for the lock of the network configuration
+// (docs/architecture.md §9). No answer is not the same as a kernel without it.
+func checkCapabilities(call *bounded.Call) (capability.Report, error) {
+	p := newProber()
+	return bounded.Do(call, func() (capability.Report, error) { return p.Run(), nil })
 }
 
 // daemonRunning reports whether a process in this network namespace, which is the
@@ -319,9 +332,10 @@ type movedState struct {
 func markAndFlush() (markErr, err error) {
 	path := panicMarker
 	call := bounded.NewShared("panic-flush marker", markerTimeout)
+	del, remove := bounded.NewShared("remove the firewall table", flushTimeout), flush
 	for range 3 {
 		_, markErr = bounded.Do(call, func() (struct{}, error) { return struct{}{}, panicflag.Set(path) })
-		if err = flush(); err != nil || markErr != nil {
+		if _, err = bounded.Do(del, func() (struct{}, error) { return struct{}{}, remove() }); err != nil || markErr != nil {
 			return markErr, err
 		}
 		ok, err := bounded.Do(call, func() (bool, error) { return panicflag.Present(path) })
@@ -713,7 +727,10 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 	if err := bounded.LimitFiles(); err != nil {
 		return err
 	}
-	caps := newProber().Run()
+	caps, err := checkCapabilities(bounded.New("check what the kernel can do", startTimeout))
+	if err != nil {
+		return err // a table from an earlier run goes on enforcing
+	}
 	applyCapabilities(cfg, &caps, log)
 	keys, err := bounded.Do(bounded.New("read the keys", startTimeout), func() (*verify.Keyring, error) {
 		return verify.LoadKeyring(cfg.AutomationKey, cfg.AdminKeysDir)
