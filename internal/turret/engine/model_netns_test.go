@@ -481,7 +481,7 @@ func (m *model) checkBlocker(p netip.Prefix, detail string) {
 	if _, err := fmt.Sscan(rest, &kind, &prefix); err != nil {
 		m.fail("cannot read %q: %v", detail, err)
 	}
-	k, err := parseRecord(BanRecord{Prefix: prefix, Kind: kind})
+	k, err := parseRecord(BanRecord{Prefix: prefix, Kind: kind, ExpiresAt: 1}) // for the key only
 	m.must(err)
 	if k.prefix.Bits() >= p.Bits() || !k.prefix.Contains(p.Addr()) {
 		m.fail("%s does not cover %s", k.prefix, p)
