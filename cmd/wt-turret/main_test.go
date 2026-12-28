@@ -593,6 +593,36 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	}
 }
 
+// The same while addresses are missing: until they are known, bans are refused.
+func TestRefreshProtectedRetriesSoonWhileAddressesAreMissing(t *testing.T) {
+	prev := protectedRetryMin
+	protectedRetryMin = 5 * time.Millisecond
+	t.Cleanup(func() { protectedRetryMin = prev })
+
+	next := protectedOf(t, "10.1.0.5/24")
+	set := &fakeSetter{done: make(chan struct{}, 1)}
+	calls := 0
+	discover := func() (*safety.Protected, error) {
+		calls++
+		if calls <= 2 {
+			return nil, errors.New("transient")
+		}
+		return next, nil
+	}
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		refreshProtected(stop, time.Hour, safety.Incomplete(next, "a file"), discover, set, discardLogger())
+		close(finished)
+	}()
+	defer func() { close(stop); <-finished }()
+	select {
+	case <-set.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not tried again soon")
+	}
+}
+
 func TestPanicFlushClearStateMovesBans(t *testing.T) {
 	stubFlush(t, func() error { return nil })
 	dir := t.TempDir()
