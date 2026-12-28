@@ -63,11 +63,27 @@ func OpenCached(dir int, path string, flags, resolve uint64) (int, error) {
 // flags can be O_NOFOLLOW. If the cache surely does not have it the error is
 // ErrNotCached, and if that cannot be told it is EAGAIN. Other errors, like
 // ENOENT, are certain. Kernels that do not know RESOLVE_CACHED return EINVAL.
-func Find(path string, flags uint64) (int, error) { return find(path, flags, func(int) {}) }
+//
+// The proof that the cache does not have a name reads /proc, which others can
+// lock where Turret has no procfs of its own: only for a thread that may hang.
+func Find(path string, flags uint64) (int, error) { return find(path, flags, keepsNames) }
 
-// find is Find, and calls missing with the directory in which the cache does not
-// have the next name.
-func find(path string, flags uint64, missing func(dir int)) (int, error) {
+// FindOnTmpfs is Find with a proof that works only on a tmpfs, like all of /run,
+// and reads nothing: elsewhere a missing name gives EAGAIN. It does not hang if
+// only root can mount file systems where path leads.
+//
+// The proof is fstatfs of the directory in which the name is missing, which asks
+// that file system. For a tmpfs the answer is in memory. Another one could wait
+// for its server, so path must not be one that others can mount on. Both paths
+// that Turret looks for lead through directories of root, but for the last one of
+// /run/systemd/resolve/resolv.conf, which belongs to systemd-resolve. Whoever has
+// that account could put a FUSE file system on it; it can make fstatfs wait only
+// if it lets root in (allow_other), which fuse.conf forbids users by default.
+func FindOnTmpfs(path string, flags uint64) (int, error) { return find(path, flags, isTmpfs) }
+
+// find is Find. keeps says whether the cache of a directory can be trusted to
+// keep its names.
+func find(path string, flags uint64, keeps func(dir int) bool) (int, error) {
 	dir, err := unix.Open("/", unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
@@ -78,10 +94,7 @@ func find(path string, flags uint64, missing func(dir int)) (int, error) {
 		if more {
 			last = 0
 		}
-		fd, err := findIn(dir, name, last)
-		if errors.Is(err, ErrNotCached) {
-			missing(dir)
-		}
+		fd, err := findIn(dir, name, last, keeps)
 		_ = unix.Close(dir)
 		if err != nil || !more {
 			return fd, err
@@ -107,7 +120,7 @@ const (
 // itself. If the cache had the name, each look that succeeds would be one for the
 // name with a chance of at least 1/2, however many fail and whenever they do. So
 // the chance that the first 64 are all for the directory is at most 2^-64.
-func findIn(dir int, name string, flags uint64) (int, error) {
+func findIn(dir int, name string, flags uint64, keeps func(dir int) bool) (int, error) {
 	fd, err := look(dir, name, unix.O_PATH|flags, 0)
 	if !errors.Is(err, unix.EAGAIN) {
 		return fd, err
@@ -134,7 +147,7 @@ func findIn(dir int, name string, flags uint64) (int, error) {
 		_ = unix.Close(fd)
 		found++
 		if found == enough {
-			if !keepsNames(dir) {
+			if !keeps(dir) {
 				return -1, errRevalidates
 			}
 			return -1, ErrNotCached
@@ -168,19 +181,21 @@ func follow(dir int, name string, fd int) (int, error) {
 	return -1, errUnclear
 }
 
-// AbsentFromTmpfs reports whether path is on a tmpfs, like all of /run, and
-// surely missing there: a tmpfs keeps every name in the cache of the kernel. It
-// does not hang. If it cannot tell, it says no.
+// AbsentFromTmpfs reports whether FindOnTmpfs proves that path is missing on a
+// tmpfs, which keeps every name in the cache of the kernel. If it cannot tell, it
+// says no.
 func AbsentFromTmpfs(path string) bool {
-	tmpfs := false
-	fd, err := find(path, unix.O_NOFOLLOW, func(dir int) {
-		var st unix.Statfs_t
-		tmpfs = unix.Fstatfs(dir, &st) == nil && st.Type == unix.TMPFS_MAGIC
-	})
+	fd, err := FindOnTmpfs(path, unix.O_NOFOLLOW)
 	if err == nil {
 		_ = unix.Close(fd)
 	}
-	return errors.Is(err, ErrNotCached) && tmpfs
+	return errors.Is(err, ErrNotCached)
+}
+
+// isTmpfs reports whether dir is on a tmpfs, see FindOnTmpfs.
+func isTmpfs(dir int) bool {
+	var st unix.Statfs_t
+	return unix.Fstatfs(dir, &st) == nil && st.Type == unix.TMPFS_MAGIC
 }
 
 // keepingNames are the file systems on which a look into the cache answers
