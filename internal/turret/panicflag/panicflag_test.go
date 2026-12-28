@@ -190,6 +190,23 @@ func TestFlagNoticesThatItsPathIsAnotherFile(t *testing.T) {
 	}
 }
 
+// The same if its directory is a file now.
+func TestFlagNoticesThatItsDirectoryIsAFile(t *testing.T) {
+	dir := t.TempDir()
+	run := filepath.Join(dir, "run")
+	f, err := Open(filepath.Join(run, "panic-flush"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := errors.Join(os.Link(filepath.Join(run, "panic-flush"), filepath.Join(dir, "other")), os.RemoveAll(run), os.WriteFile(run, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.Raised(); got || !errors.Is(err, ErrGone) {
+		t.Fatalf("Raised = %v, %v", got, err)
+	}
+}
+
 // Whatever sits at the path is replaced, never followed or written to.
 func TestSymlinkIsNotFollowed(t *testing.T) {
 	dir := t.TempDir()

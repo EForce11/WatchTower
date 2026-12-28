@@ -110,7 +110,7 @@ func (f *Flag) Raised() (bool, error) {
 func (f *Flag) moved(st *syscall.Stat_t) bool {
 	fd, err := bounded.FindOnTmpfs(f.path, unix.O_NOFOLLOW)
 	if err != nil {
-		return errors.Is(err, unix.ENOENT) || errors.Is(err, bounded.ErrNotCached)
+		return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, bounded.ErrNotCached)
 	}
 	defer unix.Close(fd)
 	var now unix.Stat_t
