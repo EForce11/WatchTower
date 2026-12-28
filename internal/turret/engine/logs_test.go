@@ -15,6 +15,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/turret/fewlogs"
 	"github.com/EForce11/WatchTower/internal/turret/ioc"
 	"github.com/EForce11/WatchTower/internal/turret/proc"
+	"github.com/EForce11/WatchTower/internal/turret/safety"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -213,4 +214,23 @@ func TestPanicsDoNotFloodTheLog(t *testing.T) {
 	if got := strings.Count(s, "turret handler panic"); got == 0 || got > fewlogs.Burst {
 		t.Errorf("%d entries about panics", got)
 	}
+}
+
+// What was carried out stays a replay, also when the same command would be
+// refused by what has happened since.
+func TestReplayIsNotRefusedForWhatChangedSince(t *testing.T) {
+	e := newEnv(t)
+	e.start()
+	ban := e.auto("ban", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.4", 60)
+	e.expect(ban, okRes)
+	e.expect(e.auto("other", synapsev1.Action_ACTION_BAN_TEMP, "203.0.113.5", 60), okRes)
+	unban := e.auto("unban", synapsev1.Action_ACTION_UNBAN, "203.0.113.5", 0)
+	e.expect(unban, okRes)
+	e.expect(e.admin("perm", synapsev1.Action_ACTION_BAN_PERM, "203.0.113.5", 0), okRes)
+	e.expect(unban, replayRef)
+
+	if err := e.eng.SetProtected(safety.Incomplete(e.deps.Protected, "whitelist")); err != nil {
+		t.Fatal(err)
+	}
+	e.expect(ban, replayRef)
 }
