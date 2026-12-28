@@ -87,7 +87,7 @@ func testProtected(t *testing.T, cfg *config.Config) *safety.Protected {
 		InterfaceAddrs: func() ([]netip.Prefix, error) {
 			return []netip.Prefix{netip.MustParsePrefix("192.168.1.23/24")}, nil
 		},
-		RouteFiles: [2]string{"/nonexistent/route", "/nonexistent/ipv6_route"},
+		Gateways:   func() ([]netip.Addr, error) { return nil, nil },
 		ResolvConf: "/nonexistent/resolv.conf", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {

@@ -3,8 +3,8 @@
 // Whoever can open a directory for reading can keep its lock for as long as they
 // want, with memory that never answers. Whoever changes that directory, or looks
 // for a name in it that the kernel does not have in its cache, then hangs, and
-// nothing ends that call from outside, on many kernels not even SIGKILL
-// (docs/architecture.md §3.4).
+// nothing ends that call from outside, on many kernels not even SIGKILL. The same
+// goes for the lock of the network configuration (docs/architecture.md §3.4).
 package bounded
 
 import (
@@ -16,9 +16,9 @@ import (
 
 // ErrNoAnswer means that a call did not return in time, or that an earlier one
 // for the same purpose still hangs. It may still have its effect later.
-var ErrNoAnswer = errors.New("no answer from the file system in time; another process may keep a directory locked")
+var ErrNoAnswer = errors.New("no answer from the kernel in time; another process may keep a directory or the network configuration locked")
 
-// Call is one purpose of file system calls. At most one runs at a time, so those
+// Call is one purpose of system calls. At most one runs at a time, so those
 // that hang do not pile up.
 type Call struct {
 	name   string

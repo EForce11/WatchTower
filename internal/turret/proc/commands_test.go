@@ -115,7 +115,7 @@ func newTurret(t *testing.T, allowed []int, malware ...[32]byte) *turret {
 	}
 	prot, err := safety.Discover(cfg, safety.Sources{
 		InterfaceAddrs: func() ([]netip.Prefix, error) { return nil, nil },
-		RouteFiles:     [2]string{"/nonexistent", "/nonexistent"}, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
+		Gateways:       func() ([]netip.Addr, error) { return nil, nil }, ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
 	})
 	if err != nil {
 		t.Fatal(err)

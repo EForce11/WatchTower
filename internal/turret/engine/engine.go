@@ -869,7 +869,7 @@ func (e *Engine) netAction(c *cmd) outcome {
 			return refused("target %s overlaps protected range %s", prefix, hit)
 		}
 		if missing := prot.Missing(); len(missing) > 0 {
-			return refused("not all protected addresses are known yet, so %s may be one of them: no answer from %s", prefix, strings.Join(missing, ", "))
+			return refused("not all protected addresses are known yet, so %s may be one of them: no complete answer from %s", prefix, strings.Join(missing, ", "))
 		}
 	}
 	if c.action == synapsev1.Action_ACTION_UNBAN {
