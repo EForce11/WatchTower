@@ -415,10 +415,8 @@ func TestOpenBeneathLoadsPermissions(t *testing.T) {
 	}
 	t.Cleanup(func() { faccessat = unix.Faccessat })
 	withOpenat2(t, func(dirfd int, path string, how *unix.OpenHow) (int, error) {
-		for i, c := range path {
-			if c == '/' && !loaded[path[:i]] {
-				return -1, unix.EAGAIN
-			}
+		if !loaded[name(dirfd)] { // no name is found in it before
+			return -1, unix.EAGAIN
 		}
 		return unix.Openat2(dirfd, path, how)
 	})
