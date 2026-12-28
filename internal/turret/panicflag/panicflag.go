@@ -105,8 +105,8 @@ func (f *Flag) Raised() (bool, error) {
 
 // moved reports whether the path surely does not lead to the open file st any
 // more, which can still have another name. If the cache does not tell, on Linux
-// before 5.12 or if the path is not on a tmpfs for example, it says no: a wrong yes would end enforcement until the
-// next start.
+// before 5.12 or if the path is not on a tmpfs for example, it says no: a wrong yes
+// would end enforcement until the next start.
 func (f *Flag) moved(st *syscall.Stat_t) bool {
 	fd, err := bounded.FindOnTmpfs(f.path, unix.O_NOFOLLOW)
 	if err != nil {
