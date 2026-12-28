@@ -36,6 +36,7 @@ const (
 type Hooks struct {
 	Open     func()       // before every connection
 	Fault    func() Fault // for the next transaction, except the one of Flush
+	Handle   func() error // the answer to a look at the table's handle, if not nil
 	Limit    int          // bytes of bans and rate limits per transaction; 0: what the socket accepts
 	NoTimers bool         // the expiry timer never fires, see Expire
 }
@@ -57,6 +58,15 @@ func openConn() (*nftables.Conn, error) {
 		h.Open()
 	}
 	return dialKernel()
+}
+
+func currentHandle() (uint64, error) {
+	if h := currentHooks(); h.Handle != nil {
+		if err := h.Handle(); err != nil {
+			return 0, err
+		}
+	}
+	return tableHandle()
 }
 
 func sendLimit() (int, error) {

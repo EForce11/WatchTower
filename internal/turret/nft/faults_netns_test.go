@@ -95,6 +95,21 @@ func TestReinstallThatFindsAnotherTable(t *testing.T) {
 	}
 }
 
+// Whether the table is ours or a copy of it cannot be told without its handle.
+func TestVerifyWithoutHandle(t *testing.T) {
+	fw := ensured(t)
+	boom := errors.New("boom")
+	withHooks(t, Hooks{Handle: func() error { return boom }})
+	if err := fw.Verify(); !errors.Is(err, boom) || errors.Is(err, ErrTableChanged) || errors.Is(err, ErrNoTable) {
+		t.Fatalf("err = %v, want what went wrong", err)
+	}
+	// What can be told is still told, so that the table is restored.
+	damages["rules flushed"].do(t)
+	if err := fw.Verify(); !errors.Is(err, ErrTableChanged) {
+		t.Fatalf("err = %v, want ErrTableChanged", err)
+	}
+}
+
 // A refused reinstall changes nothing, and that includes what is known.
 func TestRefusedReinstallKeepsRecords(t *testing.T) {
 	for name, faults := range map[string][]Fault{
