@@ -173,7 +173,7 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 			if !daemonRunning() {
 				return "", nil
 			}
-			return disabledNote(), nil
+			return disabledNote()
 		})
 		switch {
 		case err != nil:
@@ -218,21 +218,25 @@ func daemonRunning() bool {
 
 // disabledNote says why a running daemon enforces nothing, or returns "". The
 // exit code of doctor is only about what the host supports.
-func disabledNote() string {
+func disabledNote() (string, error) {
 	exists, err := tableExists()
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	flushed, _ := panicflag.Present(panicMarker)
+	flushed, err := panicflag.Present(panicMarker)
 	switch {
+	case !exists && err != nil:
+		return fmt.Sprintf("its firewall table is missing, so nothing is enforced; whether because of panic-flush is unknown: %v", err), nil
+	case err != nil:
+		return "", err
 	case !exists && flushed:
-		return "enforcement is off because of panic-flush until it is restarted"
+		return "enforcement is off because of panic-flush until it is restarted", nil
 	case !exists:
-		return "its firewall table is missing, so nothing is enforced; it restores the table within a minute, or its log says why not"
+		return "its firewall table is missing, so nothing is enforced; it restores the table within a minute, or its log says why not", nil
 	case flushed:
-		return "panic-flush did not remove its firewall table, or was started right now; the daemon does not restore the table if it disappears"
+		return "panic-flush did not remove its firewall table, or was started right now; the daemon does not restore the table if it disappears", nil
 	}
-	return ""
+	return "", nil
 }
 
 // defaultStateDir matches the config default; panic-flush loads no config.

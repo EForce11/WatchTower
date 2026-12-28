@@ -101,6 +101,7 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 		name                   string
 		running, table, marker bool
 		err                    error
+		foreign                bool   // something else is at the place of the marker
 		want                   string // in the extra line, "" for none
 	}{
 		{name: "no daemon"},
@@ -110,12 +111,19 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 		{name: "panic-flushed", running: true, marker: true, want: "because of panic-flush"},
 		{name: "marker beside a table", running: true, table: true, marker: true, want: "panic-flush"},
 		{name: "cannot look", running: true, err: errors.New("no permission")},
+		{name: "cannot read the marker", running: true, table: true, foreign: true, want: "is unknown: panic-flush marker"},
+		{name: "table missing, cannot read the marker", running: true, foreign: true, want: "its firewall table is missing"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stubMarker(t)
 			tableExists = func() (bool, error) { return tt.table, tt.err }
 			if tt.marker {
 				if err := panicflag.Set(panicMarker); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.foreign {
+				if err := os.MkdirAll(panicMarker, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
