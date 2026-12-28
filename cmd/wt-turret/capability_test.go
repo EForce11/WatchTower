@@ -496,6 +496,9 @@ func writeServeConfig(t *testing.T, dir string) (cfgPath, sock string, key ed255
 		t.Fatal(err)
 	}
 	keyPath := filepath.Join(dir, "automation.pub")
+	if err := os.Chmod(dir, 0o755); err != nil { // see testenv.KeyDir
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}

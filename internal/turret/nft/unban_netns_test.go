@@ -26,6 +26,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
@@ -117,7 +118,7 @@ func writeKey(t *testing.T, path string) ed25519.PrivateKey {
 // newAdmin prepares an engine without a bans.json; start starts it.
 func newAdmin(t *testing.T) *admin {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	keyDir := filepath.Join(dir, "admin")
 	if err := os.Mkdir(keyDir, 0o700); err != nil {
 		t.Fatal(err)

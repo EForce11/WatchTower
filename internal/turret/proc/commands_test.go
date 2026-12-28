@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/config"
 	"github.com/EForce11/WatchTower/internal/turret/engine"
@@ -78,7 +79,7 @@ func sign(key ed25519.PrivateKey, payload []byte) (sig []byte, keyID string) {
 // malware. Its server does not run yet.
 func newTurret(t *testing.T, allowed []int, malware ...[32]byte) *turret {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	admins := filepath.Join(dir, "admin")
 	if err := os.Mkdir(admins, 0o700); err != nil {

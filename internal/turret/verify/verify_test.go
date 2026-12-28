@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
-	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
+	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 var t0 = time.Unix(1_800_000_000, 0)
@@ -40,7 +42,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	ap, apriv, _ := ed25519.GenerateKey(rand.Reader)
 	dp, dpriv, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	autoPath := filepath.Join(dir, "automation.pub")
 	if err := os.WriteFile(autoPath, pemOf(t, ap), 0o600); err != nil {
 		t.Fatal(err)
@@ -223,7 +225,7 @@ func TestVerifyDetached(t *testing.T) {
 
 func TestLoadKeyring(t *testing.T) {
 	ap, _, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t)
 	autoPath := filepath.Join(dir, "a.pub")
 	if err := os.WriteFile(autoPath, pemOf(t, ap), 0o600); err != nil {
 		t.Fatal(err)
@@ -235,7 +237,7 @@ func TestLoadKeyring(t *testing.T) {
 		}
 	})
 	t.Run("same key in both classes", func(t *testing.T) {
-		ad := t.TempDir()
+		ad := testenv.KeyDir(t)
 		if err := os.WriteFile(filepath.Join(ad, "dup.pub"), pemOf(t, ap), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +246,7 @@ func TestLoadKeyring(t *testing.T) {
 		}
 	})
 	t.Run("malformed admin key names file", func(t *testing.T) {
-		ad := t.TempDir()
+		ad := testenv.KeyDir(t)
 		if err := os.WriteFile(filepath.Join(ad, "broken.pub"), []byte("junk"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -258,6 +260,55 @@ func TestLoadKeyring(t *testing.T) {
 			t.Fatal("expected error")
 		}
 	})
+}
+
+// Whoever can change a key, or put another one in its place, can sign commands.
+func TestKeysThatOthersCanWrite(t *testing.T) {
+	ap, _, _ := ed25519.GenerateKey(rand.Reader)
+	dp, _, _ := ed25519.GenerateKey(rand.Reader)
+	for name, tc := range map[string]struct {
+		path string // below the directory of the test
+		mode os.FileMode
+		ok   bool
+	}{
+		"as in the README":          {"", 0o710, true},
+		"automation key, group":     {"automation.pub", 0o664, false},
+		"automation key, others":    {"automation.pub", 0o646, false},
+		"automation key, readable":  {"automation.pub", 0o644, true},
+		"directory, group":          {"", 0o770, false},
+		"directory, others":         {"", 0o1777, false},
+		"admin key, group":          {"admin/alice.pub", 0o664, false},
+		"admin key, readable":       {"admin/alice.pub", 0o644, true},
+		"admin directory, group":    {"admin", 0o775, false},
+		"admin directory, readable": {"admin", 0o755, true},
+		"not a key":                 {"admin/README.txt", 0o666, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			admin := filepath.Join(dir, "admin")
+			if err := errors.Join(os.Chmod(dir, 0o700), os.Mkdir(admin, 0o700),
+				os.WriteFile(filepath.Join(dir, "automation.pub"), pemOf(t, ap), 0o600),
+				os.WriteFile(filepath.Join(admin, "alice.pub"), pemOf(t, dp), 0o600),
+				os.WriteFile(filepath.Join(admin, "README.txt"), nil, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, tc.path)
+			mode := tc.mode.Perm()
+			if tc.mode&0o1000 != 0 {
+				mode |= os.ModeSticky
+			}
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadKeyring(filepath.Join(dir, "automation.pub"), admin)
+			if tc.ok != (err == nil) {
+				t.Fatalf("err = %v, want one: %v", err, !tc.ok)
+			}
+			if err != nil && !strings.Contains(err.Error(), "chmod go-w "+path) {
+				t.Errorf("%q does not say how to correct it", err)
+			}
+		})
+	}
 }
 
 func TestParsePublicKeyPEM(t *testing.T) {

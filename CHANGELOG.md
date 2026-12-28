@@ -15,6 +15,8 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 **Upgrading:** stop `wt-sentry` before you restart Turret. v0.4.0 let the group `watchtower` read `/run/watchtower`, and a process that opened the directory then can keep the new Turret from starting (`docs/architecture.md` §9). Also set `/etc/watchtower` to `0710 root:watchtower` and create the whitelist file there, even an empty one; otherwise a local user can make Turret refuse new bans after a start.
 
+**Upgrading:** `wt-turret serve` no longer starts if others than root can write to a public key, to its directory or to `admin_keys.d`. A file with mode `0664`, which a `umask` of `002` gives, is enough for that. A firewall table that is there goes on enforcing. The error names the file; make sure that the key is yours, then correct it: `chown root` and `chmod go-w`, for example `sudo chmod go-w /etc/watchtower/automation.pub`.
+
 **Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know.
 
 ### Added
@@ -36,6 +38,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 - `wt-turret serve` refuses an argument that it does not take, with exit code 2. Before, `serve /path/to/turret.yaml` without `--config` started with the default configuration
 - Expired bans are removed together, at most once per second, so a ban can last up to a second longer than requested
 - `wt-turret` leaves its socket file in place when it ends; the next start replaces it
+- Turret refuses public keys that others than root can change or replace
 - Turret sets the mode of its state directory to `0700`. It does not start if others can read the directory and it holds files but no `turret.lock`
 - `wt-turret panic-flush` leaves the marker `/run/watchtower/panic-flush`, so that a running daemon does not restore the table. Enforcement is off until the daemon is restarted. This also works while the daemon is starting, from the moment its process exists. A daemon that a script starts after `panic-flush` has ended enforces again. With `--clear-state` it warns if the daemon is still running
 - Architecture v3.4: covers homelabs, agentless (IoT) devices and small cloud setups; adds services behind a proxy, per-group enforcement, installation and connectivity, event spool, and backup. The roadmap is reordered, with a first usable release at v0.7.0
