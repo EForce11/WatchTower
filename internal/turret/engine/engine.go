@@ -382,12 +382,16 @@ func (e *Engine) syncAgain() {
 	if e.closed.Load() || e.syncErr == "" {
 		return
 	}
-	if e.unsaved {
-		if err := e.save(); err != nil {
-			e.d.Log.Error("persist ban state", "err", err)
-		}
-	}
+	e.saveAgain()
 	_ = e.sync() // logged there
+}
+
+// saveAgain saves the bans if that failed the last time; e.mu is held. Whoever
+// failed first has logged it.
+func (e *Engine) saveAgain() {
+	if e.unsaved && !e.closed.Load() { // after Close the file can belong to the next daemon
+		_ = e.save()
+	}
 }
 
 // importKernel records and saves the bans and rate limits Ensure found in the
@@ -612,9 +616,13 @@ func (e *Engine) Close() error {
 }
 
 // save persists the store (pruning expired records); e.mu is held. Every
-// save writes the full state, so a failed one is repaired by the next.
+// save writes the full state, so a failed one is repaired by the next, at the
+// latest by the one of CheckTable.
 func (e *Engine) save() error {
 	err := e.store.persist(e.d.Now())
+	if err == nil && e.unsaved {
+		e.d.Log.Info("the ban state is saved again")
+	}
 	e.unsaved = err != nil
 	return err
 }
