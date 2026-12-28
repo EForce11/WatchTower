@@ -188,7 +188,7 @@ sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 
 There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.
 
-**1. Key pairs**, on another machine. The private keys do not belong on the protected host: whoever has one can sign commands, for example bans. Core will manage the automation key later. The admin key is for permanent bans and `KILL_PROCESS`; you can add it later.
+**1. Key pairs**, on another machine. The private keys do not belong on the protected host: whoever has one can sign commands, for example bans. Core will manage the automation key later. The admin key is for permanent bans and `KILL_PROCESS`; you can add it later. Turret reads the keys only at its start, so restart it after you add or remove one.
 
 ```bash
 for k in automation admin; do
