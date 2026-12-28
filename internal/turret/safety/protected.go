@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -26,7 +27,8 @@ import (
 // Asking each of them has a limit of readTimeout, because others can make it hang.
 // If there is no answer, what it said last stays protected. If it has not said
 // anything yet, Protected.Missing names it. For the first two, which ask the
-// kernel, an error is the same as no answer.
+// kernel, an error is the same as no answer, and one list that lacks an address
+// proves nothing, see file.readKernel.
 type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error) // default systemInterfaceAddrs
 	Gateways       func() ([]netip.Addr, error)   // default systemGateways; see maxGateways
@@ -96,24 +98,19 @@ const (
 // readTimeout is how long Discover waits for each of them.
 const readTimeout = 2 * time.Second
 
-// maxGateways is how many default gateways are protected. If there are more, the
-// ones that were protected before stay so, and Protected.Missing says that others
-// may be unknown. Link-local ones do not count: they are always protected, and
+// maxGateways is how many of the default gateways that the kernel has now are
+// protected; those that it had a refresh ago come on top. If there are more, the
+// ones known for longest are, and Protected.Missing says that others may be
+// unknown. Link-local ones do not count: they are always protected, and
 // every machine on the link can announce itself as such a router.
 const maxGateways = 256
-
-var (
-	// errUnsure means that the answer cannot be used.
-	errUnsure = errors.New("no usable answer")
-	// errTooMany comes with the first part of an answer.
-	errTooMany = errors.New("too many addresses")
-)
 
 // file is one of the sources, over all calls of Discover.
 type file struct {
 	call   *bounded.Call
 	known  bool           // it has answered once, and the last answer was complete
-	last   []netip.Prefix // what it said then
+	last   []netip.Prefix // what it said then; for the kernel see readKernel
+	found  []netip.Prefix // only for the kernel: what its last usable answer had
 	silent bool           // it did not answer the last time, which was logged
 }
 
@@ -133,17 +130,92 @@ func (f *file) read(name string, log *slog.Logger, parse func() ([]netip.Prefix,
 	case err == nil:
 		f.known, f.silent, f.last = true, false, ps
 		return ps, nil
-	case errors.Is(err, errTooMany):
-		f.known, f.last = false, ps
-	case !errors.Is(err, bounded.ErrNoAnswer) && !errors.Is(err, errUnsure):
+	case !errors.Is(err, bounded.ErrNoAnswer):
 		f.silent = false
 		return nil, err
 	}
+	f.trouble(name, log, err)
+	return f.last, nil
+}
+
+// trouble logs err, once until there is a usable answer again.
+func (f *file) trouble(name string, log *slog.Logger, err error) {
 	if !f.silent {
 		log.Error("reading protected addresses failed; trying again", "from", name, "err", err, "known", f.known, "last", len(f.last))
 	}
 	f.silent = true
-	return f.last, nil
+}
+
+// readKernel returns the addresses that ask gets from the kernel, or the ones of
+// the last time if there is no usable answer in time.
+//
+// If a list changes while the kernel writes it, addresses that were there all the
+// time can be missing, and the kernel does not always say so: for routes it never
+// does. So this asks at least twice and takes all it gets, and an address that was
+// there stays until two usable answers in a row do not have it.
+//
+// At most this many of what the kernel has now are taken, those known for longest
+// first. If there are more the answer does not count as complete.
+func (f *file) readKernel(name string, log *slog.Logger, most int, ask func() ([]netip.Prefix, error)) []netip.Prefix {
+	now, err := f.askTwice(ask)
+	if err != nil {
+		f.trouble(name, log, err)
+		return f.last
+	}
+	f.last, f.found = stay(f.last, f.found, now, most)
+	if len(now) > most {
+		f.known = false
+		f.trouble(name, log, fmt.Errorf("too many addresses: %d, only %d are protected", len(now), most))
+		return f.last
+	}
+	f.known, f.silent = true, false
+	return f.last
+}
+
+// askTwice returns what any of two lists has. Without an earlier answer to compare
+// with it goes on until a list has nothing new, but not for ever.
+func (f *file) askTwice(ask func() ([]netip.Prefix, error)) (all []netip.Prefix, err error) {
+	times := 2
+	if !f.known {
+		times = maxDumps
+	}
+	for i := range times {
+		ps, err := bounded.Do(f.call, ask)
+		if err != nil {
+			return nil, err
+		}
+		before := len(all)
+		all = dedupe(append(all, ps...))
+		if i > 0 && len(all) == before {
+			break
+		}
+	}
+	return all, nil
+}
+
+// stay returns the addresses to protect, and which of them are from now: at most
+// this many. last and found are what it returned before. The order is the one in
+// which they became known.
+func stay(last, found, now []netip.Prefix, most int) (next, nextFound []netip.Prefix) {
+	isNow, wasFound := map[netip.Prefix]bool{}, map[netip.Prefix]bool{}
+	for _, p := range now {
+		isNow[p] = true
+	}
+	for _, p := range found {
+		wasFound[p] = true
+	}
+	for _, p := range slices.Concat(last, now) {
+		switch {
+		case isNow[p] && len(nextFound) < most:
+			nextFound = append(nextFound, p)
+			next = append(next, p)
+		case !isNow[p] && wasFound[p]:
+			next = append(next, p)
+		}
+		delete(isNow, p) // now has those of last again
+		delete(wasFound, p)
+	}
+	return next, nextFound
 }
 
 // Discover collects every self-preservation range for cfg.
@@ -168,6 +240,14 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 
 	var missing []string
+	kernel := func(i int, name string, most int, ask func() ([]netip.Prefix, error)) {
+		ps = append(ps, files[i].readKernel(name, src.Log, most, ask)...)
+		if !files[i].known {
+			missing = append(missing, name)
+		}
+	}
+	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
+	kernel(fileGateways, "the routes of the kernel", maxGateways, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
 	read := func(i int, name string, parse func(string) ([]netip.Prefix, error)) error {
 		more, err := files[i].read(name, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
 		if err == nil && !files[i].known {
@@ -176,10 +256,7 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = append(ps, more...)
 		return err
 	}
-	before := files[fileGateways].last
 	if err := errors.Join(
-		read(fileAddrs, "the interface addresses of the kernel", func(string) ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) }),
-		read(fileGateways, "the routes of the kernel", func(string) ([]netip.Prefix, error) { return gateways(src.Gateways, before) }),
 		read(fileResolv, src.ResolvConf, singles(parseResolv)),
 		read(fileWhitelist, cfg.WhitelistFile, parseWhitelist),
 	); err != nil {
@@ -220,7 +297,7 @@ var linkLocal4, linkLocal6 = netip.MustParsePrefix("169.254.0.0/16"), netip.Must
 func hostAddrs(ask func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := ask()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUnsure, err)
+		return nil, err
 	}
 	as := make([]netip.Addr, 0, len(ps))
 	for _, p := range ps {
@@ -229,20 +306,15 @@ func hostAddrs(ask func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	return appendAddrs(nil, as), nil
 }
 
-// gateways returns at most maxGateways default gateways that are not link-local,
-// the ones in before first.
-func gateways(ask func() ([]netip.Addr, error), before []netip.Prefix) ([]netip.Prefix, error) {
+// gateways returns the default gateways that are not link-local.
+func gateways(ask func() ([]netip.Addr, error)) ([]netip.Prefix, error) {
 	as, err := ask()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUnsure, err)
+		return nil, err
 	}
-	ps := slices.DeleteFunc(dedupe(appendAddrs(nil, as)), func(p netip.Prefix) bool {
+	return slices.DeleteFunc(dedupe(appendAddrs(nil, as)), func(p netip.Prefix) bool {
 		return linkLocal4.Overlaps(p) || linkLocal6.Overlaps(p)
-	})
-	if n := len(ps); n > maxGateways {
-		return atMost(maxGateways, ps, before), fmt.Errorf("%w: %d default gateways, only %d are protected", errTooMany, n, maxGateways)
-	}
-	return ps, nil
+	}), nil
 }
 
 // atMost returns n of all, which has more. The ones in before come first.

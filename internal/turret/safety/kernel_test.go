@@ -148,6 +148,7 @@ func TestManyGateways(t *testing.T) {
 	list = nil
 	add(maxGateways, "198.18.%d.%d")
 	list = append(list, known) // the last one, and .98 is gone
+	f.next(t, readTimeout)     // which counts only the second time
 	for range 3 {
 		p := f.next(t, readTimeout)
 		if !slices.Equal(p.Missing(), []string{fromRoutes}) {
@@ -156,7 +157,7 @@ func TestManyGateways(t *testing.T) {
 		expect(t, p, true, known.String(), "198.18.0.0")
 		expect(t, p, false, "198.18.99.98", list[maxGateways-1].String())
 	}
-	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || !strings.Contains(logs.String(), "257 default gateways") {
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || !strings.Contains(logs.String(), "too many addresses: 257") {
 		t.Fatalf("logged %d times:\n%s", n, logs.String())
 	}
 
