@@ -148,7 +148,7 @@ func TestExpiredCommandsDoNotHideReplays(t *testing.T) {
 	e.deps.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	e.start()
 	ban := synapsev1.Action_ACTION_BAN_TEMP
-	var expired []*synapsev1.TurretRequest
+	expired := make([]*synapsev1.TurretRequest, 0, 3*fewlogs.Burst)
 	for i := range 3 * fewlogs.Burst {
 		expired = append(expired, e.auto(fmt.Sprintf("expired-%d", i), ban, "203.0.113.1", 60))
 	}
