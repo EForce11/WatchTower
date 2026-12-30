@@ -272,21 +272,110 @@ func TestContainerRootIsNotImmune(t *testing.T) {
 }
 
 // Turret can be in a mount namespace of its own. A replaced sshd of the host
-// must stay immune all the same.
+// must stay immune all the same, with nlink 0 or 1.
 func TestImmunityFromOwnMountNamespace(t *testing.T) {
 	if !inside(t, 0) {
 		return
 	}
-	p := startInstalled(t, "sshd", nil)
-	if err := os.Remove(p.path); err != nil {
+	for _, extraLink := range []bool{false, true} {
+		p := startInstalled(t, "sshd", nil)
+		expectExe := p.path
+		if extraLink {
+			keep := p.path + ".keep"
+			if err := os.Link(p.path, keep); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(keep)
+			expectExe = p.path + deletedSuffix
+		}
+		if err := os.Remove(p.path); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/proc/self/exe")
+		cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s:%d:%d:%s", helperEnv, roleKill, p.pid, p.start, expectExe))
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != ErrImmune.Error() {
+			t.Fatalf("extraLink=%v Kill: %s (%v)", extraLink, out, err)
+		}
+		assertAlive(t, p.done)
+	}
+}
+
+// Combinations of the " (deleted)" suffix, nlink 0 and 1, and same vs other
+// mount namespace.
+func TestImmunityDeletedSuffixMatrix(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	otherNS := &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+
+	// Same mount namespace, replaced with a second hard link (nlink = 1).
+	for _, name := range protectedNames {
+		p := startInstalled(t, name, nil)
+		keep := p.path + ".keep"
+		if err := os.Link(p.path, keep); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p.path); err != nil {
+			t.Fatal(err)
+		}
+		p.path += deletedSuffix
+		p.mustLive(t)
+		if err := copyFile("/proc/self/exe", binDir+name); err != nil {
+			t.Fatal(err)
+		}
+		p.mustLive(t)
+		_ = os.Remove(keep)
+	}
+
+	// Hardened unit (other mount namespace, started from the host's installed
+	// binary): replaced with nlink 0 or 1 loses immunity once the host binary
+	// is gone, because Turret cannot verify the inode across mount namespaces.
+	for _, extraLink := range []bool{false, true} {
+		_ = os.Remove(binDir + "sshd")
+		p := startInstalled(t, "sshd", otherNS)
+		p.mustLive(t)
+		keep := binDir + "sshd.keep"
+		if extraLink {
+			if err := os.Link(p.path, keep); err != nil {
+				t.Fatal(err)
+			}
+			p.path += deletedSuffix
+		}
+		if err := os.Remove(binDir + "sshd"); err != nil {
+			t.Fatal(err)
+		}
+		p.mustDie(t)
+		_ = os.Remove(keep)
+	}
+
+	// Container / hidden binary in another mount namespace: suffix and nlink 0/1
+	// must never grant immunity.
+	startHidden(t, "sshd"+deletedSuffix, otherNS).mustDie(t)
+	for _, extraLink := range []bool{false, true} {
+		p := startHidden(t, "sshd", otherNS)
+		inChild := fmt.Sprintf("/proc/%d/root%s", p.pid, p.path)
+		if extraLink {
+			if err := os.Link(inChild, inChild+".keep"); err != nil {
+				t.Fatal(err)
+			}
+			p.path += deletedSuffix
+		}
+		if err := os.Remove(inChild); err != nil {
+			t.Fatal(err)
+		}
+		p.mustDie(t)
+	}
+
+	// Host-installed real file named "sshd (deleted)" in same and other mount ns.
+	same := startInstalled(t, "sshd"+deletedSuffix, nil)
+	other := startInstalled(t, "sshd"+deletedSuffix, otherNS)
+	same.mustLive(t)
+	other.mustLive(t)
+	if err := os.Remove(same.path); err != nil { // nlink = 0
 		t.Fatal(err)
 	}
-	cmd := exec.Command("/proc/self/exe")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s:%d:%d:%s", helperEnv, roleKill, p.pid, p.start, p.path))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != ErrImmune.Error() {
-		t.Fatalf("Kill: %s (%v)", out, err)
-	}
-	assertAlive(t, p.done)
+	same.mustLive(t)
+	other.mustDie(t)
 }
