@@ -27,8 +27,8 @@ state_dir: /var/lib/watchtower/turret
 # tell that it is missing and refuses new bans after a start. One IP
 # address or CIDR range per line, "#" starts a comment. Host names are not
 # allowed. Changes are picked up within 60 seconds. With a line that is not
-# valid, serve does not start; a running Turret logs an error every minute and
-# keeps all protected addresses as they were until the line is corrected.
+# valid, serve does not start; a running Turret logs an error and keeps the
+# addresses that the file had before, until the line is corrected.
 # If you reach this host through a tunnel, add the public address of the
 # tunnel's other end: Turret does not protect it by itself.
 whitelist_file: /etc/watchtower/whitelist.txt
