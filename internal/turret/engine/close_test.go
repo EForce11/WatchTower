@@ -124,6 +124,22 @@ func TestCloseWhileKillWaits(t *testing.T) {
 		})
 	})
 
+	t.Run("recording", func(t *testing.T) {
+		e := newEnv(t)
+		waiting, closed := make(chan struct{}), make(chan struct{})
+		e.start()
+		e.eng.beginning.Lock() // as a kill does that records its command
+		go func() { close(waiting); _ = e.eng.Close(); close(closed) }()
+		<-waiting
+		select {
+		case <-closed:
+			t.Error("Close did not wait")
+		case <-time.After(50 * time.Millisecond):
+		}
+		e.eng.beginning.Unlock()
+		<-closed
+	})
+
 	t.Run("waiting for place, KILL_TEMP_MALWARE", func(t *testing.T) {
 		run(t, "k-temp", func(e *env, waiting, release chan struct{}) *synapsev1.TurretRequest {
 			orig := e.deps.KillTemp

@@ -576,15 +576,17 @@ func (f *nftFW) Flush() error {
 		return err
 	}
 	t, err := findTable(c)
-	if err != nil || t == nil {
+	if err != nil {
 		return err
 	}
-	c.DelTable(t)
+	if t != nil {
+		c.DelTable(t)
+		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+	}
 	f.recs, f.left, f.imported, f.unknown, f.handle = nil, nil, nil, false, 0
 	f.schedule()
-	if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
-		return err
-	}
 	return nil
 }
 
