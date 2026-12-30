@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -65,7 +66,10 @@ func protectedName(i Info, serviceUIDs []int) bool {
 	if !underAny(i.Exe, systemPrefixes) || underAny(i.Exe, DefaultTempDirs) {
 		return false
 	}
-	by, ok := immuneExes[filepath.Base(i.Exe)]
+	// The kernel appends deletedSuffix when a running file's path is removed,
+	// even if another hard link keeps st_nlink > 0 and readExe keeps the suffix.
+	name := strings.TrimSuffix(filepath.Base(i.Exe), deletedSuffix)
+	by, ok := immuneExes[name]
 	switch {
 	case !ok:
 		return false
