@@ -107,11 +107,11 @@ const maxGateways = 256
 
 // file is one of the sources, over all calls of Discover.
 type file struct {
-	call   *bounded.Call
-	known  bool           // it has answered once, and the last answer was complete
-	last   []netip.Prefix // what it said then; for the kernel see readKernel
-	found  []netip.Prefix // only for the kernel: what its last usable answer had
-	silent bool           // it did not answer the last time, which was logged
+	call  *bounded.Call
+	known bool           // it has answered once, and the last answer was complete
+	last  []netip.Prefix // what it said then; for the kernel see readKernel
+	found []netip.Prefix // only for the kernel: what its last usable answer had
+	err   string         // the last trouble that was logged; "" once good again
 }
 
 func newFiles() *[numFiles]file {
@@ -128,22 +128,22 @@ func (f *file) read(name string, log *slog.Logger, parse func() ([]netip.Prefix,
 	ps, err := bounded.Do(f.call, parse)
 	switch {
 	case err == nil:
-		f.known, f.silent, f.last = true, false, ps
+		f.known, f.err, f.last = true, "", ps
 		return ps, nil
 	case !errors.Is(err, bounded.ErrNoAnswer):
-		f.silent = false
+		f.err = ""
 		return nil, err
 	}
 	f.trouble(name, log, err)
 	return f.last, nil
 }
 
-// trouble logs err, once until there is a usable answer again.
+// trouble logs err, once per reason until there is a usable answer again.
 func (f *file) trouble(name string, log *slog.Logger, err error) {
-	if !f.silent {
+	if s := err.Error(); s != f.err {
 		log.Error("reading protected addresses failed; trying again", "from", name, "err", err, "known", f.known, "last", len(f.last))
+		f.err = s
 	}
-	f.silent = true
 }
 
 // readKernel returns the addresses that ask gets from the kernel, or the ones of
@@ -168,7 +168,7 @@ func (f *file) readKernel(name string, log *slog.Logger, most int, ask func() ([
 		f.trouble(name, log, fmt.Errorf("too many addresses: %d, only %d are protected", len(now), most))
 		return f.last
 	}
-	f.known, f.silent = true, false
+	f.known, f.err = true, ""
 	return f.last
 }
 
