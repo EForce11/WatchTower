@@ -74,18 +74,14 @@ func TestCloseWhileCommandWaits(t *testing.T) {
 
 // A kill that waited while Close ran must neither record its id nor kill.
 func TestCloseWhileKillWaits(t *testing.T) {
-	t.Run("waiting for IOC bundle", func(t *testing.T) {
+	run := func(t *testing.T, id string, setup func(e *env, waiting, release chan struct{}) *synapsev1.TurretRequest) {
+		t.Helper()
 		e := newEnv(t)
 		waiting, release := make(chan struct{}), make(chan struct{})
-		e.deps.IOC = func() (*ioc.Set, error) {
-			close(waiting)
-			<-release
-			return &ioc.Set{}, nil
-		}
+		req := setup(e, waiting, release)
 		e.start()
 
 		got := make(chan *synapsev1.TurretResponse, 1)
-		req := e.auto("k-ioc", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0)
 		go func() { got <- e.eng.Handle(req) }()
 		<-waiting
 		if err := e.eng.Close(); err != nil {
@@ -97,76 +93,47 @@ func TestCloseWhileKillWaits(t *testing.T) {
 		if r.GetResult() != failedRes || !strings.Contains(r.GetDetail(), errClosed.Error()) {
 			t.Fatalf("resp = %s (%q), want FAILED with %q", r.GetResult(), r.GetDetail(), errClosed)
 		}
-		if e.deps.Replay.Seen("k-ioc") {
+		if e.deps.Replay.Seen(id) {
 			t.Error("command id was recorded after Close")
 		}
-		if len(e.temps) != 0 {
-			t.Errorf("killed after Close: %v", e.temps)
+		if len(e.kills)+len(e.temps) != 0 {
+			t.Errorf("killed after Close: kills=%v temps=%v", e.kills, e.temps)
 		}
+	}
+
+	t.Run("waiting for IOC bundle", func(t *testing.T) {
+		run(t, "k-ioc", func(e *env, waiting, release chan struct{}) *synapsev1.TurretRequest {
+			e.deps.IOC = func() (*ioc.Set, error) {
+				close(waiting)
+				<-release
+				return &ioc.Set{}, nil
+			}
+			return e.auto("k-ioc", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0)
+		})
 	})
 
 	t.Run("waiting for place, KILL_PROCESS", func(t *testing.T) {
-		e := newEnv(t)
-		waiting, release := make(chan struct{}), make(chan struct{})
-		orig := e.deps.Kill
-		e.deps.Kill = func(pid int, exe string, start uint64, begin func() error) error {
-			close(waiting)
-			<-release
-			return orig(pid, exe, start, begin)
-		}
-		e.start()
-
-		got := make(chan *synapsev1.TurretResponse, 1)
-		req := e.admin("k-proc", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0)
-		go func() { got <- e.eng.Handle(req) }()
-		<-waiting
-		if err := e.eng.Close(); err != nil {
-			t.Fatal(err)
-		}
-		close(release)
-
-		r := <-got
-		if r.GetResult() != failedRes || !strings.Contains(r.GetDetail(), errClosed.Error()) {
-			t.Fatalf("resp = %s (%q), want FAILED with %q", r.GetResult(), r.GetDetail(), errClosed)
-		}
-		if e.deps.Replay.Seen("k-proc") {
-			t.Error("command id was recorded after Close")
-		}
-		if len(e.kills) != 0 {
-			t.Errorf("killed after Close: %v", e.kills)
-		}
+		run(t, "k-proc", func(e *env, waiting, release chan struct{}) *synapsev1.TurretRequest {
+			orig := e.deps.Kill
+			e.deps.Kill = func(pid int, exe string, start uint64, begin func() error) error {
+				close(waiting)
+				<-release
+				return orig(pid, exe, start, begin)
+			}
+			return e.admin("k-proc", synapsev1.Action_ACTION_KILL_PROCESS, "pid:4242", 0)
+		})
 	})
 
 	t.Run("waiting for place, KILL_TEMP_MALWARE", func(t *testing.T) {
-		e := newEnv(t)
-		waiting, release := make(chan struct{}), make(chan struct{})
-		orig := e.deps.KillTemp
-		e.deps.KillTemp = func(pid int, s *ioc.Set, begin func() error) (string, string, error) {
-			close(waiting)
-			<-release
-			return orig(pid, s, begin)
-		}
-		e.start()
-
-		got := make(chan *synapsev1.TurretResponse, 1)
-		req := e.auto("k-temp", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0)
-		go func() { got <- e.eng.Handle(req) }()
-		<-waiting
-		if err := e.eng.Close(); err != nil {
-			t.Fatal(err)
-		}
-		close(release)
-
-		r := <-got
-		if r.GetResult() != failedRes || !strings.Contains(r.GetDetail(), errClosed.Error()) {
-			t.Fatalf("resp = %s (%q), want FAILED with %q", r.GetResult(), r.GetDetail(), errClosed)
-		}
-		if e.deps.Replay.Seen("k-temp") {
-			t.Error("command id was recorded after Close")
-		}
-		if len(e.temps) != 0 {
-			t.Errorf("killed after Close: %v", e.temps)
-		}
+		run(t, "k-temp", func(e *env, waiting, release chan struct{}) *synapsev1.TurretRequest {
+			orig := e.deps.KillTemp
+			e.deps.KillTemp = func(pid int, s *ioc.Set, begin func() error) (string, string, error) {
+				close(waiting)
+				<-release
+				return orig(pid, s, begin)
+			}
+			return e.auto("k-temp", synapsev1.Action_ACTION_KILL_TEMP_MALWARE, "pid:4242", 0)
+		})
 	})
 }
 
