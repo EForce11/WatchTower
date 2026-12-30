@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 	"github.com/EForce11/WatchTower/internal/turret/capability"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/panicflag"
+	"github.com/EForce11/WatchTower/internal/turret/procfs"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -154,6 +156,63 @@ func TestDoctorDaemonCheckHangs(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "! whether a running wt-turret enforces is unknown:") || !strings.Contains(stdout, "no answer from the kernel") {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
+}
+
+// The capability checks of runDaemon run after turret.lock is held, so they
+// must run in bounded.New (isolated descriptor table), not bounded.NewShared.
+func TestServeCapabilitiesHaveNoLock(t *testing.T) {
+	if err := bounded.Probe(); err != nil {
+		testenv.Skip(t, "no thread isolation: "+err.Error())
+	}
+	stubMarker(t)
+	stubStart(t, panicflag.Now())
+	dir := t.TempDir()
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(realDir, "state", "turret.lock")
+
+	var ran, hasLock bool
+	var checkErr error
+	stubProber(t, capability.Prober{
+		NFT: func() error {
+			ran = true
+			hasLock, checkErr = threadHasFile(lockPath)
+			return nil
+		},
+		Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass,
+	})
+	cfgPath, _, _ := writeServeConfig(t, dir)
+	// Stop serve right after checkCapabilities.
+	if err := os.Remove(filepath.Join(dir, "automation.pub")); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, "serve", "--config", cfgPath)
+	if !ran {
+		t.Fatal("capability probe did not run")
+	}
+	if checkErr != nil {
+		t.Fatal(checkErr)
+	}
+	if hasLock {
+		t.Fatalf("capability probe thread still holds %s", lockPath)
+	}
+}
+
+// threadHasFile reports whether the calling thread has an open descriptor for path.
+func threadHasFile(path string) (bool, error) {
+	fds, err := procfs.Names("thread-self/fd")
+	if err != nil {
+		return false, err
+	}
+	for _, fd := range fds {
+		target, err := procfs.Readlink("thread-self/fd/" + fd)
+		if err == nil && target == path {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Deleting a table does not wait for that lock, but loading nf_tables does. Then
