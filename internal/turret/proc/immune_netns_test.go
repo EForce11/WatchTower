@@ -280,12 +280,11 @@ func TestImmunityFromOwnMountNamespace(t *testing.T) {
 	for _, extraLink := range []bool{false, true} {
 		p := startInstalled(t, "sshd", nil)
 		expectExe := p.path
+		keep := p.path + ".keep"
 		if extraLink {
-			keep := p.path + ".keep"
 			if err := os.Link(p.path, keep); err != nil {
 				t.Fatal(err)
 			}
-			defer os.Remove(keep)
 			expectExe = p.path + deletedSuffix
 		}
 		if err := os.Remove(p.path); err != nil {
@@ -295,6 +294,7 @@ func TestImmunityFromOwnMountNamespace(t *testing.T) {
 		cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s:%d:%d:%s", helperEnv, roleKill, p.pid, p.start, expectExe))
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		out, err := cmd.CombinedOutput()
+		_ = os.Remove(keep)
 		if err != nil || strings.TrimSpace(string(out)) != ErrImmune.Error() {
 			t.Fatalf("extraLink=%v Kill: %s (%v)", extraLink, out, err)
 		}

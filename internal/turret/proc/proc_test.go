@@ -567,182 +567,203 @@ func TestImmunityAndDeletedSuffix(t *testing.T) {
 	uid := os.Getuid()
 	service := []int{uid}
 
-	spawn := func(t *testing.T, name string) (path string, pid int, done chan error) {
-		t.Helper()
-		path = filepath.Join(dir, name)
-		_ = os.Remove(path)
-		if err := copyFile(helperPath(t), path); err != nil {
-			t.Fatal(err)
-		}
-		cmd, done := start(t, path)
-		return path, cmd.Process.Pid, done
-	}
-
 	t.Run("replaced protected program nlink 1", func(t *testing.T) {
-		path, pid, done := spawn(t, "wt-sentry")
-		keep := filepath.Join(dir, "wt-sentry.keep")
-		if err := os.Link(path, keep); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Remove(keep)
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		i, err := Inspect(pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i.Deleted || i.Exe != path+deletedSuffix {
-			t.Fatalf("info = %+v, want non-deleted %q", i, path+deletedSuffix)
-		}
-		if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
-			t.Fatalf("Kill replaced nlink=1: %v, want %v", err, ErrImmune)
-		}
-		assertAlive(t, done)
-		// Also after an upgrade puts a new binary at the old path.
-		if err := copyFile(helperPath(t), path); err != nil {
-			t.Fatal(err)
-		}
-		if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
-			t.Fatalf("Kill after replacement nlink=1: %v, want %v", err, ErrImmune)
-		}
-		assertAlive(t, done)
-		// Without the service uid (non-root), it is not immune.
-		if uid != 0 {
-			if err := killProcess(pid, i.Exe, i.StartTime, nil); err != nil {
-				t.Fatalf("Kill without service uid: %v", err)
-			}
-			assertKilled(t, done)
-		}
+		testReplacedProtectedNlink1(t, dir, uid, service)
 	})
-
 	t.Run("replaced protected program nlink 0", func(t *testing.T) {
-		path, pid, done := spawn(t, "wt-sentry")
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		i, err := Inspect(pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !i.Deleted || i.Exe != path {
-			t.Fatalf("info = %+v, want deleted %q", i, path)
-		}
-		if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
-			t.Fatalf("Kill replaced nlink=0: %v, want %v", err, ErrImmune)
-		}
-		assertAlive(t, done)
+		testReplacedProtectedNlink0(t, dir, service)
 	})
-
 	t.Run("real file named wt-sentry (deleted)", func(t *testing.T) {
-		path, pid, done := spawn(t, "wt-sentry"+deletedSuffix)
-		i, err := Inspect(pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i.Deleted || i.Exe != path {
-			t.Fatalf("live info = %+v", i)
-		}
-		if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
-			t.Fatalf("Kill live: %v, want %v", err, ErrImmune)
-		}
-		assertAlive(t, done)
-
-		// Unlinked with nlink 0: readExe strips one suffix, leaving one.
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		i, err = Inspect(pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !i.Deleted || i.Exe != path {
-			t.Fatalf("deleted nlink=0 info = %+v", i)
-		}
-		if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
-			t.Fatalf("Kill deleted nlink=0: %v, want %v", err, ErrImmune)
-		}
-		assertAlive(t, done)
+		testRealFileNamedProtectedDeleted(t, dir, service)
 	})
-
 	t.Run("real file named evil (deleted) stays killable and exact", func(t *testing.T) {
-		tmp := t.TempDir()
-		path := filepath.Join(tmp, "evil"+deletedSuffix)
-		if err := copyFile(helperPath(t), path); err != nil {
-			t.Fatal(err)
-		}
-		// KILL_PROCESS: path comparison keeps the suffix intact.
-		cmd, done := start(t, path)
-		i, err := Inspect(cmd.Process.Pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i.Deleted || i.Exe != path {
-			t.Fatalf("info = %+v", i)
-		}
-		if err := killProcess(cmd.Process.Pid, filepath.Join(tmp, "evil"), i.StartTime, service); !errors.Is(err, ErrMismatch) {
-			t.Fatalf("Kill without suffix: %v, want %v", err, ErrMismatch)
-		}
-		assertAlive(t, done)
-		if err := killProcess(cmd.Process.Pid, path, i.StartTime, service); err != nil {
-			t.Fatalf("Kill with exact path: %v", err)
-		}
-		assertKilled(t, done)
-
-		// KILL_TEMP_MALWARE: live file named "evil (deleted)" is not treated as deleted.
-		cmd, done = start(t, path)
-		got, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, path)), []string{tmp + "/"})
-		if err != nil || got != path {
-			t.Fatalf("KillTempMalware live: exe=%q err=%v", got, err)
-		}
-		assertKilled(t, done)
-
-		// Re-enable exec and test unlinked with nlink 0 -> ErrMemfdOrDeleted.
-		if err := os.Chmod(path, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		cmd, done = start(t, path)
-		sum := hashOf(t, path)
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{tmp + "/"}); !errors.Is(err, ErrMemfdOrDeleted) {
-			t.Fatalf("KillTempMalware deleted nlink=0: %v, want %v", err, ErrMemfdOrDeleted)
-		}
-		assertAlive(t, done)
-
-		// Unlinked with a second hard link (nlink 1) -> ErrNotTempPath, not killed.
-		plain := filepath.Join(tmp, "evil")
-		keep := filepath.Join(tmp, "evil.keep")
-		if err := copyFile(helperPath(t), plain); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Link(plain, keep); err != nil {
-			t.Fatal(err)
-		}
-		cmd, done = start(t, plain)
-		if err := os.Remove(plain); err != nil {
-			t.Fatal(err)
-		}
-		i, err = Inspect(cmd.Process.Pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i.Deleted || i.Exe != plain+deletedSuffix {
-			t.Fatalf("nlink=1 info = %+v", i)
-		}
-		if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, keep)), []string{tmp + "/"}); !errors.Is(err, ErrNotTempPath) {
-			t.Fatalf("KillTempMalware deleted nlink=1: %v, want %v", err, ErrNotTempPath)
-		}
-		assertAlive(t, done)
-		if err := killProcess(cmd.Process.Pid, plain, i.StartTime, service); !errors.Is(err, ErrMismatch) {
-			t.Fatalf("Kill nlink=1 without suffix: %v, want %v", err, ErrMismatch)
-		}
-		if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime, service); err != nil {
-			t.Fatalf("Kill nlink=1 with suffix: %v", err)
-		}
-		assertKilled(t, done)
+		testRealFileNamedEvilDeleted(t, service)
 	})
+}
+
+func spawnNamed(t *testing.T, dir, name string) (path string, pid int, done chan error) {
+	t.Helper()
+	path = filepath.Join(dir, name)
+	_ = os.Remove(path)
+	if err := copyFile(helperPath(t), path); err != nil {
+		t.Fatal(err)
+	}
+	cmd, done := start(t, path)
+	return path, cmd.Process.Pid, done
+}
+
+func testReplacedProtectedNlink1(t *testing.T, dir string, uid int, service []int) {
+	t.Helper()
+	path, pid, done := spawnNamed(t, dir, "wt-sentry")
+	keep := filepath.Join(dir, "wt-sentry.keep")
+	if err := os.Link(path, keep); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(keep)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	i, err := Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Deleted || i.Exe != path+deletedSuffix {
+		t.Fatalf("info = %+v, want non-deleted %q", i, path+deletedSuffix)
+	}
+	if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
+		t.Fatalf("Kill replaced nlink=1: %v, want %v", err, ErrImmune)
+	}
+	assertAlive(t, done)
+	// Also after an upgrade puts a new binary at the old path.
+	if err := copyFile(helperPath(t), path); err != nil {
+		t.Fatal(err)
+	}
+	if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
+		t.Fatalf("Kill after replacement nlink=1: %v, want %v", err, ErrImmune)
+	}
+	assertAlive(t, done)
+	// Without the service uid (non-root), it is not immune.
+	if uid != 0 {
+		if err := killProcess(pid, i.Exe, i.StartTime, nil); err != nil {
+			t.Fatalf("Kill without service uid: %v", err)
+		}
+		assertKilled(t, done)
+	}
+}
+
+func testReplacedProtectedNlink0(t *testing.T, dir string, service []int) {
+	t.Helper()
+	path, pid, done := spawnNamed(t, dir, "wt-sentry")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	i, err := Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !i.Deleted || i.Exe != path {
+		t.Fatalf("info = %+v, want deleted %q", i, path)
+	}
+	if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
+		t.Fatalf("Kill replaced nlink=0: %v, want %v", err, ErrImmune)
+	}
+	assertAlive(t, done)
+}
+
+func testRealFileNamedProtectedDeleted(t *testing.T, dir string, service []int) {
+	t.Helper()
+	path, pid, done := spawnNamed(t, dir, "wt-sentry"+deletedSuffix)
+	i, err := Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Deleted || i.Exe != path {
+		t.Fatalf("live info = %+v", i)
+	}
+	if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
+		t.Fatalf("Kill live: %v, want %v", err, ErrImmune)
+	}
+	assertAlive(t, done)
+
+	// Unlinked with nlink 0: readExe strips one suffix, leaving one.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	i, err = Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !i.Deleted || i.Exe != path {
+		t.Fatalf("deleted nlink=0 info = %+v", i)
+	}
+	if err := killProcess(pid, i.Exe, i.StartTime, service); !errors.Is(err, ErrImmune) {
+		t.Fatalf("Kill deleted nlink=0: %v, want %v", err, ErrImmune)
+	}
+	assertAlive(t, done)
+}
+
+func testRealFileNamedEvilDeleted(t *testing.T, service []int) {
+	t.Helper()
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "evil"+deletedSuffix)
+	if err := copyFile(helperPath(t), path); err != nil {
+		t.Fatal(err)
+	}
+	// KILL_PROCESS: path comparison keeps the suffix intact.
+	cmd, done := start(t, path)
+	i, err := Inspect(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Deleted || i.Exe != path {
+		t.Fatalf("info = %+v", i)
+	}
+	if err := killProcess(cmd.Process.Pid, filepath.Join(tmp, "evil"), i.StartTime, service); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("Kill without suffix: %v, want %v", err, ErrMismatch)
+	}
+	assertAlive(t, done)
+	if err := killProcess(cmd.Process.Pid, path, i.StartTime, service); err != nil {
+		t.Fatalf("Kill with exact path: %v", err)
+	}
+	assertKilled(t, done)
+
+	// KILL_TEMP_MALWARE: live file named "evil (deleted)" is not treated as deleted.
+	cmd, done = start(t, path)
+	got, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, path)), []string{tmp + "/"})
+	if err != nil || got != path {
+		t.Fatalf("KillTempMalware live: exe=%q err=%v", got, err)
+	}
+	assertKilled(t, done)
+
+	testDeletedTempEvil(t, tmp, path, service)
+}
+
+func testDeletedTempEvil(t *testing.T, tmp, path string, service []int) {
+	t.Helper()
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd, done := start(t, path)
+	sum := hashOf(t, path)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, sum), []string{tmp + "/"}); !errors.Is(err, ErrMemfdOrDeleted) {
+		t.Fatalf("KillTempMalware deleted nlink=0: %v, want %v", err, ErrMemfdOrDeleted)
+	}
+	assertAlive(t, done)
+
+	// Unlinked with a second hard link (nlink 1) -> ErrNotTempPath, not killed.
+	plain := filepath.Join(tmp, "evil")
+	keep := filepath.Join(tmp, "evil.keep")
+	if err := copyFile(helperPath(t), plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(plain, keep); err != nil {
+		t.Fatal(err)
+	}
+	cmd, done = start(t, plain)
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	i, err := Inspect(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Deleted || i.Exe != plain+deletedSuffix {
+		t.Fatalf("nlink=1 info = %+v", i)
+	}
+	if _, _, err := killTempMalware(cmd.Process.Pid, iocSet(t, hashOf(t, keep)), []string{tmp + "/"}); !errors.Is(err, ErrNotTempPath) {
+		t.Fatalf("KillTempMalware deleted nlink=1: %v, want %v", err, ErrNotTempPath)
+	}
+	assertAlive(t, done)
+	if err := killProcess(cmd.Process.Pid, plain, i.StartTime, service); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("Kill nlink=1 without suffix: %v, want %v", err, ErrMismatch)
+	}
+	if err := killProcess(cmd.Process.Pid, i.Exe, i.StartTime, service); err != nil {
+		t.Fatalf("Kill nlink=1 with suffix: %v", err)
+	}
+	assertKilled(t, done)
 }
 
 func procDir(pid int) string { return fmt.Sprintf("/proc/%d", pid) }
