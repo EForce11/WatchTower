@@ -184,8 +184,14 @@ func (c Config) Validate() error { //nolint:gocritic // value receiver is the sp
 	if _, err := netip.ParseAddr(host); err != nil {
 		return fmt.Errorf("turret config: core_endpoint host %q must be an IP literal", host)
 	}
-	if _, err := netip.ParsePrefix(c.WireGuardCIDR); err != nil {
-		return fmt.Errorf("turret config: wireguard_cidr %q: %w", c.WireGuardCIDR, err)
+	if c.WireGuardCIDR != "" { // "": no tunnel
+		p, err := netip.ParsePrefix(c.WireGuardCIDR)
+		if err != nil {
+			return fmt.Errorf("turret config: wireguard_cidr %q: %w", c.WireGuardCIDR, err)
+		}
+		if p.Addr().Is4In6() {
+			return fmt.Errorf("turret config: wireguard_cidr %q: write it as an IPv4 range", c.WireGuardCIDR)
+		}
 	}
 	return c.FloodGuard.validate()
 }
