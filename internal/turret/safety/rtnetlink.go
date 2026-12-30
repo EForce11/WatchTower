@@ -22,13 +22,18 @@ const maxDumps = 5
 // errChanged means that lists that belong together do not match.
 var errChanged = errors.New("the routes changed while they were read")
 
+// executeIter runs req against NETLINK_ROUTE; replaced in tests.
+var executeIter = func(req *nl.NetlinkRequest, reply uint16, f func(msg []byte) bool) error {
+	return req.ExecuteIter(unix.NETLINK_ROUTE, reply, f)
+}
+
 // dump asks for all objects of one family, or of all if the kernel does not know
 // that one, and hands them to each. Replaced in tests.
 var dump = func(get, reply uint16, header nl.NetlinkRequestData, each func(msg []byte) error) error {
 	req := nl.NewNetlinkRequest(int(get), unix.NLM_F_DUMP)
 	req.AddData(header)
 	var bad error
-	err := req.ExecuteIter(unix.NETLINK_ROUTE, reply, func(msg []byte) bool {
+	err := executeIter(req, reply, func(msg []byte) bool {
 		bad = each(msg)
 		return bad == nil
 	})
