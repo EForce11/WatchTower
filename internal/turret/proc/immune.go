@@ -93,21 +93,14 @@ func protectedName(i Info, serviceUIDs []int) bool {
 // keeps the process alive. It cannot be told on a file system that is asked about
 // its names again, like NFS or overlayfs (see bounded.Find). The process chooses
 // its path, but not the file systems that are here below systemPrefixes.
+//
+// A path that was removed keeps deletedSuffix for good, also when the same file
+// got it back by another hard link. So both names count.
 func installed(i Info, exe *os.File) (bool, error) {
-	fd, err := bounded.Find(i.Exe, 0)
-	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
-		fd, err = unix.Open(i.Exe, unix.O_PATH|unix.O_CLOEXEC, 0)
-	}
-	switch {
-	case err == nil:
-		here := os.NewFile(uintptr(fd), i.Exe) //nolint:gosec // a valid descriptor
-		same, err := sameFile(exe, here)
-		_ = here.Close()
-		if err != nil || same {
+	for _, path := range slices.Compact([]string{i.Exe, strings.TrimSuffix(i.Exe, deletedSuffix)}) {
+		if same, err := isAt(path, exe); err != nil || same {
 			return same, err
 		}
-	case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, bounded.ErrNotCached):
-		return false, err
 	}
 	mounts, err := procfs.Readlink(i.dir + "/ns/mnt")
 	if err != nil {
@@ -123,4 +116,21 @@ func installed(i Info, exe *os.File) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// isAt reports whether exe is the file that the host has at path.
+func isAt(path string, exe *os.File) (bool, error) {
+	fd, err := bounded.Find(path, 0)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
+		fd, err = unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	}
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, bounded.ErrNotCached) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	here := os.NewFile(uintptr(fd), path) //nolint:gosec // a valid descriptor
+	defer func() { _ = here.Close() }()
+	return sameFile(exe, here)
 }

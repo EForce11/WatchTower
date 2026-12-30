@@ -350,6 +350,20 @@ func TestImmunityDeletedSuffixMatrix(t *testing.T) {
 		_ = os.Remove(keep)
 	}
 
+	// The same file at its path again, by another link: it is the installed one,
+	// though the kernel goes on calling the path deleted.
+	for _, name := range protectedNames {
+		_ = os.Remove(binDir + name)
+		p := startInstalled(t, name, otherNS)
+		keep := p.path + ".keep"
+		if err := errors.Join(os.Link(p.path, keep), os.Remove(p.path), os.Link(keep, p.path)); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(keep)
+		p.path += deletedSuffix
+		p.mustLive(t)
+	}
+
 	// Container / hidden binary in another mount namespace: suffix and nlink 0/1
 	// must never grant immunity.
 	startHidden(t, "sshd"+deletedSuffix, otherNS).mustDie(t)
