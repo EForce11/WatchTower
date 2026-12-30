@@ -127,6 +127,51 @@ func TestKernelAnswersWithAnError(t *testing.T) {
 	expect(t, p, true, "192.168.1.23", "192.168.1.1", "2001:db8:ffff::1")
 }
 
+// A new failure reason is logged even while an earlier one was active; the same
+// reason is not repeated.
+func TestTroubleLogsNewReason(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logTo()
+	good := f.src.Gateways
+	f.next(t, readTimeout)
+
+	var gwErr error
+	f.src.Gateways = func() ([]netip.Addr, error) {
+		if gwErr != nil {
+			return nil, gwErr
+		}
+		return good()
+	}
+
+	gwErr = errors.New("first reason")
+	f.next(t, readTimeout)
+	f.next(t, readTimeout)
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || !strings.Contains(logs.String(), "first reason") {
+		t.Fatalf("after first reason twice: %d errors\n%s", n, logs.String())
+	}
+
+	gwErr = errors.New("second reason")
+	f.next(t, readTimeout)
+	f.next(t, readTimeout)
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 2 || !strings.Contains(logs.String(), "second reason") {
+		t.Fatalf("after second reason twice: %d errors\n%s", n, logs.String())
+	}
+
+	gwErr = errors.New("first reason")
+	f.next(t, readTimeout)
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 3 {
+		t.Fatalf("after returning to first reason: %d errors\n%s", n, logs.String())
+	}
+
+	gwErr = nil
+	f.next(t, readTimeout)
+	gwErr = errors.New("first reason")
+	f.next(t, readTimeout)
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 4 {
+		t.Fatalf("after recovery and same reason again: %d errors\n%s", n, logs.String())
+	}
+}
+
 func TestManyGateways(t *testing.T) {
 	f := newFixture(t)
 	logs := f.logTo()
