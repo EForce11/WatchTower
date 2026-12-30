@@ -518,7 +518,7 @@ func blockFirstRead(t *testing.T, target string) (release func()) {
 		select {
 		case <-started:
 			<-done
-		default:
+		case <-time.After(10 * time.Second): // Discover did not come so far
 		}
 	}
 	readLines = func(path string) ([]string, error) {
@@ -606,5 +606,28 @@ func testDamagedAfterNoAnswer(t *testing.T, which string) {
 	}
 	if n := strings.Count(logs.String(), "level=INFO"); n != 1 {
 		t.Fatalf("logged %d recovery entries, want 1:\n%s", n, logs.String())
+	}
+}
+
+func TestNoTunnel(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.WireGuardCIDR = ""
+	p, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hit, ok := p.Overlaps(netip.MustParsePrefix("10.8.0.77/32")); ok {
+		t.Fatalf("protected by %s", hit)
+	}
+}
+
+// A file that was cut off after the keyword can have had a server.
+func TestNameserverWithoutAddress(t *testing.T) {
+	for line, damaged := range map[string]bool{
+		"nameserver": true, "  nameserver \t": true, "": false, "# nameserver": false, "search lan": false,
+	} {
+		if _, isServer, err := parseNameserver(line); isServer != damaged || (err != nil) != damaged {
+			t.Errorf("%q: %v, %v", line, isServer, err)
+		}
 	}
 }
