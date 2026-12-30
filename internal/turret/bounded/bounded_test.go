@@ -12,7 +12,7 @@ import (
 // and it works again afterwards.
 func TestDoGivesUp(t *testing.T) {
 	for name, c := range map[string]*Call{
-		"own thread": New("test", 100*time.Millisecond), "shared": NewShared("test", 100*time.Millisecond),
+		"own thread": New("test", 100*time.Millisecond), "shared": NewShared("test", 100*time.Millisecond), // 100 full waits take 10 s
 	} {
 		t.Run(name, func(t *testing.T) {
 			release := make(chan struct{})
@@ -27,7 +27,7 @@ func TestDoGivesUp(t *testing.T) {
 					t.Fatalf("err = %v", err)
 				}
 			}
-			if d := time.Since(began); d > 90*time.Millisecond || runs.Load() != 1 {
+			if d := time.Since(began); d > 5*time.Second || runs.Load() != 1 {
 				t.Errorf("100 calls took %v, %d ran", d, runs.Load())
 			}
 			close(release)

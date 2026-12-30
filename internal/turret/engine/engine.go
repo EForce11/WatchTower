@@ -83,6 +83,9 @@ type Engine struct {
 
 	// closed is set by Close, with mu held.
 	closed atomic.Bool
+	// beginning is held while a kill records its command, and while closed is set,
+	// so that none is recorded after Close. Close takes it after mu.
+	beginning sync.Mutex
 
 	mu         sync.Mutex // guards the fields below and orders firewall + persist
 	store      *banStore  // nil when observe-only
@@ -601,7 +604,9 @@ func ttlOf(secs int64) (ttl time.Duration, clamped bool) {
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.beginning.Lock()
 	e.closed.Store(true)
+	e.beginning.Unlock()
 	if e.observeOnly() {
 		return nil
 	}
@@ -1112,6 +1117,9 @@ func (e *Engine) killAction(c *cmd) outcome {
 	// is refused because Turret is busy can be sent again.
 	var notBegun *outcome
 	begin := func() error {
+		// Not e.mu, for which a kill would wait as long as the firewall takes.
+		e.beginning.Lock()
+		defer e.beginning.Unlock()
 		if e.closed.Load() {
 			o := failed("%v", errClosed)
 			notBegun = &o

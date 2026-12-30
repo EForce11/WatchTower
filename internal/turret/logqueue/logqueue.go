@@ -33,6 +33,7 @@ type Queue struct {
 	bytes  int       // in lines
 	lost   int       // after the last of lines
 	broken bool      // the last write failed
+	busy   bool      // a write goes on
 	closed bool
 	idle   []chan struct{} // to close when all is written
 }
@@ -102,7 +103,9 @@ func (q *Queue) Close(limit time.Duration) {
 // empty reports whether there is nothing to write now; q.mu is held. After a
 // failure the number of lost lines waits for the next line, or it would be tried
 // all the time.
-func (q *Queue) empty() bool { return len(q.lines) == 0 && (q.lost == 0 || q.broken) }
+func (q *Queue) empty() bool {
+	return !q.busy && len(q.lines) == 0 && (q.lost == 0 || q.broken)
+}
 
 func (q *Queue) run() {
 	q.mu.Lock()
@@ -132,6 +135,7 @@ func (q *Queue) writeOne() {
 	} else {
 		l.lost, q.lost = q.lost, 0
 	}
+	q.busy = true
 	q.mu.Unlock()
 	b := l.b
 	if l.lost > 0 {
@@ -139,7 +143,7 @@ func (q *Queue) writeOne() {
 	}
 	_, err := q.w.Write(b)
 	q.mu.Lock()
-	q.broken = err != nil
+	q.busy, q.broken = false, err != nil
 	lost := 0
 	if err != nil {
 		lost = l.lost

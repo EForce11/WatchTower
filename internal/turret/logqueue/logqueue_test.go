@@ -158,3 +158,23 @@ func TestFailedWritesAreCounted(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// The number of lost lines is written alone if no line follows. Close waits for it.
+func TestCloseWaitsForTheNumberAlone(t *testing.T) {
+	o := output{gate: make(chan struct{})}
+	q := New(&o)
+	q.mu.Lock()
+	q.lost = 7
+	q.more.Signal()
+	q.mu.Unlock()
+	for busy := false; !busy; time.Sleep(time.Millisecond) {
+		q.mu.Lock()
+		busy = q.busy
+		q.mu.Unlock()
+	}
+	time.AfterFunc(50*time.Millisecond, func() { close(o.gate) })
+	q.Close(time.Minute)
+	if got := o.lines(); len(got) != 1 || !strings.Contains(got[0], "number=7") {
+		t.Fatalf("got %q", got)
+	}
+}
