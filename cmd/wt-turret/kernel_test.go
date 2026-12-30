@@ -130,6 +130,32 @@ func TestCapabilityChecksHang(t *testing.T) {
 	})
 }
 
+// Looking for a running daemon in doctor must give up after clearTimeout.
+func TestDoctorDaemonCheckHangs(t *testing.T) {
+	stubTimeout(t, &clearTimeout, 200*time.Millisecond)
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	hang, done := make(chan struct{}), make(chan struct{})
+	oldProc := readProc
+	t.Cleanup(func() {
+		close(hang)
+		<-done
+		readProc = oldProc
+	})
+	readProc = func(string) ([]byte, error) {
+		defer close(done)
+		<-hang
+		return nil, errors.New("too late")
+	}
+	var code int
+	var stdout, stderr string
+	within(t, 2*time.Second, func() {
+		code, stdout, stderr = runCmd(t, "doctor")
+	})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "! whether a running wt-turret enforces is unknown:") || !strings.Contains(stdout, "no answer from the kernel") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
 // Deleting a table does not wait for that lock, but loading nf_tables does. Then
 // there is no table, and the administrator must be told something.
 func TestPanicFlushHangs(t *testing.T) {
