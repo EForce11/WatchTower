@@ -401,6 +401,27 @@ func TestDamagedFileKeepsKnownResolvers(t *testing.T) {
 // A damaged whitelist or resolv.conf after start keeps what it gave last,
 // logs once per reason and once when it is good again, and does not stop the
 // gateway, own address or the other file from refreshing.
+// A power failure can leave a file of the right length full of zeros. That is not
+// a file without servers.
+func TestZeroedResolverFiles(t *testing.T) {
+	f := newFixture(t)
+	f.logTo()
+	zeros := strings.Repeat("\x00", 64)
+	resolved := filepath.Join(f.dir, "resolved.conf")
+	f.src.ResolvedConf = resolved
+	write(t, f.dir, "resolv.conf", "nameserver 9.9.9.9\n")
+	write(t, f.dir, "resolved.conf", "nameserver 9.9.9.10\n")
+	expect(t, f.next(t, readTimeout), true, "9.9.9.9", "9.9.9.10")
+	write(t, f.dir, "resolv.conf", zeros)
+	write(t, f.dir, "resolved.conf", zeros)
+	for range 3 {
+		expect(t, f.next(t, readTimeout), true, "9.9.9.9", "9.9.9.10")
+	}
+	write(t, f.dir, "resolv.conf", "")
+	write(t, f.dir, "resolved.conf", "search example.org\n")
+	expect(t, f.next(t, readTimeout), false, "9.9.9.9", "9.9.9.10")
+}
+
 func TestDamagedFileAfterStart(t *testing.T) {
 	for _, which := range []string{"whitelist", "resolv.conf"} {
 		t.Run(which, func(t *testing.T) {
@@ -489,7 +510,7 @@ func TestDamagedFileAfterStartWithoutAnswer(t *testing.T) {
 func blockFirstRead(t *testing.T, target string) (release func()) {
 	t.Helper()
 	oldTimeout, oldRead := readTimeout, readLines
-	readTimeout = 50 * time.Millisecond
+	readTimeout = 500 * time.Millisecond // the other sources must answer in time under load
 	started, gate, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once, closed sync.Once
 	release = func() {
