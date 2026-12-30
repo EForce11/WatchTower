@@ -243,16 +243,35 @@ func mountID(f *os.File) (string, error) {
 // sameFile compares the inodes. It does not wait for a file system that never
 // answers: one of the files can be on one that belongs to a process.
 func sameFile(a, b *os.File) (bool, error) {
-	var st [2]unix.Statx_t
-	for i, f := range []*os.File{a, b} {
-		if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_INO, &st[i]); err != nil { //nolint:gosec // fd fits int
-			return false, fmt.Errorf("proc: stat the executable: %w", err)
-		}
-		if st[i].Mask&unix.STATX_INO == 0 {
-			return false, errors.New("proc: the file system does not tell the inode of the executable")
-		}
+	x, err := identify(int(a.Fd())) //nolint:gosec // fd fits int
+	if err != nil {
+		return false, err
 	}
-	return st[0].Dev_major == st[1].Dev_major && st[0].Dev_minor == st[1].Dev_minor && st[0].Ino == st[1].Ino, nil
+	y, err := identify(int(b.Fd())) //nolint:gosec // fd fits int
+	return x.same(y), err
+}
+
+// identity is what tells a file from others, and its number of hard links.
+type identity struct {
+	major, minor uint32
+	ino          uint64
+	links        uint32
+}
+
+func (a identity) same(b identity) bool {
+	return a.major == b.major && a.minor == b.minor && a.ino == b.ino
+}
+
+func identify(fd int) (identity, error) {
+	const want = unix.STATX_INO | unix.STATX_NLINK
+	var st unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, want, &st); err != nil {
+		return identity{}, fmt.Errorf("proc: stat the executable: %w", err)
+	}
+	if st.Mask&want != want {
+		return identity{}, errors.New("proc: the file system does not tell the inode of the executable")
+	}
+	return identity{st.Dev_major, st.Dev_minor, st.Ino, st.Nlink}, nil
 }
 
 // otherNames returns why f, which openTemp opened at path, may also have a name
