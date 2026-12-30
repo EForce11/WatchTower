@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -87,18 +88,15 @@ func protectedName(i Info, serviceUIDs []int) bool {
 // the mount namespace of Turret or PID 1. The latter is for a program that an
 // upgrade has replaced: its file is no longer at the path.
 //
-// The path can also be one that a process made up to make Turret hang while it
-// looks for it. The kernel has the path of a running file in its cache, so if it
-// surely has not, the file is not here either. If that cannot be told, the error
-// keeps the process alive. It cannot be told on a file system that is asked about
-// its names again, like NFS or overlayfs (see bounded.Find). The process chooses
-// its path, but not the file systems that are here below systemPrefixes.
-//
 // A path that was removed keeps deletedSuffix for good, also when the same file
 // got it back by another hard link. So both names count.
 func installed(i Info, exe *os.File) (bool, error) {
-	for _, path := range slices.Compact([]string{i.Exe, strings.TrimSuffix(i.Exe, deletedSuffix)}) {
-		if same, err := isAt(path, exe); err != nil || same {
+	same, err := isAt(i.Exe, exe, true)
+	if err != nil || same {
+		return same, err
+	}
+	if path, removed := strings.CutSuffix(i.Exe, deletedSuffix); removed {
+		if same, err = isAt(path, exe, false); err != nil || same {
 			return same, err
 		}
 	}
@@ -119,12 +117,22 @@ func installed(i Info, exe *os.File) (bool, error) {
 }
 
 // isAt reports whether exe is the file that the host has at path.
-func isAt(path string, exe *os.File) (bool, error) {
+//
+// The path can be one that a process made up to make Turret hang while it looks
+// for it. So the first look is only into the kernel's cache of names. held says
+// that the process runs exe by this very name: the kernel then keeps it in the
+// cache, so if it surely is not there, exe is not here either. It does not keep a
+// name that the file got later. For such a name, and if the cache gives no clear
+// answer, lookUp decides, and its error keeps the process alive.
+func isAt(path string, exe *os.File, held bool) (bool, error) {
 	fd, err := bounded.Find(path, 0)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
 		fd, err = unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
 	}
-	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, bounded.ErrNotCached) {
+	switch {
+	case errors.Is(err, bounded.ErrNotCached) && !held, errors.Is(err, unix.EAGAIN):
+		return lookUp(path, exe)
+	case errors.Is(err, bounded.ErrNotCached), leadsNowhere(err):
 		return false, nil
 	}
 	if err != nil {
@@ -133,4 +141,40 @@ func isAt(path string, exe *os.File) (bool, error) {
 	here := os.NewFile(uintptr(fd), path) //nolint:gosec // a valid descriptor
 	defer func() { _ = here.Close() }()
 	return sameFile(exe, here)
+}
+
+// lookUpTime is how long a kill waits for a look that can hang.
+const lookUpTime = 2 * time.Second
+
+// lookUps is for all kills together, so a look that hangs takes the place of
+// only one of them.
+var lookUps = bounded.New("look for the installed program", lookUpTime)
+
+// lookUp is isAt by a look that can ask the file system, and so hang while others
+// keep a directory locked.
+func lookUp(path string, exe *os.File) (bool, error) {
+	id, err := identify(int(exe.Fd())) //nolint:gosec // fd fits int
+	if err != nil {
+		return false, err
+	}
+	if id.links == 0 { // it has no name anywhere
+		return false, nil
+	}
+	return bounded.Do(lookUps, func() (bool, error) {
+		fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if leadsNowhere(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("proc: look for %s: %w", path, err)
+		}
+		defer func() { _ = unix.Close(fd) }()
+		here, err := identify(fd)
+		return here.same(id), err
+	})
+}
+
+// leadsNowhere reports whether err means that there is no file at a path.
+func leadsNowhere(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)
 }

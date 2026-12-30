@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/EForce11/WatchTower/internal/turret/bounded"
 )
 
 // These tests need no root, but user, mount and PID namespaces.
@@ -35,7 +37,12 @@ const (
 
 func init() {
 	helperRoles[roleHide] = func(path string) error {
-		if err := mountTmpfs(filepath.Dir(path)); err != nil {
+		dir := filepath.Dir(path)
+		if _, err := os.Lstat(dir); err != nil { // one that only it has
+			if err := errors.Join(mountTmpfs(filepath.Dir(dir)), os.Mkdir(dir, 0o755)); err != nil {
+				return err
+			}
+		} else if err := mountTmpfs(dir); err != nil {
 			return err
 		}
 		if err := copyFile("/proc/self/exe", path); err != nil {
@@ -243,10 +250,97 @@ func TestChanceDoesNotEndImmunity(t *testing.T) {
 		}
 	}
 	withOpenat2(t, func(int, string, *unix.OpenHow) (int, error) { return -1, unix.EAGAIN })
-	if err := killProcess(p.pid, p.path, p.start, nil); !errors.Is(err, unix.EAGAIN) {
-		t.Errorf("Kill without any answer: %v", err)
+	p.mustLive(t) // the file system is asked
+}
+
+// blind makes the kernel's cache of names lose name.
+func blind(t *testing.T, name string) {
+	withOpenat2(t, func(dir int, path string, how *unix.OpenHow) (int, error) {
+		if path == name {
+			return -1, unix.EAGAIN
+		}
+		return unix.Openat2(dir, path, how)
+	})
+}
+
+// The kernel does not keep a name in its cache that the file of a running process
+// got later. That it is not there means nothing.
+func TestImmunityOfNameThatLeftTheCache(t *testing.T) {
+	if !inside(t, 0) {
+		return
 	}
-	assertAlive(t, p.done)
+	for _, again := range []bool{true, false} {
+		p := startInstalled(t, "sshd", ownMountsOf(0))
+		keep := p.path + ".keep"
+		if err := errors.Join(os.Link(p.path, keep), os.Remove(p.path)); err != nil {
+			t.Fatal(err)
+		}
+		path := p.path
+		p.path += deletedSuffix
+		var err error
+		if again {
+			err = os.Link(keep, path)
+		} else {
+			err = copyFile("/proc/self/exe", path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		blind(t, "sshd")
+		if again {
+			p.mustLive(t)
+		} else {
+			p.mustDie(t)
+		}
+		_ = os.Remove(keep)
+		_ = os.Remove(path)
+	}
+}
+
+// Such a look can hang. Then the process stays alive, and other kills go on.
+func TestLookForInstalledProgramThatHangs(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	old := lookUps
+	lookUps = bounded.New("test", 200*time.Millisecond)
+	defer func() { lookUps = old }()
+	p := startInstalled(t, "sshd", ownMountsOf(0))
+	other := startInstalled(t, "other", nil)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		_, _ = bounded.Do(lookUps, func() (bool, error) { close(started); <-release; return false, nil })
+	}()
+	<-started
+	defer close(release)
+	blind(t, "sshd")
+	withoutAnswer := func() {
+		t.Helper()
+		bounded.Openat2 = func(int, string, *unix.OpenHow) (int, error) { return -1, unix.EAGAIN }
+		if err := killProcess(p.pid, p.path, p.start, nil); !errors.Is(err, bounded.ErrNoAnswer) {
+			t.Errorf("Kill: %v, want %v", err, bounded.ErrNoAnswer)
+		}
+		assertAlive(t, p.done)
+	}
+	withoutAnswer()
+	withoutAnswer()
+	other.mustDie(t)
+}
+
+// A symbolic link of the host at the made-up path must not save malware.
+func TestLinkOfHostDoesNotGiveImmunity(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	for name, to := range map[string]string{"dangling": "/nowhere/x", "loop": binDir + "loop", "proc": "/proc/self/cwd"} {
+		dir := binDir + name
+		p := run(t, "/proc/self/exe", roleHide+":"+dir+"/sshd", dir+"/sshd", ownMountsOf(0))
+		if err := os.Symlink(to, dir); err != nil {
+			t.Fatal(err)
+		}
+		p.mustDie(t)
+	}
 }
 
 // A path that this host does not have protects nobody.
