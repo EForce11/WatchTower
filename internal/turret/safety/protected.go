@@ -570,6 +570,9 @@ func parseResolv(path string) ([]netip.Addr, error) {
 
 // parseNameserver returns the address of a nameserver line of a resolv.conf.
 func parseNameserver(line string) (a netip.Addr, isServer bool, err error) {
+	if strings.IndexByte(line, 0) >= 0 { // like a file after a power failure: it can have had servers
+		return netip.Addr{}, true, errors.New("not text")
+	}
 	f := strings.Fields(line)
 	if len(f) < 2 || f[0] != "nameserver" {
 		return netip.Addr{}, false, nil
