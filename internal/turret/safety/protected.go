@@ -25,10 +25,12 @@ import (
 // Sources are the system inputs of Discover; injectable for tests.
 //
 // Asking each of them has a limit of readTimeout, because others can make it hang.
-// If there is no answer, what it said last stays protected. If it has not said
-// anything yet, Protected.Missing names it. For the first two, which ask the
-// kernel, an error is the same as no answer, and one list that lacks an address
-// proves nothing, see file.readKernel.
+// If there is no answer, what it said last stays protected. On a refresh (with
+// Previous), a damaged or unreadable file keeps what it said last too; at the
+// start it is an error. If a source has not given a usable answer yet,
+// Protected.Missing names it. For the first two, which ask the kernel, an error
+// is the same as no answer, and one list that lacks an address proves nothing,
+// see file.readKernel.
 type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error) // default systemInterfaceAddrs
 	Gateways       func() ([]netip.Addr, error)   // default systemGateways; see maxGateways
@@ -95,8 +97,8 @@ const (
 	numFiles
 )
 
-// readTimeout is how long Discover waits for each of them.
-const readTimeout = 2 * time.Second
+// readTimeout is how long Discover waits for each of them. A variable for tests.
+var readTimeout = 2 * time.Second
 
 // maxGateways is how many of the default gateways that the kernel has now are
 // protected; those that it had a refresh ago come on top. If there are more, the
@@ -122,20 +124,30 @@ func newFiles() *[numFiles]file {
 	return &fs
 }
 
-// read returns what parse makes of the file, or what it was the last time if there
-// is no usable answer in time.
-func (f *file) read(name string, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
+// read returns what parse makes of the file, or what it was the last time if it
+// does not answer in time, or on a refresh if it cannot be read or parsed. At
+// the start a damaged or unreadable file is an error.
+func (f *file) read(name string, refresh bool, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
 	switch {
 	case err == nil:
-		f.known, f.err, f.last = true, "", ps
+		f.known, f.last = true, ps
+		f.good(name, log)
 		return ps, nil
-	case !errors.Is(err, bounded.ErrNoAnswer):
+	case !refresh && !errors.Is(err, bounded.ErrNoAnswer):
 		f.err = ""
 		return nil, err
 	}
 	f.trouble(name, log, err)
 	return f.last, nil
+}
+
+// good logs once when a source that had trouble gives a usable answer again.
+func (f *file) good(name string, log *slog.Logger) {
+	if f.err != "" {
+		log.Info("reading protected addresses works again", "from", name, "count", len(f.last))
+		f.err = ""
+	}
 }
 
 // trouble logs err, once per reason until there is a usable answer again.
@@ -168,7 +180,8 @@ func (f *file) readKernel(name string, log *slog.Logger, most int, ask func() ([
 		f.trouble(name, log, fmt.Errorf("too many addresses: %d, only %d are protected", len(now), most))
 		return f.last
 	}
-	f.known, f.err = true, ""
+	f.known = true
+	f.good(name, log)
 	return f.last
 }
 
@@ -248,8 +261,9 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
 	kernel(fileGateways, "the routes of the kernel", maxGateways, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
+	refresh := src.Previous != nil
 	read := func(i int, name string, parse func(string) ([]netip.Prefix, error)) error {
-		more, err := files[i].read(name, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
+		more, err := files[i].read(name, refresh, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
 		if err == nil && !files[i].known {
 			missing = append(missing, name)
 		}
@@ -515,8 +529,10 @@ func openRegular(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-// readLines returns the file's lines; a missing file yields none.
-func readLines(path string) ([]string, error) {
+// readLines returns the file's lines; a missing file yields none. Replaced in tests.
+var readLines = readFileLines
+
+func readFileLines(path string) ([]string, error) {
 	f, err := openRegular(path, 0)
 	if f == nil {
 		return nil, err
