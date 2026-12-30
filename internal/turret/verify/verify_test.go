@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -308,6 +309,53 @@ func TestKeysThatOthersCanWrite(t *testing.T) {
 				t.Errorf("%q does not say how to correct it", err)
 			}
 		})
+	}
+}
+
+type fakeFileInfo struct {
+	mode os.FileMode
+	sys  any
+}
+
+func (f fakeFileInfo) Name() string       { return "a.pub" }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return f.sys }
+
+// File ownership counts both as root and as a non-root process.
+func TestOnlyOwnerWritesOwnerCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uid  uint32
+		euid int
+		want bool
+	}{
+		{"root process, root file", 0, 0, true},
+		{"root process, user file", 1000, 0, false},
+		{"user process, root file", 0, 1000, true},
+		{"user process, own file", 1000, 1000, true},
+		{"user process, other user file", 1001, 1000, false},
+	} {
+		if got := trustedOwner(tc.uid, tc.euid); got != tc.want {
+			t.Errorf("%s: trustedOwner(%d, %d) = %v, want %v", tc.name, tc.uid, tc.euid, got, tc.want)
+		}
+	}
+
+	euid := uint32(os.Geteuid())
+	const p = "/etc/watchtower/a.pub"
+	if err := onlyOwnerWrites(p, fakeFileInfo{mode: 0o600, sys: &syscall.Stat_t{Uid: 0}}); err != nil {
+		t.Errorf("root-owned: %v", err)
+	}
+	if err := onlyOwnerWrites(p, fakeFileInfo{mode: 0o600, sys: &syscall.Stat_t{Uid: euid}}); err != nil {
+		t.Errorf("self-owned: %v", err)
+	}
+	if err := onlyOwnerWrites(p, fakeFileInfo{mode: 0o600, sys: &syscall.Stat_t{Uid: euid + 1}}); err == nil || !strings.Contains(err.Error(), "chown root "+p) {
+		t.Errorf("other user: err = %v, want chown root %s", err, p)
+	}
+	if err := onlyOwnerWrites(p, fakeFileInfo{mode: 0o600, sys: nil}); err == nil {
+		t.Error("missing Stat_t must error")
 	}
 }
 

@@ -64,12 +64,19 @@ func ParsePublicKeyPEM(b []byte) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
+// trustedOwner reports whether a key or key directory owned by uid is trusted
+// by a process with effective user id euid: root, or this process's own user
+// (for tests), never another user.
+func trustedOwner(uid uint32, euid int) bool {
+	return uid == 0 || (euid >= 0 && int64(uid) == int64(euid))
+}
+
 // onlyOwnerWrites returns an error unless path, which is a key or its directory,
 // belongs to root or to this process's user and nobody else can write to it.
 // Whoever can do that can sign commands.
 func onlyOwnerWrites(path string, fi os.FileInfo) error {
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
+	if !ok || !trustedOwner(st.Uid, os.Geteuid()) {
 		return fmt.Errorf("%s does not belong to root, so others could replace a key; check it, then: chown root %s", path, path)
 	}
 	if fi.Mode().Perm()&0o022 != 0 {
