@@ -212,3 +212,41 @@ func TestInterruptedDumps(t *testing.T) {
 		}
 	}
 }
+
+// dump must report an interrupted or failed dump even when the callback saw no
+// error, and prefer the dump error over a callback error so complete retries it.
+func TestDumpErrors(t *testing.T) {
+	cbErr := errors.New("bad message")
+	for name, tc := range map[string]struct {
+		iterErr error
+		cbErr   error
+		want    error
+		seen    int
+	}{
+		"ok":                  {seen: 2},
+		"interrupted, no bad": {iterErr: nl.ErrDumpInterrupted, want: nl.ErrDumpInterrupted, seen: 2},
+		"interrupted and bad": {iterErr: nl.ErrDumpInterrupted, cbErr: cbErr, want: nl.ErrDumpInterrupted, seen: 1},
+		"bad only":            {cbErr: cbErr, want: cbErr, seen: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := executeIter
+			t.Cleanup(func() { executeIter = old })
+			executeIter = func(_ *nl.NetlinkRequest, _ uint16, f func([]byte) bool) error {
+				for range 2 {
+					if !f([]byte{1}) {
+						break
+					}
+				}
+				return tc.iterErr
+			}
+			calls := 0
+			err := dump(unix.RTM_GETROUTE, unix.RTM_NEWROUTE, &nl.RtMsg{}, func([]byte) error {
+				calls++
+				return tc.cbErr
+			})
+			if !errors.Is(err, tc.want) || calls != tc.seen {
+				t.Fatalf("err = %v (want %v), calls = %d (want %d)", err, tc.want, calls, tc.seen)
+			}
+		})
+	}
+}
