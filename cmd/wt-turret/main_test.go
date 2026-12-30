@@ -631,6 +631,72 @@ func TestRefreshProtectedRetriesSoonWhileAddressesAreMissing(t *testing.T) {
 	}
 }
 
+// A damaged whitelist or resolv.conf must not keep refreshProtected from
+// applying a new gateway and interface address.
+func TestRefreshProtectedAppliesNetworkChangeWithDamagedFile(t *testing.T) {
+	dir := t.TempDir()
+	wl := filepath.Join(dir, "whitelist.txt")
+	rc := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(wl, []byte("203.0.113.50\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rc, []byte("nameserver 9.9.9.9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testCfg()
+	cfg.WhitelistFile = wl
+	var mu sync.Mutex
+	own, gw := "10.1.0.5/24", "10.1.0.1"
+	var last *safety.Protected
+	discover := func() (*safety.Protected, error) {
+		mu.Lock()
+		a, g := own, gw
+		mu.Unlock()
+		p, err := safety.Discover(cfg, safety.Sources{
+			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix(a)}, nil },
+			Gateways:       func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr(g)}, nil },
+			ResolvConf:     rc, ResolvedConf: "/nonexistent",
+			Previous: last, Log: discardLogger(),
+		})
+		if err == nil {
+			last = p
+		}
+		return p, err
+	}
+	first, err := discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wl, []byte("not-an-ip\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	own, gw = "10.2.0.5/24", "10.2.0.1"
+	mu.Unlock()
+
+	set := &fakeSetter{done: make(chan struct{}, 1)}
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		refreshProtected(stop, time.Millisecond, first, discover, set, discardLogger())
+		close(finished)
+	}()
+	defer func() { close(stop); <-finished }()
+	select {
+	case <-set.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("new gateway and interface address were not applied while whitelist was damaged")
+	}
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	got := set.sets[len(set.sets)-1]
+	for _, want := range []string{"203.0.113.50/32", "10.2.0.5/32", "10.2.0.1/32"} {
+		if !slices.Contains(got, netip.MustParsePrefix(want)) {
+			t.Errorf("applied set %v misses %s", got, want)
+		}
+	}
+}
+
 func TestPanicFlushClearStateMovesBans(t *testing.T) {
 	stubFlush(t, func() error { return nil })
 	dir := t.TempDir()

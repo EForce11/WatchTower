@@ -2,6 +2,7 @@ package safety
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,7 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -390,6 +393,195 @@ func TestDamagedFileKeepsKnownResolvers(t *testing.T) {
 				p := f.next(t, readTimeout)
 				expect(t, p, true, "9.9.9.1", "9.9.9.2", "198.18.0.0", "198.18.0.29")
 				expect(t, p, false, "198.18.0.30")
+			}
+		})
+	}
+}
+
+// A damaged whitelist or resolv.conf after start keeps what it gave last,
+// logs once per reason and once when it is good again, and does not stop the
+// gateway, own address or the other file from refreshing.
+func TestDamagedFileAfterStart(t *testing.T) {
+	for _, which := range []string{"whitelist", "resolv.conf"} {
+		t.Run(which, func(t *testing.T) {
+			f := newFixture(t)
+			logs := f.logTo()
+			f.next(t, readTimeout)
+
+			// Network and the other file change while this file is damaged.
+			f.src.InterfaceAddrs = func() ([]netip.Prefix, error) {
+				return []netip.Prefix{netip.MustParsePrefix("192.168.2.23/24")}, nil
+			}
+			f.src.Gateways = func() ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("192.168.2.1")}, nil
+			}
+			var oldOwn, newOwn, newOther string
+			if which == "whitelist" {
+				oldOwn, newOwn, newOther = "203.0.113.50", "203.0.113.99", "8.8.8.8"
+				write(t, f.dir, "whitelist.txt", "not-an-ip\n")
+				write(t, f.dir, "resolv.conf", "nameserver 8.8.8.8\n")
+			} else {
+				oldOwn, newOwn, newOther = "9.9.9.9", "1.1.1.1", "203.0.113.60"
+				write(t, f.dir, "resolv.conf", "nameserver not-an-ip\n")
+				write(t, f.dir, "whitelist.txt", "203.0.113.60\n")
+			}
+
+			for range 2 {
+				p := f.next(t, readTimeout)
+				if len(p.Missing()) != 0 {
+					t.Fatalf("missing = %q, want none (file was known before)", p.Missing())
+				}
+				expect(t, p, true, oldOwn, "192.168.2.23", "192.168.2.1", newOther)
+			}
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
+				t.Fatalf("logged %d errors, want 1:\n%s", n, logs.String())
+			}
+
+			// A different error (unreadable) is logged once too.
+			savedPath := f.cfg.WhitelistFile
+			if which == "whitelist" {
+				f.cfg.WhitelistFile = f.dir
+			} else {
+				savedPath = f.src.ResolvConf
+				f.src.ResolvConf = f.dir
+			}
+			for range 2 {
+				p := f.next(t, readTimeout)
+				expect(t, p, true, oldOwn, "192.168.2.23", "192.168.2.1", newOther)
+			}
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 2 {
+				t.Fatalf("logged %d errors after new reason, want 2:\n%s", n, logs.String())
+			}
+
+			// Repaired: replaces what was kept and logs recovery once.
+			if which == "whitelist" {
+				f.cfg.WhitelistFile = savedPath
+				write(t, f.dir, "whitelist.txt", newOwn+"\n")
+			} else {
+				f.src.ResolvConf = savedPath
+				write(t, f.dir, "resolv.conf", "nameserver "+newOwn+"\n")
+			}
+			for range 2 {
+				p := f.next(t, readTimeout)
+				if len(p.Missing()) != 0 {
+					t.Fatalf("missing = %q", p.Missing())
+				}
+				expect(t, p, true, newOwn, "192.168.2.23", "192.168.2.1", newOther)
+				expect(t, p, false, oldOwn)
+			}
+			if n := strings.Count(logs.String(), "level=INFO"); n != 1 {
+				t.Fatalf("logged %d recovery entries, want 1:\n%s", n, logs.String())
+			}
+		})
+	}
+}
+
+// If a file did not answer at start and is damaged once it answers, it stays
+// in Missing() so new bans stay refused, while everything else still refreshes.
+func TestDamagedFileAfterStartWithoutAnswer(t *testing.T) {
+	for _, which := range []string{"whitelist", "resolv.conf"} {
+		t.Run(which, func(t *testing.T) {
+			oldTimeout, oldRead := readTimeout, readLines
+			readTimeout = 50 * time.Millisecond
+
+			f := newFixture(t)
+			logs := f.logTo()
+			target := f.cfg.WhitelistFile
+			if which == "resolv.conf" {
+				target = f.src.ResolvConf
+			}
+			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			readLines = func(path string) ([]string, error) {
+				if path == target {
+					blocked := false
+					once.Do(func() {
+						blocked = true
+						close(started)
+						<-release
+						close(done)
+					})
+					if blocked {
+						return nil, errors.New("too late")
+					}
+				}
+				return readFileLines(path)
+			}
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				select {
+				case <-started:
+					<-done
+				default:
+				}
+				readTimeout, readLines = oldTimeout, oldRead
+			})
+
+			p := f.next(t, 5*time.Second)
+			if !slices.Equal(p.Missing(), []string{target}) {
+				t.Fatalf("missing at start = %q, want [%s]", p.Missing(), target)
+			}
+
+			// Release the hanging start read, damage the file, and change the rest.
+			close(release)
+			<-done
+			f.src.InterfaceAddrs = func() ([]netip.Prefix, error) {
+				return []netip.Prefix{netip.MustParsePrefix("192.168.2.23/24")}, nil
+			}
+			f.src.Gateways = func() ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("192.168.2.1")}, nil
+			}
+			var wantErr, newOwn, newOther string
+			if which == "whitelist" {
+				wantErr, newOwn, newOther = "not-an-ip", "203.0.113.99", "8.8.8.8"
+				write(t, f.dir, "whitelist.txt", "not-an-ip\n")
+				write(t, f.dir, "resolv.conf", "nameserver 8.8.8.8\n")
+			} else {
+				wantErr, newOwn, newOther = "not-an-ip", "1.1.1.1", "203.0.113.60"
+				write(t, f.dir, "resolv.conf", "nameserver not-an-ip\n")
+				write(t, f.dir, "whitelist.txt", "203.0.113.60\n")
+			}
+
+			// Wait for the timed-out start call to free its slot so the damaged
+			// file is actually parsed.
+			for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				p = f.next(t, 5*time.Second)
+				if strings.Contains(logs.String(), wantErr) {
+					break
+				}
+				if time.Now().After(end) {
+					t.Fatalf("damaged file error never logged:\n%s", logs.String())
+				}
+			}
+			if !slices.Equal(p.Missing(), []string{target}) {
+				t.Fatalf("missing while damaged = %q, want [%s]", p.Missing(), target)
+			}
+			expect(t, p, true, "192.168.2.23", "192.168.2.1", newOther)
+			// Same damage again is not logged again.
+			p = f.next(t, 5*time.Second)
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 2 {
+				t.Fatalf("logged %d errors, want 2 (no answer + parse error):\n%s", n, logs.String())
+			}
+
+			// Once repaired, it leaves Missing() and logs recovery once.
+			if which == "whitelist" {
+				write(t, f.dir, "whitelist.txt", newOwn+"\n")
+			} else {
+				write(t, f.dir, "resolv.conf", "nameserver "+newOwn+"\n")
+			}
+			for range 2 {
+				p = f.next(t, 5*time.Second)
+				if len(p.Missing()) != 0 {
+					t.Fatalf("missing after repair = %q", p.Missing())
+				}
+				expect(t, p, true, newOwn, "192.168.2.23", "192.168.2.1", newOther)
+			}
+			if n := strings.Count(logs.String(), "level=INFO"); n != 1 {
+				t.Fatalf("logged %d recovery entries, want 1:\n%s", n, logs.String())
 			}
 		})
 	}
