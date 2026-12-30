@@ -171,15 +171,35 @@ func TestLastWords(t *testing.T) {
 // A background job that panics ends the process as well.
 func TestPanicOfAJobWritesTheLog(t *testing.T) {
 	var out testenv.LogBuffer
-	slow := make(chan struct{})
-	logs := logqueue.New(writerFunc(func(p []byte) (int, error) { <-slow; return out.Write(p) }))
+	writing, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	logs := logqueue.New(writerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(writing) })
+		<-release
+		return out.Write(p)
+	}))
 	defer logs.Close(logTimeout)
 	log := textLogger(logs)
-	jobs := withLastWords(logs, []func(context.Context){func(context.Context) { log.Error("last"); close(slow); panic("boom") }})
-	func() {
+	jobs := withLastWords(logs, []func(context.Context){func(context.Context) {
+		log.Error("last")
+		<-writing // the queue goroutine is blocked in Write now
+		panic("boom")
+	}})
+	panicked := make(chan struct{})
+	go func() {
+		defer close(panicked)
 		defer func() { _ = recover() }()
 		jobs[0](context.Background())
 	}()
+	<-writing
+	select {
+	case <-panicked:
+		close(release)
+		t.Fatal("job returned from panic before the log was written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-panicked
 	if !strings.Contains(out.String(), "msg=last") {
 		t.Fatalf("log = %q", out.String())
 	}
