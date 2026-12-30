@@ -292,15 +292,17 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 	ps = appendAddrs(ps, []netip.Addr{core})
 
-	wg, err := netip.ParsePrefix(cfg.WireGuardCIDR)
-	if err != nil {
-		return nil, fmt.Errorf("wireguard cidr %q: %w", cfg.WireGuardCIDR, err)
+	if cfg.WireGuardCIDR != "" { // "": no tunnel
+		wg, err := netip.ParsePrefix(cfg.WireGuardCIDR)
+		if err != nil {
+			return nil, fmt.Errorf("wireguard cidr %q: %w", cfg.WireGuardCIDR, err)
+		}
+		wgn, ok := normalize(wg)
+		if !ok {
+			return nil, fmt.Errorf("wireguard cidr %q: unusable prefix", cfg.WireGuardCIDR)
+		}
+		ps = append(ps, wgn)
 	}
-	wgn, ok := normalize(wg)
-	if !ok {
-		return nil, fmt.Errorf("wireguard cidr %q: unusable prefix", cfg.WireGuardCIDR)
-	}
-	ps = append(ps, wgn)
 
 	return &Protected{prefixes: dedupe(ps), missing: missing, resolved: resolved, resolvedErr: resolvedErr, files: files}, nil
 }
@@ -574,8 +576,11 @@ func parseNameserver(line string) (a netip.Addr, isServer bool, err error) {
 		return netip.Addr{}, true, errors.New("not text")
 	}
 	f := strings.Fields(line)
-	if len(f) < 2 || f[0] != "nameserver" {
+	if len(f) == 0 || f[0] != "nameserver" {
 		return netip.Addr{}, false, nil
+	}
+	if len(f) == 1 { // cut off
+		return netip.Addr{}, true, errors.New("nameserver without an address")
 	}
 	if a, err = netip.ParseAddr(f[1]); err != nil {
 		return netip.Addr{}, true, fmt.Errorf("nameserver %q: %w", f[1], err)
