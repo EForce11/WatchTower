@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -186,3 +188,104 @@ func TestPanicOfAJobWritesTheLog(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// serve must keep turret.lock until it has finished waiting for its log, and
+// wait at most logTimeout once.
+func TestServeKeepsLockUntilLogIsFlushed(t *testing.T) {
+	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	stubFirewall(t, func(nft.FloodPolicy, *slog.Logger) (nft.Firewall, error) { return nil, errors.New("stop") })
+
+	t.Run("lock stays held while log flushes", func(t *testing.T) {
+		stubMarker(t)
+		stubStart(t, panicflag.Now())
+		dir := t.TempDir()
+		cfgPath, _, _ := writeServeConfig(t, dir)
+		stateDir := filepath.Join(dir, "state")
+
+		writing, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		w := writerFunc(func(p []byte) (int, error) {
+			if strings.Contains(string(p), "wt-turret failed") {
+				once.Do(func() { close(writing) })
+				<-release
+			}
+			return len(p), nil
+		})
+		exited := make(chan int, 1)
+		go func() { exited <- run([]string{"serve", "--config", cfgPath}, w, w) }()
+
+		select {
+		case <-writing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("never logged failure")
+		}
+		// Give serveLogged time to return and run its defers.
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case code := <-exited:
+			close(release)
+			t.Fatalf("serve returned (%d) while log write was still blocked", code)
+		default:
+		}
+		if f, err := acquireLock(stateDir); !errors.Is(err, errLocked) {
+			if f != nil {
+				_ = f.Close()
+			}
+			close(release)
+			<-exited
+			t.Fatalf("turret.lock was released before log finished flushing (err=%v)", err)
+		}
+
+		close(release)
+		select {
+		case code := <-exited:
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("serve did not exit after log unblocked")
+		}
+		f, err := acquireLock(stateDir)
+		if err != nil {
+			t.Fatalf("lock still held after serve returned: %v", err)
+		}
+		_ = f.Close()
+	})
+
+	t.Run("waits at most logTimeout once", func(t *testing.T) {
+		stubMarker(t)
+		stubStart(t, panicflag.Now())
+		cfgPath, _, _ := writeServeConfig(t, t.TempDir())
+
+		writing, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		var once sync.Once
+		w := writerFunc(func(p []byte) (int, error) {
+			if strings.Contains(string(p), "wt-turret failed") {
+				once.Do(func() { close(writing) })
+				<-release
+			}
+			return len(p), nil
+		})
+		exited := make(chan int, 1)
+		go func() { exited <- run([]string{"serve", "--config", cfgPath}, w, w) }()
+
+		select {
+		case <-writing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("never logged failure")
+		}
+		began := time.Now()
+		select {
+		case code := <-exited:
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+		case <-time.After(3*logTimeout + time.Second):
+			t.Fatal("serve hung")
+		}
+		if d := time.Since(began); d < logTimeout-100*time.Millisecond || d >= 2*logTimeout-200*time.Millisecond {
+			t.Fatalf("waited %v for blocked log, want once (~%v)", d, logTimeout)
+		}
+	})
+}

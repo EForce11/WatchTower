@@ -611,15 +611,16 @@ func serve(args []string, stderr io.Writer) int {
 	// Everything goes through the queue, so that no output can hold up anything.
 	// It is also written if serve panics.
 	logs := logqueue.New(logOutput(stderr))
-	defer logs.Close(logTimeout)
+	closeLogs := sync.OnceFunc(func() { logs.Close(logTimeout) })
+	defer closeLogs()
 	log := slog.New(slog.NewTextHandler(logs, nil))
 	if stderr == io.Writer(os.Stderr) {
 		slog.SetDefault(log) // for packages without a logger of their own
 	}
-	return serveLogged(args, logs, log)
+	return serveLogged(args, logs, log, closeLogs)
 }
 
-func serveLogged(args []string, stderr *logqueue.Queue, log *slog.Logger) int {
+func serveLogged(args []string, stderr *logqueue.Queue, log *slog.Logger, closeLogs func()) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "/etc/watchtower/turret.yaml", "path to turret.yaml")
@@ -674,6 +675,9 @@ func serveLogged(args []string, stderr *logqueue.Queue, log *slog.Logger) int {
 		return 1
 	}
 	defer lock.Close()
+	// Wait for the log while turret.lock is still held: a background job that
+	// hangs must not wake up and write bans.json over that of a next daemon.
+	defer closeLogs()
 
 	// A panic-flush before this start ends with it. One since then counts: the
 	// engine heeds its marker. Only the daemon with the lock may do this.
