@@ -1112,6 +1112,11 @@ func (e *Engine) killAction(c *cmd) outcome {
 	// is refused because Turret is busy can be sent again.
 	var notBegun *outcome
 	begin := func() error {
+		if e.closed.Load() {
+			o := failed("%v", errClosed)
+			notBegun = &o
+			return errNotBegun
+		}
 		if o, ok := e.commit(c); !ok {
 			notBegun = &o
 			return errNotBegun
@@ -1135,6 +1140,9 @@ func (e *Engine) kill(c *cmd, pid int, begin func() error) outcome {
 		return applied("killed pid %d", pid)
 	}
 	set, err := e.iocSetCached()
+	if e.closed.Load() {
+		return failed("%v", errClosed)
+	}
 	if err != nil {
 		if e.d.Replay.Seen(c.id) {
 			return replayed()
