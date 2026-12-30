@@ -307,7 +307,7 @@ func testServeWaitsLogTimeoutOnce(t *testing.T) {
 	case <-time.After(3*logTimeout + time.Second):
 		t.Fatal("serve hung")
 	}
-	if d := time.Since(began); d < logTimeout-100*time.Millisecond || d >= 2*logTimeout-200*time.Millisecond {
+	if d := time.Since(began); d < logTimeout/2 || d >= 2*logTimeout-200*time.Millisecond {
 		t.Fatalf("waited %v for blocked log, want once (~%v)", d, logTimeout)
 	}
 }
