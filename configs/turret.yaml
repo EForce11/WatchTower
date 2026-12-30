@@ -32,7 +32,8 @@ state_dir: /var/lib/watchtower/turret
 # If you reach this host through a tunnel, add the public address of the
 # tunnel's other end: Turret does not protect it by itself.
 whitelist_file: /etc/watchtower/whitelist.txt
-# Management network; never blocked.
+# Management network (WireGuard or Tailscale); never blocked. If this host has no
+# such tunnel, set it to "": otherwise nothing from this range can be banned.
 wireguard_cidr: 10.8.0.0/24
 
 # Per-source kernel rate meters.

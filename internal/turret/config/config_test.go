@@ -236,6 +236,11 @@ func TestValidate(t *testing.T) {
 	if err := good().Validate(); err != nil {
 		t.Fatalf("good config: %v", err)
 	}
+	noTunnel := good()
+	noTunnel.WireGuardCIDR = ""
+	if err := noTunnel.Validate(); err != nil {
+		t.Fatalf("no tunnel: %v", err)
+	}
 	cases := []struct {
 		name string
 		mut  func(*Config)
@@ -245,6 +250,7 @@ func TestValidate(t *testing.T) {
 		{"hostname endpoint", func(c *Config) { c.CoreEndpoint = "core.example:50051" }, "must be an IP"},
 		{"endpoint no port", func(c *Config) { c.CoreEndpoint = "10.8.0.1" }, "core_endpoint"},
 		{"bad cidr", func(c *Config) { c.WireGuardCIDR = "not-a-cidr" }, "wireguard_cidr"},
+		{"mapped cidr", func(c *Config) { c.WireGuardCIDR = "::ffff:10.8.0.0/120" }, "IPv4 range"},
 		{"relative socket", func(c *Config) { c.SocketPath = "turret.sock" }, "socket_path"},
 		{"unknown flood mode", func(c *Config) { c.FloodGuard.Mode = "block" }, "flood_guard.mode"},
 		{"zero syn_rate", func(c *Config) { c.FloodGuard.SynRate = 0 }, "flood_guard.syn_rate"},
