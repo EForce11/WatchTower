@@ -35,8 +35,8 @@ import (
 type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error) // default systemInterfaceAddrs
 	Gateways       func() ([]netip.Addr, error)   // default systemGateways; see maxGateways
-	// ResolvConf is by default /etc/resolv.conf. If it is a link into the directory
-	// of ResolvedConf it is not read, see resolvers.
+	// ResolvConf is by default /etc/resolv.conf. If links lead from it into the
+	// directory of ResolvedConf, the file there is treated like ResolvedConf.
 	ResolvConf string
 	// ResolvedConf is where systemd-resolved lists the resolvers it asks; its
 	// /etc/resolv.conf names only itself. Default /run/systemd/resolve/resolv.conf.
@@ -70,10 +70,8 @@ func (src *Sources) fillDefaults() {
 // Protected is an immutable set of self-preservation prefixes. Discover
 // returns a new value each time, so readers may share one concurrently.
 type Protected struct {
-	prefixes    []netip.Prefix
-	missing     []string     // see Missing
-	resolved    []netip.Addr // the part from Sources.ResolvedConf
-	resolvedErr string       // what was wrong with that file
+	prefixes []netip.Prefix
+	missing  []string // see Missing
 
 	files *[numFiles]file // shared with the next Discover, which nobody reads meanwhile
 }
@@ -96,6 +94,7 @@ const (
 	fileGateways
 	fileResolv
 	fileResolved
+	fileStub // where fileResolv leads to, if that is in the directory of fileResolved
 	fileWhitelist
 	numFiles
 )
@@ -117,12 +116,17 @@ type file struct {
 	last  []netip.Prefix // what it said then; for the kernel see readKernel
 	found []netip.Prefix // only for the kernel: what its last usable answer had
 	err   string         // the last trouble that was logged; "" once good again
+
+	servers []netip.Addr  // only for resolvedServers: what it returned last
+	look    *bounded.Call // the same: for the proof that the file is missing, while call hangs
+	stub    string        // only for fileResolv: the path for fileStub, or ""
 }
 
 func newFiles() *[numFiles]file {
 	var fs [numFiles]file
 	for i := range fs {
 		fs[i].call = bounded.New("read protected addresses", readTimeout)
+		fs[i].look = bounded.New("look for the file of systemd-resolved", readTimeout)
 	}
 	return &fs
 }
@@ -132,9 +136,14 @@ func newFiles() *[numFiles]file {
 // the start a damaged or unreadable file is an error.
 func (f *file) read(name string, refresh bool, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
+	var stub *stubError
+	isStub := errors.As(err, &stub)
 	switch {
-	case err == nil:
-		f.known, f.last = true, ps
+	case err == nil || isStub:
+		f.known, f.last, f.stub = true, ps, ""
+		if isStub {
+			f.stub = stub.path
+		}
 		f.good(name, log)
 		return ps, nil
 	case !refresh && !errors.Is(err, bounded.ErrNoAnswer):
@@ -279,10 +288,16 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	); err != nil {
 		return nil, err
 	}
-	resolved, resolvedErr, known := resolvedServers(&src, &files[fileResolved])
-	ps = appendAddrs(ps, resolved)
-	if !known {
+	ps = appendAddrs(ps, resolvedServers(src.ResolvedConf, src.Log, &files[fileResolved], readResolved))
+	if !files[fileResolved].known {
 		missing = append(missing, src.ResolvedConf)
+	}
+	if stub := files[fileResolv].stub; stub != "" { // never missing: that would turn off new bans
+		ps = appendAddrs(ps, resolvedServers(stub, src.Log, &files[fileStub], func(path string) ([]netip.Addr, error) {
+			return readStub(path, src.ResolvedConf)
+		}))
+	} else {
+		files[fileStub].servers = nil
 	}
 
 	host, _, err := net.SplitHostPort(cfg.CoreEndpoint)
@@ -307,7 +322,7 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = append(ps, wgn)
 	}
 
-	return &Protected{prefixes: dedupe(ps), missing: missing, resolved: resolved, resolvedErr: resolvedErr, files: files}, nil
+	return &Protected{prefixes: dedupe(ps), missing: missing, files: files}, nil
 }
 
 var linkLocal4, linkLocal6 = netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("fe80::/10")
@@ -368,54 +383,69 @@ const (
 	maxResolved     = 32 // servers, with the ones known before
 )
 
-// resolvedServers returns the resolvers systemd-resolved asks. If its file is
+// resolvedServers returns the servers in a file of systemd-resolved. If it is
 // damaged or cut they are the ones known before and then the readable ones, and
-// what is wrong is returned, and logged once. known is false if the file has not answered
-// since the start.
-func resolvedServers(src *Sources, f *file) (servers []netip.Addr, trouble string, known bool) {
+// that is logged once per reason. f.known stays false until the file has answered.
+func resolvedServers(path string, log *slog.Logger, f *file, read func(string) ([]netip.Addr, error)) []netip.Addr {
 	type answer struct {
 		servers []netip.Addr
 		trouble error
 	}
-	var before Protected
-	if src.Previous != nil {
-		before = *src.Previous
-	}
 	a, err := bounded.Do(f.call, func() (a answer, _ error) {
-		a.servers, a.trouble = readResolved(src.ResolvedConf)
+		a.servers, a.trouble = read(path)
 		return a, nil
 	})
-	switch {
-	case err == nil:
-		servers, err = a.servers, a.trouble
+	if err == nil {
+		err = a.trouble
 		f.known = true
-	case bounded.AbsentFromTmpfs(src.ResolvedConf):
+	} else if absent, _ := bounded.Do(f.look, func() (bool, error) { return bounded.AbsentFromTmpfs(path), nil }); absent {
 		// Without systemd-resolved there is no such file. Another process can make
 		// the look for it hang, but not hide that.
 		err = nil
 		f.known = true
 	}
+	servers := a.servers
 	if err != nil { // a server that is not in it may have been
-		readable := servers
-		servers = slices.Clone(before.resolved)
-		for _, a := range readable {
+		servers = slices.Clone(f.servers)
+		for _, a := range a.servers {
 			if !slices.Contains(servers, a) {
 				servers = append(servers, a)
 			}
 		}
 	}
 	if len(servers) > maxResolved {
-		err = errors.Join(err, fmt.Errorf("more than %d servers in %s and from before: ignoring the rest", maxResolved, src.ResolvedConf))
-		servers = atMost(maxResolved, servers, before.resolved)
+		err = errors.Join(err, fmt.Errorf("more than %d servers in %s and from before: ignoring the rest", maxResolved, path))
+		servers = atMost(maxResolved, servers, f.servers)
 	}
-	if err == nil {
-		return servers, "", true
+	f.servers = servers
+	trouble := ""
+	if err != nil {
+		trouble = err.Error()
 	}
-	trouble = err.Error()
-	if trouble != before.resolvedErr {
-		src.Log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "err", err, "known", len(servers))
+	if trouble != "" && trouble != f.err {
+		log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "from", path, "err", err, "known", len(servers))
 	}
-	return servers, trouble, f.known
+	f.err = trouble
+	return servers
+}
+
+// readStub is readResolved for the file that /etc/resolv.conf leads to. Usually it
+// names only systemd-resolved itself. Without its stub listener it is a link to
+// resolved, which is read anyway. But where systemd-resolved is turned off, an
+// administrator may have written the real servers into it.
+func readStub(path, resolved string) ([]netip.Addr, error) {
+	if path == resolved {
+		return nil, nil
+	}
+	if target, err := os.Readlink(path); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		if filepath.Clean(target) == resolved {
+			return nil, nil
+		}
+	}
+	return readResolved(path)
 }
 
 // readResolved returns the servers in the first maxResolvedSize bytes of the file.
@@ -567,17 +597,24 @@ func readFileLines(path string, limit int64) ([]string, error) {
 	return lines, nil
 }
 
+// stubError says that /etc/resolv.conf leads to this path in the directory of
+// systemd-resolved. Whoever has that account could make a look at it hang, so it is
+// not read like a file of root, see readStub.
+type stubError struct{ path string }
+
+func (e *stubError) Error() string { return e.path + " belongs to systemd-resolved" }
+
 // resolvers is parseResolv for a path that can lead into the directory dir of
-// systemd-resolved, as /etc/resolv.conf usually does where that runs. It does not
-// touch the file there. That is Sources.ResolvedConf, which is read anyway, or names
-// only systemd-resolved itself, and whoever has that account could make a look at
-// it hang and so turn off new bans.
+// systemd-resolved, as /etc/resolv.conf usually does where that runs. Then the
+// error is a stubError.
 func resolvers(path, dir string) ([]netip.Addr, error) {
-	skip, err := leadsTo(path, filepath.Clean(dir))
-	if err != nil {
+	stub, absent, err := follow(path, filepath.Clean(dir))
+	switch {
+	case err != nil:
 		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	if skip {
+	case stub != "":
+		return nil, &stubError{stub}
+	case absent:
 		return nil, nil
 	}
 	return parseResolv(path)
@@ -586,11 +623,12 @@ func resolvers(path, dir string) ([]netip.Addr, error) {
 // maxLinks is how many symbolic links the kernel follows in a path.
 const maxLinks = 40
 
-// leadsTo follows the absolute path as the kernel does, one name after the other,
-// and reports whether a link leads it into the directory dir, or it comes to a name
-// that is surely missing. In a directory of /run that is no answer of the file system but a proof,
-// because every user can make the look for such a name hang.
-func leadsTo(path, dir string) (bool, error) {
+// follow follows the absolute path as the kernel does, one name after the other.
+// If a link leads it into the directory dir, it returns the path there, which it
+// does not touch. absent reports whether it comes to a name that is surely missing.
+// In a directory of /run that is no answer of the file system but a proof, because
+// every user can make the look for such a name hang.
+func follow(path, dir string) (inDir string, absent bool, err error) {
 	at, links := "/", 0 // at has no symbolic links
 	for rest := strings.Split(path, "/"); len(rest) > 0; {
 		name := rest[0]
@@ -600,8 +638,11 @@ func leadsTo(path, dir string) (bool, error) {
 			at = next
 			continue
 		}
-		if links > 0 && at == dir || bounded.AbsentFromTmpfs(next) {
-			return true, nil
+		if links > 0 && at == dir {
+			return filepath.Join(append([]string{next}, rest...)...), false, nil
+		}
+		if bounded.AbsentFromTmpfs(next) {
+			return "", true, nil
 		}
 		target, err := os.Readlink(next)
 		if err != nil { // no link, or something that reading the file tells better
@@ -610,14 +651,14 @@ func leadsTo(path, dir string) (bool, error) {
 		}
 		links++
 		if links > maxLinks {
-			return false, unix.ELOOP
+			return "", false, unix.ELOOP
 		}
 		if filepath.IsAbs(target) {
 			at = "/"
 		}
 		rest = append(strings.Split(target, "/"), rest...)
 	}
-	return false, nil
+	return "", false, nil
 }
 
 // parseResolv extracts nameserver addresses, at most maxResolved.

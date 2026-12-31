@@ -30,7 +30,7 @@ What sets it apart from per-host tools like Fail2Ban:
 - **One event model:** auth, web, process, file and network events share one schema with entities (host, user, process, IP, file).
 - **Detection-as-code:** rules are Sigma-compatible YAML, and each rule ships with positive and negative test samples.
 - **Deterministic authority:** a rule-based policy engine decides every action. AI is optional and advisory only.
-- **Bounded risk:** every automated action has a TTL. Destructive actions (kill process, isolate host, permanent ban) need an administrator's signature that Core cannot produce.
+- **Bounded risk:** every automated action has a TTL. Destructive actions (kill process, isolate host, permanent ban) need an administrator's signature that Core cannot produce. The one exception: Core can have a program killed that runs from a temp directory and is on its signed malware list.
 
 > **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not. On its own, Turret detects nothing except floods, and by default it only records those, so WatchTower does not protect a host yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.4). See the [Roadmap](#roadmap).
 
@@ -124,8 +124,9 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 
 | Host | `wt-turret` can |
 |------|-----------------|
-| Linux 5.8+ with nf_tables (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
-| Linux 5.3–5.7 (Ubuntu 20.04) | do everything, but every local user can make kills hang until their time limit, and `doctor` reports `private_procfs` as missing |
+| Linux 5.12+ with nf_tables (Debian 12+, Ubuntu 22.04+, RHEL/Rocky 9, current Fedora and Arch) | do everything |
+| Linux 5.8–5.11 (Debian 11) | do everything, but a local user can block the kill of malware in temp directories and, on hosts without systemd-resolved, new bans after a start |
+| Linux 5.3–5.7 (Ubuntu 20.04) | the same, but every local user can make kills hang until their time limit, and `doctor` reports `private_procfs` as missing |
 | Linux 4.18–5.2 (Debian 10, RHEL/Rocky 8) | ban, but not kill processes |
 | Containers without `CAP_NET_ADMIN` in their own network namespace | only observe: it enforces nothing |
 
