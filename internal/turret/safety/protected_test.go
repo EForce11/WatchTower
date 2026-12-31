@@ -521,7 +521,7 @@ func blockFirstRead(t *testing.T, target string) (release func()) {
 		case <-time.After(10 * time.Second): // Discover did not come so far
 		}
 	}
-	readLines = func(path string) ([]string, error) {
+	readLines = func(path string, limit int64) ([]string, error) {
 		if path == target {
 			blocked := false
 			once.Do(func() {
@@ -534,7 +534,7 @@ func blockFirstRead(t *testing.T, target string) (release func()) {
 				return nil, errors.New("too late")
 			}
 		}
-		return readFileLines(path)
+		return readFileLines(path, limit)
 	}
 	t.Cleanup(func() {
 		release()
@@ -630,4 +630,69 @@ func TestNameserverWithoutAddress(t *testing.T) {
 			t.Errorf("%q: %v, %v", line, isServer, err)
 		}
 	}
+}
+
+// /etc/resolv.conf is usually a link to a file of systemd-resolved. That account
+// must not be able to keep Turret from starting, or to turn off new bans.
+func TestDamagedResolvConfOfResolved(t *testing.T) {
+	many := func(n int) (s string) {
+		for i := range n {
+			s += fmt.Sprintf("nameserver 203.0.113.%d\n", 1+i)
+		}
+		return s
+	}
+	for name, body := range map[string]string{
+		"bad line": "nameserver bad\n", "cut": "nameserver", "zeros": "\x00\x00", "long line": strings.Repeat("x", 100<<10),
+		"large": strings.Repeat("#\n", 40<<10), "33 servers": many(33), "directory": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			logs := f.logTo()
+			dir := filepath.Join(f.dir, "resolve")
+			stub := filepath.Join(dir, "stub-resolv.conf")
+			f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
+			f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
+			mk := dir
+			if name == "directory" {
+				mk = stub
+			}
+			if err := errors.Join(os.MkdirAll(mk, 0o700), os.Symlink("resolve/stub-resolv.conf", f.src.ResolvConf)); err != nil {
+				t.Fatal(err)
+			}
+			write(t, dir, "resolv.conf", "nameserver 8.8.8.8\n")
+			if name != "directory" {
+				write(t, dir, "stub-resolv.conf", body)
+			}
+			for range 2 {
+				p := f.next(t, 5*time.Second)
+				if m := p.Missing(); len(m) != 0 {
+					t.Fatalf("missing %q", m)
+				}
+				expect(t, p, true, "8.8.8.8")
+			}
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || logs.Len() > 1000 {
+				t.Fatalf("logged %d errors, want 1:\n%.2000s", n, logs.String())
+			}
+
+			// The same file is an error if it is not one of systemd-resolved.
+			f.src.Previous, f.src.ResolvedConf = nil, filepath.Join(f.dir, "other", "resolv.conf")
+			if _, err := Discover(f.cfg, f.src); err == nil {
+				t.Fatal("started with a damaged file of root")
+			}
+		})
+	}
+}
+
+func TestResolvConfWith32Servers(t *testing.T) {
+	f := newFixture(t)
+	var b strings.Builder
+	for i := range maxResolved {
+		fmt.Fprintf(&b, "nameserver 203.0.113.%d\nnameserver 203.0.113.1\n", 1+i)
+	}
+	f.src.ResolvConf = write(t, f.dir, "resolv.conf", b.String())
+	p, err := Discover(f.cfg, f.src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, p, true, "203.0.113.1", "203.0.113.32")
 }
