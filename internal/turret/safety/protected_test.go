@@ -717,3 +717,51 @@ func TestResolvConfOfMaximalSize(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Only what leads into the directory of systemd-resolved is left out.
+func TestLinkedResolvConf(t *testing.T) {
+	for name, c := range map[string]struct {
+		links map[string]string // name: target, below the test's directory
+		read  bool
+		fails bool
+	}{
+		"relative":           {links: map[string]string{"etc/resolv.conf": "../run/nm/resolv.conf"}, read: true},
+		"linked directory":   {links: map[string]string{"etc/resolv.conf": "nm/resolv.conf", "etc/nm": "../run/nm"}, read: true},
+		"three links":        {links: map[string]string{"etc/resolv.conf": "a", "etc/a": "./b", "etc/b": "../run//nm/resolv.conf"}, read: true},
+		"dots after a link":  {links: map[string]string{"etc/resolv.conf": "x/../nm/resolv.conf", "etc/x": "../run/resolve"}, read: true},
+		"to resolved":        {links: map[string]string{"etc/resolv.conf": "../run/resolve/stub"}},
+		"two to resolved":    {links: map[string]string{"etc/resolv.conf": "a", "etc/a": "../run/resolve/stub"}},
+		"directory resolved": {links: map[string]string{"etc/resolv.conf": "r/stub", "etc/r": "../run/resolve"}},
+		"nowhere":            {links: map[string]string{"etc/resolv.conf": "../run/none/resolv.conf"}},
+		"loop":               {links: map[string]string{"etc/resolv.conf": "a", "etc/a": "resolv.conf"}, fails: true},
+		"below a file":       {links: map[string]string{"etc/resolv.conf": "../run/nm/resolv.conf/x"}, fails: true},
+		"root":               {links: map[string]string{"etc/resolv.conf": "/"}, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			var err error
+			for _, d := range []string{"etc", "run/nm", "run/resolve"} {
+				err = errors.Join(err, os.MkdirAll(filepath.Join(f.dir, d), 0o700))
+			}
+			for link, target := range c.links {
+				err = errors.Join(err, os.Symlink(target, filepath.Join(f.dir, link)))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, f.dir, "run/nm/resolv.conf", "nameserver 203.0.113.9\n")
+			write(t, f.dir, "run/resolve/stub", "nameserver bad\n")
+			f.src.ResolvConf = filepath.Join(f.dir, "etc", "resolv.conf")
+			f.src.ResolvedConf = write(t, f.dir, "run/resolve/resolv.conf", "nameserver 8.8.8.8\n")
+			p, err := Discover(f.cfg, f.src)
+			if (err != nil) != c.fails {
+				t.Fatalf("err = %v", err)
+			}
+			if err != nil {
+				return
+			}
+			expect(t, p, true, "8.8.8.8")
+			expect(t, p, c.read, "203.0.113.9")
+		})
+	}
+}

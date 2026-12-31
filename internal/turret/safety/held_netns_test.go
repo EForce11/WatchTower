@@ -150,6 +150,8 @@ func TestResolvConfLinksIntoHeldDirectory(t *testing.T) {
 			return disk, errors.Join(os.Mkdir(dir, 0o700), os.Symlink(filepath.Join(disk, "none"), filepath.Join(dir, "stub-resolv.conf")))
 		},
 		"not of systemd-resolved": func(dir string) (string, error) { return filepath.Dir(dir), nil },
+		"over two links":          func(dir string) (string, error) { return filepath.Dir(dir), nil },
+		"over a linked directory": func(dir string) (string, error) { return filepath.Dir(dir), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -160,10 +162,19 @@ func TestResolvConfLinksIntoHeldDirectory(t *testing.T) {
 			dir := filepath.Join(systemd, "resolve")
 			held, err := prepare(dir)
 			f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
-			if err := errors.Join(err, os.Symlink(filepath.Join(dir, "stub-resolv.conf"), f.src.ResolvConf)); err != nil {
+			target := filepath.Join(dir, "stub-resolv.conf")
+			switch name {
+			case "over two links":
+				err = errors.Join(err, os.Symlink(target, filepath.Join(f.dir, "second")))
+				target = "second"
+			case "over a linked directory": // like /etc/resolvconf/run
+				err = errors.Join(err, os.Symlink(dir, filepath.Join(f.dir, "run")))
+				target = "run/stub-resolv.conf"
+			}
+			if err := errors.Join(err, os.Symlink(target, f.src.ResolvConf)); err != nil {
 				t.Fatal(err)
 			}
-			if name != "not of systemd-resolved" {
+			if name != "not of systemd-resolved" && name != "over a linked directory" {
 				f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
 			}
 			defer heldlock.Dir(t, held)()

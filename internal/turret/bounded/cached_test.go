@@ -30,7 +30,7 @@ func TestKeepsNamesWithoutTheMounts(t *testing.T) {
 // If the kernel says that there is no such file, that is certain.
 func TestMissingFileIsAbsent(t *testing.T) {
 	defer func() { Openat2 = unix.Openat2 }()
-	for answer, want := range map[error]bool{unix.ENOENT: true, unix.ENOTDIR: true, unix.EACCES: false, unix.EINVAL: false, unix.EAGAIN: false, unix.EMFILE: false} {
+	for answer, want := range map[error]bool{unix.ENOENT: true, unix.ENOTDIR: false, unix.EACCES: false, unix.EINVAL: false, unix.EAGAIN: false, unix.EMFILE: false} {
 		Openat2 = func(int, string, *unix.OpenHow) (int, error) { return -1, answer }
 		if got := AbsentFromTmpfs("/run/none"); got != want {
 			t.Errorf("%v: absent = %v, want %v", answer, got, want)
