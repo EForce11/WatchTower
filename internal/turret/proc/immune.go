@@ -123,14 +123,13 @@ func installed(i Info, exe *os.File) (bool, error) {
 // that the process runs exe by this very name: the kernel then keeps it in the
 // cache, so if it surely is not there, exe is not here either. It does not keep a
 // name that the file got later. For such a name, and if the cache gives no clear
-// answer, lookUp decides, and its error keeps the process alive.
+// answer or cannot be asked, lookUp decides, and its error keeps the process alive.
 func isAt(path string, exe *os.File, held bool) (bool, error) {
 	fd, err := bounded.Find(path, 0)
-	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) { // see openBeneath
-		fd, err = unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
-	}
 	switch {
-	case errors.Is(err, bounded.ErrNotCached) && !held, errors.Is(err, unix.EAGAIN):
+	case errors.Is(err, bounded.ErrNotCached) && !held, errors.Is(err, unix.EAGAIN),
+		// The kernel cannot look only into its cache, see openBeneath.
+		errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EPERM):
 		return lookUp(path, exe)
 	case errors.Is(err, bounded.ErrNotCached), leadsNowhere(err):
 		return false, nil

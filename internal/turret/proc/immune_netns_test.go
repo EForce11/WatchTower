@@ -314,17 +314,15 @@ func TestLookForInstalledProgramThatHangs(t *testing.T) {
 	}()
 	<-started
 	defer close(release)
-	blind(t, "sshd")
-	withoutAnswer := func() {
-		t.Helper()
-		bounded.Openat2 = func(int, string, *unix.OpenHow) (int, error) { return -1, unix.EAGAIN }
+	// No clear answer, and kernels or seccomp filters without such looks. More
+	// kills than there are places for.
+	for _, no := range []error{unix.EAGAIN, unix.EINVAL, unix.ENOSYS, unix.EPERM} {
+		withOpenat2(t, func(int, string, *unix.OpenHow) (int, error) { return -1, no })
 		if err := killProcess(p.pid, p.path, p.start, nil); !errors.Is(err, bounded.ErrNoAnswer) {
-			t.Errorf("Kill: %v, want %v", err, bounded.ErrNoAnswer)
+			t.Errorf("Kill with %v: %v, want %v", no, err, bounded.ErrNoAnswer)
 		}
 		assertAlive(t, p.done)
 	}
-	withoutAnswer()
-	withoutAnswer()
 	other.mustDie(t)
 }
 
