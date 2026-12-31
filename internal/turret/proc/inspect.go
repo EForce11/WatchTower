@@ -19,7 +19,7 @@ type Info struct {
 	UID       int // the real one, in the user namespace of this process
 	Exe       string
 	StartTime uint64
-	Deleted   bool
+	Deleted   bool // or it cannot be told; /proc shows Exe with deletedSuffix
 	Memfd     bool
 	Kernel    bool // a kernel thread
 
@@ -143,7 +143,7 @@ func (i *Info) readExe(exe *os.File) error {
 		// A live file may legitimately be named "... (deleted)"; confirm
 		// through the inode (fail closed on error).
 		var st unix.Statx_t
-		err := unix.Statx(int(exe.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_NLINK, &st) //nolint:gosec // fd fits int
+		err := statx(int(exe.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_NLINK, &st) //nolint:gosec // fd fits int
 		if err != nil || st.Nlink == 0 {
 			i.Deleted = true
 			path = strings.TrimSuffix(path, deletedSuffix)

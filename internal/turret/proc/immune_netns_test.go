@@ -491,3 +491,41 @@ func TestImmunityOfFileLinkedAgain(t *testing.T) {
 		p.mustLive(t)
 	}
 }
+
+// A FUSE file system in a user namespace of its own tells root outside only its
+// device. That must not save the malware that runs from it.
+func TestFileSystemThatRefusesStat(t *testing.T) {
+	if !inside(t, 0) {
+		return
+	}
+	refuse := func(p target) {
+		var exe unix.Statx_t
+		if err := unix.Statx(unix.AT_FDCWD, fmt.Sprintf("/proc/%d/exe", p.pid), 0, unix.STATX_INO, &exe); err != nil {
+			t.Fatal(err)
+		}
+		statx = func(dir int, path string, flags, mask int, st *unix.Statx_t) error {
+			err := unix.Statx(dir, path, flags, mask, st)
+			if err == nil && st.Dev_major == exe.Dev_major && st.Dev_minor == exe.Dev_minor {
+				if mask != 0 {
+					return unix.EACCES
+				}
+				st.Mask, st.Ino, st.Nlink = 0, 0, 0
+			}
+			return err
+		}
+	}
+	defer func() { statx = unix.Statx }()
+
+	installed := startInstalled(t, "sshd", ownMountsOf(0))
+	hidden := startHidden(t, "sshd", ownMountsOf(0))
+	named := startHidden(t, "evil"+deletedSuffix, ownMountsOf(0))
+	refuse(installed) // on the same device: this cannot be told
+	if err := killProcess(installed.pid, installed.path, installed.start, nil); !errors.Is(err, unix.EACCES) {
+		t.Errorf("Kill the installed program: %v, want %v", err, unix.EACCES)
+	}
+	assertAlive(t, installed.done)
+	refuse(hidden)
+	hidden.mustDie(t)
+	refuse(named)
+	named.mustDie(t)
+}

@@ -116,11 +116,11 @@ func openIn(dir, path string) (*os.File, error) {
 //
 // A path that exists only where the process runs may lead into a directory here
 // that another process keeps locked, and looking there would hang. But the kernel
-// has the path of a running file in its cache, whatever the file system and
-// however little memory there is: the process holds on to the file and to all
+// has the path of a running file in its cache, however little memory there is: the process holds on to the file and to all
 // directories above it. So looking there is enough. EAGAIN means that the file
 // which runs is not at this path, or behind a mount, or that others changed mounts
-// at each look. Nothing is killed then.
+// at each look, or that the file system must be asked about its names again, like
+// NFS and FUSE. Nothing is killed then.
 //
 // It looks for one name at a time. A look fails if a mount changes while it
 // goes on, anywhere and in any namespace, so that one look for a path of many
@@ -248,7 +248,10 @@ func sameFile(a, b *os.File) (bool, error) {
 		return false, err
 	}
 	y, err := identify(int(b.Fd())) //nolint:gosec // fd fits int
-	return x.same(y), err
+	if err != nil {
+		return false, err
+	}
+	return x.same(y)
 }
 
 // identity is what tells a file from others, and its number of hard links.
@@ -256,22 +259,42 @@ type identity struct {
 	major, minor uint32
 	ino          uint64
 	links        uint32
+	unknown      error // why there is only the device
 }
 
-func (a identity) same(b identity) bool {
-	return a.major == b.major && a.minor == b.minor && a.ino == b.ino
+// same is an error if that cannot be told. Files on different devices differ,
+// whatever else is known.
+func (a identity) same(b identity) (bool, error) {
+	if a.major != b.major || a.minor != b.minor {
+		return false, nil
+	}
+	if err := errors.Join(a.unknown, b.unknown); err != nil {
+		return false, err
+	}
+	return a.ino == b.ino, nil
 }
 
+var statx = unix.Statx // replaced in tests
+
+// identify asks for the device alone if the file system does not tell more. A FUSE
+// file system in a user namespace of its own refuses the rest to root outside, and
+// the process that is to be killed can run from one.
 func identify(fd int) (identity, error) {
 	const want = unix.STATX_INO | unix.STATX_NLINK
+	const flags = unix.AT_EMPTY_PATH | unix.AT_STATX_DONT_SYNC
 	var st unix.Statx_t
-	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, want, &st); err != nil {
-		return identity{}, fmt.Errorf("proc: stat the executable: %w", err)
+	err := statx(fd, "", flags, want, &st)
+	if err == nil && st.Mask&want == want {
+		return identity{major: st.Dev_major, minor: st.Dev_minor, ino: st.Ino, links: st.Nlink}, nil
 	}
-	if st.Mask&want != want {
-		return identity{}, errors.New("proc: the file system does not tell the inode of the executable")
+	if err == nil {
+		err = errors.New("the file system does not tell the inode")
 	}
-	return identity{st.Dev_major, st.Dev_minor, st.Ino, st.Nlink}, nil
+	err = fmt.Errorf("proc: stat the executable: %w", err)
+	if statx(fd, "", flags, 0, &st) != nil {
+		return identity{}, err
+	}
+	return identity{major: st.Dev_major, minor: st.Dev_minor, unknown: err}, nil
 }
 
 // otherNames returns why f, which openTemp opened at path, may also have a name
