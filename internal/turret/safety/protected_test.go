@@ -361,7 +361,7 @@ func TestKnownResolversKeepTheirPlace(t *testing.T) {
 				t.Fatalf("%s protected = %v, want %v", a, hit, want)
 			}
 		}
-		if n := len(p.resolved); n > 32 {
+		if n := len(p.files[fileResolved].servers); n > 32 {
 			t.Fatalf("%d servers", n)
 		}
 		f.src.Previous = p
@@ -632,9 +632,8 @@ func TestNameserverWithoutAddress(t *testing.T) {
 	}
 }
 
-// /etc/resolv.conf is usually a link to a file of systemd-resolved, which Turret
-// does not read: that account must not be able to keep it from starting, or to turn
-// off new bans.
+// /etc/resolv.conf is usually a link to a file of systemd-resolved. That account
+// must not be able to keep Turret from starting, or to turn off new bans.
 func TestDamagedResolvConfOfResolved(t *testing.T) {
 	many := func(n int) (s string) {
 		for i := range n {
@@ -671,8 +670,8 @@ func TestDamagedResolvConfOfResolved(t *testing.T) {
 				}
 				expect(t, p, true, "8.8.8.8")
 			}
-			if logs.Len() != 0 {
-				t.Fatalf("logged %.2000s", logs.String())
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || logs.Len() > 1000 {
+				t.Fatalf("logged %d errors, want 1:\n%.2000s", n, logs.String())
 			}
 
 			// The same file is an error if it is not one of systemd-resolved.
@@ -764,4 +763,61 @@ func TestLinkedResolvConf(t *testing.T) {
 			expect(t, p, c.read, "203.0.113.9")
 		})
 	}
+}
+
+// Where systemd-resolved is turned off its files can stay, and an administrator who
+// edits /etc/resolv.conf writes through the link.
+func TestStubWithRealServers(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logTo()
+	dir := filepath.Join(f.dir, "resolve")
+	f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
+	f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
+	stub := filepath.Join(dir, "stub-resolv.conf")
+	if err := errors.Join(os.Mkdir(dir, 0o700), os.Symlink(stub, f.src.ResolvConf)); err != nil {
+		t.Fatal(err)
+	}
+	next := func(wantErrors int, server bool) {
+		t.Helper()
+		p := f.next(t, 5*time.Second)
+		if len(p.Missing()) != 0 {
+			t.Fatalf("missing %q", p.Missing())
+		}
+		expect(t, p, server, "203.0.113.9")
+		if n := strings.Count(logs.String(), "level=ERROR"); n != wantErrors {
+			t.Fatalf("logged %d errors, want %d:\n%s", n, wantErrors, logs.String())
+		}
+	}
+	write(t, dir, "stub-resolv.conf", "nameserver 203.0.113.9\n")
+	next(0, true)
+	write(t, dir, "stub-resolv.conf", "nameserver")
+	next(1, true) // keeps what it said last
+	next(1, true)
+	write(t, dir, "stub-resolv.conf", "nameserver 127.0.0.53\n")
+	next(1, false)
+
+	// Without the stub listener it is a link to the other file, which is no trouble.
+	write(t, dir, "resolv.conf", "nameserver 203.0.113.9\n")
+	for _, target := range []string{"resolv.conf", f.src.ResolvedConf} {
+		if err := errors.Join(os.Remove(stub), os.Symlink(target, stub)); err != nil {
+			t.Fatal(err)
+		}
+		next(1, true)
+	}
+	// Any other link is not followed.
+	other := write(t, f.dir, "other", "nameserver 203.0.113.77\n")
+	if err := errors.Join(os.Remove(stub), os.Symlink(other, stub)); err != nil {
+		t.Fatal(err)
+	}
+	p := f.next(t, 5*time.Second)
+	expect(t, p, false, "203.0.113.77")
+
+	// A file of its own again: nothing of the old one stays.
+	write(t, dir, "resolv.conf", "")
+	if err := errors.Join(os.Remove(f.src.ResolvConf), os.WriteFile(f.src.ResolvConf, []byte("nameserver 8.8.8.8\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	p = f.next(t, 5*time.Second)
+	expect(t, p, true, "8.8.8.8")
+	expect(t, p, false, "203.0.113.9")
 }
