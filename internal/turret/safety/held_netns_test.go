@@ -129,3 +129,54 @@ func TestMissingResolvedInHeldDirectory(t *testing.T) {
 		t.Errorf("missing = %q", p.Missing())
 	}
 }
+
+// /etc/resolv.conf is usually a link into the directory of systemd-resolved. Neither
+// that account nor, where the directory is missing, any other user must be able to
+// turn off new bans with a file there that does not answer.
+func TestResolvConfLinksIntoHeldDirectory(t *testing.T) {
+	run := onMount(t, "tmpfs")
+	if run == "" {
+		return
+	}
+	disk := t.TempDir()
+	if err := unix.Mount("ramfs", disk, "ramfs", 0, ""); err != nil { // /tmp can be a tmpfs
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(disk, unix.MNT_DETACH) }()
+	for name, prepare := range map[string]func(dir string) (held string, err error){
+		"no directory": func(dir string) (string, error) { return filepath.Dir(dir), nil },
+		"no file":      func(dir string) (string, error) { return dir, os.Mkdir(dir, 0o700) },
+		"link to a held directory": func(dir string) (string, error) {
+			return disk, errors.Join(os.Mkdir(dir, 0o700), os.Symlink(filepath.Join(disk, "none"), filepath.Join(dir, "stub-resolv.conf")))
+		},
+		"not of systemd-resolved": func(dir string) (string, error) { return filepath.Dir(dir), nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			systemd, err := os.MkdirTemp(run, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(systemd, "resolve")
+			held, err := prepare(dir)
+			f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
+			if err := errors.Join(err, os.Symlink(filepath.Join(dir, "stub-resolv.conf"), f.src.ResolvConf)); err != nil {
+				t.Fatal(err)
+			}
+			if name != "not of systemd-resolved" {
+				f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
+			}
+			defer heldlock.Dir(t, held)()
+			for range 2 {
+				p, err := Discover(f.cfg, f.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(p.Missing()) != 0 {
+					t.Errorf("missing = %q", p.Missing())
+				}
+				f.src.Previous = p
+			}
+		})
+	}
+}

@@ -632,8 +632,9 @@ func TestNameserverWithoutAddress(t *testing.T) {
 	}
 }
 
-// /etc/resolv.conf is usually a link to a file of systemd-resolved. That account
-// must not be able to keep Turret from starting, or to turn off new bans.
+// /etc/resolv.conf is usually a link to a file of systemd-resolved, which Turret
+// does not read: that account must not be able to keep it from starting, or to turn
+// off new bans.
 func TestDamagedResolvConfOfResolved(t *testing.T) {
 	many := func(n int) (s string) {
 		for i := range n {
@@ -670,8 +671,8 @@ func TestDamagedResolvConfOfResolved(t *testing.T) {
 				}
 				expect(t, p, true, "8.8.8.8")
 			}
-			if n := strings.Count(logs.String(), "level=ERROR"); n != 1 || logs.Len() > 1000 {
-				t.Fatalf("logged %d errors, want 1:\n%.2000s", n, logs.String())
+			if logs.Len() != 0 {
+				t.Fatalf("logged %.2000s", logs.String())
 			}
 
 			// The same file is an error if it is not one of systemd-resolved.
@@ -695,4 +696,24 @@ func TestResolvConfWith32Servers(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, p, true, "203.0.113.1", "203.0.113.32")
+}
+
+// The limit is on the size alone, not on the length of a line.
+func TestResolvConfOfMaximalSize(t *testing.T) {
+	f := newFixture(t)
+	const server = "nameserver 203.0.113.9\n"
+	for size, ok := range map[int]bool{maxResolvedSize: true, maxResolvedSize + 1: false} {
+		f.src.ResolvConf = write(t, f.dir, "resolv.conf", server+strings.Repeat("#", size-len(server)))
+		p, err := Discover(f.cfg, f.src)
+		if (err == nil) != ok {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		if ok {
+			expect(t, p, true, "203.0.113.9")
+		}
+	}
+	f.src.ResolvConf = write(t, f.dir, "resolv.conf", strings.Repeat("#", maxResolvedSize))
+	if _, err := Discover(f.cfg, f.src); err != nil {
+		t.Fatal(err)
+	}
 }
