@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -34,7 +35,9 @@ import (
 type Sources struct {
 	InterfaceAddrs func() ([]netip.Prefix, error) // default systemInterfaceAddrs
 	Gateways       func() ([]netip.Addr, error)   // default systemGateways; see maxGateways
-	ResolvConf     string                         // default /etc/resolv.conf
+	// ResolvConf is by default /etc/resolv.conf. If it is a link into the directory
+	// of ResolvedConf, damage is no error at the start either.
+	ResolvConf string
 	// ResolvedConf is where systemd-resolved lists the resolvers it asks; its
 	// /etc/resolv.conf names only itself. Default /run/systemd/resolve/resolv.conf.
 	// Its directory does not belong to root, so a symbolic link is not followed,
@@ -126,7 +129,7 @@ func newFiles() *[numFiles]file {
 
 // read returns what parse makes of the file, or what it was the last time if it
 // does not answer in time, or on a refresh if it cannot be read or parsed. At
-// the start a damaged or unreadable file is an error.
+// the start a damaged or unreadable file is an error, but not with errOfResolved.
 func (f *file) read(name string, refresh bool, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
 	switch {
@@ -134,6 +137,8 @@ func (f *file) read(name string, refresh bool, log *slog.Logger, parse func() ([
 		f.known, f.last = true, ps
 		f.good(name, log)
 		return ps, nil
+	case errors.Is(err, errOfResolved): // must not turn off new bans, see Sources.ResolvedConf
+		f.known = true
 	case !refresh && !errors.Is(err, bounded.ErrNoAnswer):
 		f.err = ""
 		return nil, err
@@ -271,7 +276,7 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		return err
 	}
 	if err := errors.Join(
-		read(fileResolv, src.ResolvConf, singles(parseResolv)),
+		read(fileResolv, src.ResolvConf, singles(func(path string) ([]netip.Addr, error) { return resolvers(path, filepath.Dir(src.ResolvedConf)) })),
 		read(fileWhitelist, cfg.WhitelistFile, parseWhitelist),
 	); err != nil {
 		return nil, err
@@ -359,7 +364,7 @@ func singles(parse func(string) ([]netip.Addr, error)) func(string) ([]netip.Pre
 	}
 }
 
-// Limits for Sources.ResolvedConf. A real file has a few lines.
+// Limits for Sources.ResolvedConf and ResolvConf. A real file has a few lines.
 const (
 	maxResolvedSize = 64 << 10
 	maxResolved     = 32 // servers, with the ones known before
@@ -532,16 +537,28 @@ func openRegular(path string, flags int) (*os.File, error) {
 }
 
 // readLines returns the file's lines; a missing file yields none. Replaced in tests.
+// With a limit, a file of more bytes is an error.
 var readLines = readFileLines
 
-func readFileLines(path string) ([]string, error) {
+func readFileLines(path string, limit int64) ([]string, error) {
 	f, err := openRegular(path, 0)
 	if f == nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 	var lines []string
-	sc := bufio.NewScanner(f)
+	var r io.Reader = f
+	if limit > 0 {
+		b, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		if int64(len(b)) > limit {
+			return nil, fmt.Errorf("%s is larger than %d bytes", path, limit)
+		}
+		r = bytes.NewReader(b)
+	}
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
 	}
@@ -551,20 +568,46 @@ func readFileLines(path string) ([]string, error) {
 	return lines, nil
 }
 
-// parseResolv extracts nameserver addresses.
+// errOfResolved marks the trouble with a file that belongs to systemd-resolved.
+var errOfResolved = errors.New("the file belongs to systemd-resolved")
+
+// resolvers is parseResolv for a path that can be a link into the directory dir of
+// systemd-resolved, as /etc/resolv.conf usually is where that runs.
+func resolvers(path, dir string) ([]netip.Addr, error) {
+	as, err := parseResolv(path)
+	if err == nil {
+		return as, nil
+	}
+	target, noLink := os.Readlink(path)
+	if noLink != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	if filepath.Dir(filepath.Clean(target)) == filepath.Clean(dir) {
+		err = fmt.Errorf("%w (%w)", err, errOfResolved)
+	}
+	return nil, err
+}
+
+// parseResolv extracts nameserver addresses, at most maxResolved.
 func parseResolv(path string) ([]netip.Addr, error) {
-	lines, err := readLines(path)
+	lines, err := readLines(path, maxResolvedSize)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]netip.Addr, 0, len(lines))
+	var out []netip.Addr
 	for _, l := range lines {
 		a, isServer, err := parseNameserver(l)
 		if err != nil {
 			return nil, fmt.Errorf("resolv.conf %s: %w", path, err)
 		}
-		if isServer {
+		if isServer && !slices.Contains(out, a) {
 			out = append(out, a)
+		}
+		if len(out) > maxResolved {
+			return nil, fmt.Errorf("resolv.conf %s: more than %d servers", path, maxResolved)
 		}
 	}
 	return out, nil
@@ -583,14 +626,14 @@ func parseNameserver(line string) (a netip.Addr, isServer bool, err error) {
 		return netip.Addr{}, true, errors.New("nameserver without an address")
 	}
 	if a, err = netip.ParseAddr(f[1]); err != nil {
-		return netip.Addr{}, true, fmt.Errorf("nameserver %q: %w", f[1], err)
+		return netip.Addr{}, true, fmt.Errorf("nameserver %.60q: no IP address", f[1])
 	}
 	return a.WithZone(""), true, nil
 }
 
 // parseWhitelist reads IPs and CIDRs, one per line, with # comments.
 func parseWhitelist(path string) ([]netip.Prefix, error) {
-	lines, err := readLines(path)
+	lines, err := readLines(path, 0)
 	if err != nil {
 		return nil, err
 	}
