@@ -567,28 +567,57 @@ func readFileLines(path string, limit int64) ([]string, error) {
 	return lines, nil
 }
 
-// resolvers is parseResolv for a path that can be a link into the directory dir of
-// systemd-resolved, as /etc/resolv.conf usually is where that runs. It does not
-// touch the file there. That names only systemd-resolved itself, or is a link to
-// Sources.ResolvedConf, which is read anyway, and whoever has that account could
-// make a look at it hang and so turn off new bans.
+// resolvers is parseResolv for a path that can lead into the directory dir of
+// systemd-resolved, as /etc/resolv.conf usually does where that runs. It does not
+// touch the file there. That is Sources.ResolvedConf, which is read anyway, or names
+// only systemd-resolved itself, and whoever has that account could make a look at
+// it hang and so turn off new bans.
 func resolvers(path, dir string) ([]netip.Addr, error) {
-	target, err := os.Readlink(path)
-	if err != nil { // no link, or missing
-		return parseResolv(path)
+	skip, err := leadsTo(path, filepath.Clean(dir))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(path), target)
-	}
-	target = filepath.Clean(target)
-	if strings.HasPrefix(target, "/var/run/") { // a link to /run
-		target = strings.TrimPrefix(target, "/var")
-	}
-	// Every user can make the look for a file that is missing in /run hang.
-	if filepath.Dir(target) == filepath.Clean(dir) || bounded.AbsentFromTmpfs(target) {
+	if skip {
 		return nil, nil
 	}
 	return parseResolv(path)
+}
+
+// maxLinks is how many symbolic links the kernel follows in a path.
+const maxLinks = 40
+
+// leadsTo follows the absolute path as the kernel does, one name after the other,
+// and reports whether a link leads it into the directory dir, or it comes to a name
+// that is surely missing. In a directory of /run that is no answer of the file system but a proof,
+// because every user can make the look for such a name hang.
+func leadsTo(path, dir string) (bool, error) {
+	at, links := "/", 0 // at has no symbolic links
+	for rest := strings.Split(path, "/"); len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		next := filepath.Join(at, name) // also for "", "." and ".."
+		if name == "" || name == "." || name == ".." {
+			at = next
+			continue
+		}
+		if links > 0 && at == dir || bounded.AbsentFromTmpfs(next) {
+			return true, nil
+		}
+		target, err := os.Readlink(next)
+		if err != nil { // no link, or something that reading the file tells better
+			at = next
+			continue
+		}
+		links++
+		if links > maxLinks {
+			return false, unix.ELOOP
+		}
+		if filepath.IsAbs(target) {
+			at = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return false, nil
 }
 
 // parseResolv extracts nameserver addresses, at most maxResolved.

@@ -206,7 +206,7 @@ func AbsentFromTmpfs(path string) bool {
 	if err == nil {
 		_ = unix.Close(fd)
 	}
-	return errors.Is(err, ErrNotCached) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
+	return errors.Is(err, ErrNotCached) || errors.Is(err, unix.ENOENT)
 }
 
 // isTmpfs reports whether dir is on a tmpfs, see FindOnTmpfs.
