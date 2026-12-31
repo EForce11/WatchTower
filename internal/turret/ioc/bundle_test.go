@@ -9,8 +9,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/testenv"
@@ -174,5 +176,20 @@ func TestLoadValidSignatureUndecodablePayload(t *testing.T) {
 	}
 	if _, err := Load(f.writeRaw(t, raw), f.ring); err == nil {
 		t.Fatal("undecodable payload accepted")
+	}
+}
+
+func TestLoadRefusesWhatIsNoBundle(t *testing.T) {
+	f := newFx(t)
+	fifo, large := filepath.Join(f.dir, "fifo"), filepath.Join(f.dir, "large")
+	if err := errors.Join(unix.Mkfifo(fifo, 0o600), os.WriteFile(large, nil, 0o600), os.Truncate(large, maxSize+1)); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		fifo: "not a regular file", f.dir: "not a regular file", "/dev/zero": "not a regular file", large: "larger than",
+	} {
+		if _, err := Load(path, f.ring); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Load(%s) = %v, want %q", path, err, want)
+		}
 	}
 }
