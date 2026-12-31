@@ -46,7 +46,10 @@ func kill(a *attempt, pid int, expectExe string, expectStart uint64, serviceUIDs
 	if err := checkImmune(i, exe, serviceUIDs); err != nil {
 		return err
 	}
-	if i.Exe != expectExe || i.StartTime != expectStart {
+	// Whether a file is deleted or only named so can be hidden from Turret (see
+	// identify). The sender saw what /proc shows, so that counts as well.
+	named := i.Exe == expectExe || (i.Deleted && i.Exe+deletedSuffix == expectExe)
+	if !named || i.StartTime != expectStart {
 		return ErrMismatch
 	}
 	step("verified")

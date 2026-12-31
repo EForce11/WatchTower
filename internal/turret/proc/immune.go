@@ -156,7 +156,7 @@ func lookUp(path string, exe *os.File) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if id.links == 0 { // it has no name anywhere
+	if id.unknown == nil && id.links == 0 { // it has no name anywhere
 		return false, nil
 	}
 	return bounded.Do(lookUps, func() (bool, error) {
@@ -169,7 +169,10 @@ func lookUp(path string, exe *os.File) (bool, error) {
 		}
 		defer func() { _ = unix.Close(fd) }()
 		here, err := identify(fd)
-		return here.same(id), err
+		if err != nil {
+			return false, err
+		}
+		return here.same(id)
 	})
 }
 
