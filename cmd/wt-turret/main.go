@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -738,7 +739,7 @@ func (r *refresher) refresh() {
 // install gives next to the engine if that has another set, or if it is time to
 // try the same one again.
 func (r *refresher) install(next *safety.Protected, retrying bool) error {
-	same := slices.Equal(next.Prefixes(), r.sent.Prefixes()) && slices.Equal(next.Missing(), r.sent.Missing())
+	same := samePrefixes(next.Prefixes(), r.sent.Prefixes()) && slices.Equal(next.Missing(), r.sent.Missing())
 	if same && (!r.due || !retrying) {
 		return nil
 	}
@@ -754,6 +755,16 @@ func (r *refresher) install(next *safety.Protected, retrying bool) error {
 	r.retry, r.retryAt = protectedRetryMin, time.Time{}
 	r.log.Info("protected set updated", "count", len(next.Prefixes()), "prefixes", listed(next.Prefixes(), maxLogPrefixes), "no_answer_from", next.Missing())
 	return nil
+}
+
+// samePrefixes reports whether a and b, neither of which has an entry twice, have
+// the same entries. Resolvers that are only listed in another order are no reason
+// for an update. It sorts a and b.
+func samePrefixes(a, b []netip.Prefix) bool {
+	order := func(p, q netip.Prefix) int { return cmp.Or(p.Addr().Compare(q.Addr()), p.Bits()-q.Bits()) }
+	slices.SortFunc(a, order)
+	slices.SortFunc(b, order)
+	return slices.Equal(a, b)
 }
 
 // planRetry sets when to try again, if something is left to do. retrying says that
