@@ -177,6 +177,9 @@ func (c Config) Validate() error { //nolint:gocritic // value receiver is the sp
 	if !filepath.IsAbs(c.SocketPath) {
 		return fmt.Errorf("turret config: socket_path %q must be absolute", c.SocketPath)
 	}
+	if !filepath.IsAbs(c.StateDir) {
+		return fmt.Errorf("turret config: state_dir %q must be absolute", c.StateDir)
+	}
 	host, _, err := net.SplitHostPort(c.CoreEndpoint)
 	if err != nil {
 		return fmt.Errorf("turret config: core_endpoint %q: %w", c.CoreEndpoint, err)
