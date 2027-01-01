@@ -27,6 +27,9 @@ type position struct {
 	level   int   // how many steps of damageSteps were skipped
 	damage  int64 // where the damage is, in µs
 	partial int64 // time of the entry that journalctl could not finish, in µs
+
+	olderEnds int  // how often journalctl failed in older boots
+	oneBoot   bool // of the older boots, read only that of last
 }
 
 // olderBoot reports whether the position is in a boot before the current one.
@@ -51,7 +54,8 @@ func (p *position) noteGone() {
 
 // start returns the arguments of journalctl, and sets up the check of the first
 // entry. Nothing that was read from outside becomes an argument, except a
-// cursor that parseCursor accepted, its time, and the boot ID of the kernel.
+// cursor that parseCursor accepted, its time and boot, and the boot ID of the
+// kernel.
 func (p *position) start(now time.Time, follow bool) []string {
 	args := []string{"--output=export"}
 	if follow {
@@ -76,8 +80,11 @@ func (p *position) start(now time.Time, follow bool) []string {
 	default:
 		args = append(args, "--no-tail", "--cursor="+p.last.raw)
 	}
-	if p.boot != "" && !p.olderBoot() {
+	switch {
+	case p.boot != "" && !p.olderBoot():
 		args = append(args, "_BOOT_ID="+p.boot)
+	case p.oneBoot:
+		args = append(args, "_BOOT_ID="+p.last.boot)
 	}
 	return args
 }
@@ -91,13 +98,16 @@ func (p *position) before(at int64) bool {
 
 // cursor is a journal cursor, such as s=…;i=6622;b=…;m=1df43db7d7;t=664082144a632;x=….
 // One without s and i is a mark: a time at which reading goes on, without an
-// entry.
+// entry. It can name the entry before it (ps, pi, pb, pt), whose number shows
+// what is missing.
 type cursor struct {
 	raw   string
 	seqID string // s: which sequence of numbers
 	seq   uint64 // i
 	boot  string // b
 	usec  int64  // t: when journald received the entry, in µs since 1970
+	mono  int64  // m: the same in µs since the boot; 0: unknown
+	prev  *cursor
 	where string // b, m, t and x, which stay when an entry moves to another file
 }
 
@@ -113,6 +123,15 @@ func mark(boot string, usec int64) cursor {
 		raw = "b=" + boot + ";" + raw
 	}
 	return cursor{raw: raw, boot: boot, usec: usec}
+}
+
+// after adds the entry before the mark.
+func (c cursor) after(e *cursor) cursor { //nolint:gocritic // returns a changed copy
+	if !e.isMark() {
+		c.raw += fmt.Sprintf(";ps=%s;pi=%x;pb=%s;pt=%x", e.seqID, e.seq, e.boot, e.usec)
+		c.prev = e
+	}
+	return c
 }
 
 func (c *cursor) isMark() bool { return c.seqID == "" }
@@ -142,10 +161,32 @@ func parseCursor(s string) (cursor, bool) {
 	if seq, err := strconv.ParseUint(parts["i"], 16, 64); err == nil {
 		c.seqID, c.seq = parts["s"], seq
 	}
+	if c.isMark() {
+		c.prev = entryBefore(parts)
+	}
+	if m, err := strconv.ParseInt(parts["m"], 16, 64); err == nil {
+		c.mono = m
+	}
 	if c.boot != "" && parts["m"] != "" && parts["x"] != "" {
 		c.where = strings.Join([]string{c.boot, parts["m"], parts["t"], parts["x"]}, ";")
 	}
 	return c, true
+}
+
+// entryBefore reads what after wrote.
+func entryBefore(parts map[string]string) *cursor {
+	seq, err := strconv.ParseUint(parts["pi"], 16, 64)
+	if err != nil || parts["ps"] == "" {
+		return nil
+	}
+	c := &cursor{seqID: parts["ps"], seq: seq}
+	if bootPattern.MatchString(parts["pb"]) {
+		c.boot = parts["pb"]
+	}
+	if t, err := strconv.ParseInt(parts["pt"], 16, 64); err == nil {
+		c.usec = t
+	}
+	return c
 }
 
 // same reports whether both are cursors of one entry. When journald moves its

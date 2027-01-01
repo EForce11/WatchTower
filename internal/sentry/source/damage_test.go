@@ -48,8 +48,9 @@ func TestDamagedEntryIsSkipped(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 	g := s.allGaps()
-	if len(g) != 1 || !strings.Contains(g[0].Reason, "damaged") || g[0].From.Unix() != t0+4 || g[0].To.Unix() != t0+6 {
-		t.Errorf("gaps %+v, want one from entry 4 to 6", g)
+	// The second one is from the numbers, and says how many.
+	if len(g) != 2 || g[1].Lost != 1 || !strings.Contains(g[0].Reason, "damaged") || g[0].From.Unix() != t0+4 || g[0].To.Unix() != t0+6 {
+		t.Errorf("gaps %+v, want one from entry 4 to 6, and one with the number", g)
 	}
 }
 
@@ -58,7 +59,7 @@ func TestLongDamageIsSkippedInSteps(t *testing.T) {
 	dir := t.TempDir()
 	// A journalctl that can print nothing but the newest entry.
 	script := filepath.Join(dir, "journalctl")
-	text := "#!/bin/sh\necho \"$*\" >>" + dir + "/calls\ncase \"$*\" in *--lines=1) echo __CURSOR=x; echo; exit 0;; esac\nexit 1\n"
+	text := "#!/bin/sh\necho \"$*\" >>" + dir + "/calls\ncase \"$*\" in *--lines=1*) echo __CURSOR=x; echo; exit 0;; esac\nexit 1\n"
 	if err := os.WriteFile(script, []byte(text), 0o700); err != nil {
 		t.Fatal(err)
 	}

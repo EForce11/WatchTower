@@ -10,8 +10,14 @@ const (
 	gapInterval = time.Minute     // at most one gap for missing numbers in this time
 	maxHoles    = 1024
 	maxSeqIDs   = 16
+	maxChains   = 16
 	// maxJump limits the difference of numbers that an unknown s may have.
 	maxJump = 10_000
+	// earlyBoot is the time after a boot in which the counter can jump without a
+	// loss: journald opens its files one by one, and goes on after the highest
+	// number in them. The file of a user is opened at the first login, so a later
+	// first login after journald counted anew looks like a possible loss.
+	earlyBoot = 5 * time.Minute
 	// maxLow is after how many low numbers in a row journald must have started
 	// to count anew.
 	maxLow = 100
@@ -21,18 +27,72 @@ const (
 // assumed to be lost; if its entry comes within settleTime, it is not. What is
 // lost is reported as one gap per gapInterval.
 type holes struct {
-	prev    cursor   // the entry with the highest number
-	seqIDs  []string // of the files that share the counter of prev
-	low     int      // entries in a row with a number below prev that filled no hole
-	open    []hole   // assumed, oldest first
-	handled string   // cursor of the last entry
+	chains  []chain // the last used one is at the end
+	made    int     // chains so far
+	open    []hole  // assumed, oldest first
+	handled string  // cursor of the last entry
 
-	lost       Gap // not reported yet
+	lost       loss // not reported yet
 	lastReport time.Time
 }
 
+// chain is a sequence of entries that one counter of journald numbered. Older
+// boots with overlapping clocks are read mixed, so several can be in use.
+type chain struct {
+	id     int
+	prev   cursor   // the entry with the highest number
+	seqIDs []string // of the files that share the counter
+	low    int      // entries in a row with a number below prev that filled no hole
+}
+
+func newHoles(last cursor) holes { //nolint:gocritic // a copy is kept
+	h := holes{handled: last.raw}
+	h.restart(&last)
+	return h
+}
+
+// last returns the entry with the highest number of the last used chain.
+func (h *holes) last() *cursor {
+	if len(h.chains) == 0 {
+		return &cursor{}
+	}
+	c := h.chains[len(h.chains)-1].prev
+	return &c
+}
+
+// restart forgets all chains and starts one at c, or at the entry before it if
+// c is a mark.
+func (h *holes) restart(c *cursor) {
+	h.chains = nil
+	if c.prev != nil {
+		c = c.prev
+	}
+	if !c.isMark() {
+		h.start(c)
+	}
+}
+
+func (h *holes) start(c *cursor) {
+	if len(h.chains) >= maxChains {
+		h.chains = h.chains[1:]
+	}
+	h.made++
+	h.chains = append(h.chains, chain{id: h.made, prev: *c, seqIDs: []string{c.seqID}})
+}
+
+// loss sums up holes.
+type loss struct {
+	any      bool
+	count    uint64
+	unsure   bool // the numbers of some do not tell how many
+	noTime   bool // the clock was set back in one of them
+	from, to int64
+}
+
 // hole is a range of missing numbers, with the times of the entries around it.
+// If hi is below lo, it is not known whether and how many entries are missing.
 type hole struct {
+	chain    int
 	lo, hi   uint64
 	from, to int64
 	noticed  time.Time
@@ -43,56 +103,85 @@ func (h *holes) add(c cursor, now time.Time) { //nolint:gocritic // a copy is ke
 	if c.isMark() {
 		return
 	}
-	defer h.remember(c.seqID)
+	i := h.find(&c)
+	if i < 0 {
+		k := h.ofBoot(&c)
+		if k < 0 {
+			h.start(&c)
+			return
+		}
+		// A boot has one counter, so it jumped. Early on that is normal.
+		if c.mono <= 0 || c.mono >= earlyBoot.Microseconds() {
+			h.push(hole{0, 1, 0, h.chains[k].prev.usec, c.usec, now})
+		}
+		h.chains[k].prev, h.chains[k].low = c, 0
+		i = k
+	}
+	ch := h.chains[i]
+	h.chains = append(slices.Delete(h.chains, i, i+1), ch)
+	h.next(&h.chains[len(h.chains)-1], &c, now)
+}
+
+// next adds c to its chain.
+func (h *holes) next(ch *chain, c *cursor, now time.Time) {
+	if !slices.Contains(ch.seqIDs, c.seqID) {
+		ch.seqIDs = append(ch.seqIDs[max(0, len(ch.seqIDs)-maxSeqIDs+1):], c.seqID)
+	}
 	switch {
-	case !h.comparable(&c):
-		h.prev, h.low, h.seqIDs = c, 0, nil
-	case c.seq > h.prev.seq:
-		if c.seq > h.prev.seq+1 {
-			if len(h.open) >= maxHoles {
-				h.settle(1)
-			}
-			h.open = append(h.open, hole{h.prev.seq + 1, c.seq - 1, h.prev.usec, c.usec, now})
+	case c.seq > ch.prev.seq:
+		if c.seq > ch.prev.seq+1 {
+			h.push(hole{ch.id, ch.prev.seq + 1, c.seq - 1, ch.prev.usec, c.usec, now})
 		}
-		h.prev, h.low = c, 0
-	case !h.fill(c.seq):
-		h.low++
-		if h.low >= maxLow {
-			h.prev, h.low = c, 0
+		ch.prev, ch.low = *c, 0
+	case !h.fill(ch.id, c.seq):
+		ch.low++
+		if ch.low >= maxLow {
+			ch.prev, ch.low = *c, 0
 		}
 	}
 }
 
-// comparable reports whether the number of c comes from the counter of prev.
-// journald counts the entries of all its files together, but a file of a user
-// can have an s of its own, so another s in the same boot counts too. Early in
-// a boot, however, journald can write to /run with a counter of its own before
-// it goes on in /var. An s that is new and far away is taken for that.
-func (h *holes) comparable(c *cursor) bool {
-	if h.prev.isMark() || c.isMark() {
-		return false
+func (h *holes) push(o hole) {
+	if len(h.open) >= maxHoles {
+		h.settle(1)
 	}
-	if c.seqID == h.prev.seqID || slices.Contains(h.seqIDs, c.seqID) {
-		return true
-	}
-	return c.boot != "" && c.boot == h.prev.boot && max(c.seq, h.prev.seq)-min(c.seq, h.prev.seq) <= maxJump
+	h.open = append(h.open, o)
 }
 
-func (h *holes) remember(seqID string) {
-	if slices.Contains(h.seqIDs, seqID) {
-		return
+// find returns the chain whose counter numbered c, or -1. journald counts the
+// entries of all its files together, but a file of a user can have an s of its
+// own, so another s in the same boot counts too, unless it is new and far away:
+// add handles such a jump. Another s in another boot says nothing, and a loss
+// there cannot be recognized.
+func (h *holes) find(c *cursor) int {
+	if c.isMark() {
+		return -1
 	}
-	if len(h.seqIDs) >= maxSeqIDs {
-		h.seqIDs = h.seqIDs[1:]
+	if i := h.ofBoot(c); i >= 0 {
+		p := &h.chains[i].prev
+		if slices.Contains(h.chains[i].seqIDs, c.seqID) || max(c.seq, p.seq)-min(c.seq, p.seq) <= maxJump {
+			return i
+		}
+		return -1
 	}
-	h.seqIDs = append(h.seqIDs, seqID)
+	for i := len(h.chains) - 1; i >= 0; i-- {
+		if slices.Contains(h.chains[i].seqIDs, c.seqID) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ofBoot returns the chain that is in the boot of c, or -1.
+func (h *holes) ofBoot(c *cursor) int {
+	return slices.IndexFunc(h.chains, func(ch chain) bool { return c.boot != "" && ch.prev.boot == c.boot })
 }
 
 // fill takes back that seq is missing.
-func (h *holes) fill(seq uint64) bool {
+func (h *holes) fill(chain int, seq uint64) bool {
 	for i := range h.open {
 		o := &h.open[i]
-		if seq < o.lo || seq > o.hi {
+		if o.chain != chain || seq < o.lo || seq > o.hi {
 			continue
 		}
 		rest := *o
@@ -116,15 +205,19 @@ func (h *holes) fill(seq uint64) bool {
 
 // settle counts the n oldest holes as lost.
 func (h *holes) settle(n int) {
+	l := &h.lost
 	for _, o := range h.open[:n] {
-		from, to := time.UnixMicro(o.from), time.UnixMicro(o.to)
-		if h.lost.Lost == 0 || from.Before(h.lost.From) {
-			h.lost.From = from
+		if !l.any {
+			l.from, l.to = o.from, o.to
 		}
-		if h.lost.Lost == 0 || to.After(h.lost.To) {
-			h.lost.To = to
+		l.any = true
+		l.from, l.to = min(l.from, o.from), max(l.to, o.to)
+		l.noTime = l.noTime || o.from > o.to
+		if o.hi < o.lo {
+			l.unsure = true
+		} else {
+			l.count += o.hi - o.lo + 1
 		}
-		h.lost.Lost += o.hi - o.lo + 1
 	}
 	h.open = append(h.open[:0], h.open[n:]...)
 }
@@ -137,16 +230,41 @@ func (h *holes) due(now time.Time, all bool) (Gap, bool) {
 		n++
 	}
 	h.settle(n)
-	first := h.lastReport.IsZero()
-	if h.lost.Lost == 0 || (!all && !first && now.Sub(h.lastReport) < gapInterval) {
+	l, first := h.lost, h.lastReport.IsZero()
+	if !l.any || (!all && !first && now.Sub(h.lastReport) < gapInterval) {
 		return Gap{}, false
 	}
-	g := h.lost
-	g.Source = journaldSource
-	g.Reason = "entries were removed from the journal before they were read"
+	g := Gap{Source: journaldSource, Lost: l.count}
+	g.Reason = "the numbers of the entries show that some are missing: removed from the journal before they were read, or damaged"
+	switch {
+	case l.count == 0:
+		g.Reason = "entries may be missing: the journal goes on with numbers that do not fit"
+	case l.unsure:
+		g.Reason += ", and more may be missing"
+	}
 	if !first && now.Sub(h.lastReport) < 5*gapInterval {
 		g.Reason += ", or they are in a journal file that Sentry may not read"
 	}
-	h.lost, h.lastReport = Gap{}, now
+	if l.noTime {
+		g.Reason += "; the clock was set back, so the time is not known"
+	} else {
+		g.From, g.To = span(l.from, l.to)
+	}
+	h.lost, h.lastReport = loss{}, now
 	return g, true
+}
+
+// span returns the times of a gap, given in µs; 0 means unknown. If the clock
+// was set back in between, they say nothing, and both are left empty.
+func span(from, to int64) (f, t time.Time) {
+	if from > 0 && to > 0 && from > to {
+		return f, t
+	}
+	if from > 0 {
+		f = time.UnixMicro(from)
+	}
+	if to > 0 {
+		t = time.UnixMicro(to)
+	}
+	return f, t
 }
