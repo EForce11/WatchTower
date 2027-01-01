@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -72,27 +73,7 @@ type HTTP struct {
 	Forward ForwardMode `yaml:"forward"`
 }
 
-// Prefixes is a list of address ranges. A single address is a range of one.
-type Prefixes []netip.Prefix
-
-// UnmarshalYAML implements yaml.Unmarshaler, so that an error names the key.
-func (p *Prefixes) UnmarshalYAML(n *yaml.Node) error {
-	var list []string
-	if err := n.Decode(&list); err != nil {
-		return fmt.Errorf("proxies.trusted: %w", err)
-	}
-	out := make(Prefixes, 0, len(list))
-	for i, s := range list {
-		r, err := parseRange(s)
-		if err != nil {
-			return fmt.Errorf("proxies.trusted[%d]: %q is not an address or a range such as 172.18.0.0/16: %w", i, s, err)
-		}
-		out = append(out, r)
-	}
-	*p = out
-	return nil
-}
-
+// parseRange accepts a range, or an address as a range of one.
 func parseRange(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
 		return netip.ParsePrefix(s)
@@ -109,8 +90,8 @@ func parseRange(s string) (netip.Prefix, error) {
 
 // Proxies lists the reverse proxies whose X-Forwarded-For counts.
 type Proxies struct {
-	Trusted    Prefixes `yaml:"trusted"`
-	Cloudflare bool     `yaml:"cloudflare"`
+	Trusted    []netip.Prefix `yaml:"trusted"`
+	Cloudflare bool           `yaml:"cloudflare"`
 }
 
 // FIM selects the watched files. A path may be a pattern of path/filepath.
@@ -162,14 +143,17 @@ func Load(path string) (Config, error) {
 	}
 	c := defaults()
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	switch err := dec.Decode(&c); {
+	var doc yaml.Node
+	switch err := dec.Decode(&doc); {
 	case errors.Is(err, io.EOF): // nothing but comments
 	case err != nil:
 		return Config{}, fmt.Errorf("parse sentry config %s: %w", path, err)
 	default:
 		if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 			return Config{}, fmt.Errorf("parse sentry config %s: only one YAML document is allowed", path)
+		}
+		if err := decode(doc.Content[0], reflect.ValueOf(&c).Elem(), ""); err != nil {
+			return Config{}, fmt.Errorf("parse sentry config %s: line %w", path, err)
 		}
 	}
 	if err := c.Validate(); err != nil {
