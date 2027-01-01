@@ -82,6 +82,14 @@ var panicMarker = panicflag.DefaultPath
 // daemonSocket is where doctor, which reads no configuration, looks for a daemon.
 var daemonSocket = "/run/watchtower/turret.sock"
 
+// renameNoReplace and removeFile are what moveAside uses; replaced in tests.
+var (
+	renameNoReplace = func(from, to string) error {
+		return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	}
+	removeFile = os.Remove
+)
+
 // doctorStateDir is the state directory that doctor, which reads no
 // configuration, checks; replaced in tests.
 var doctorStateDir = defaultStateDir
@@ -337,10 +345,10 @@ func panicFlush(args []string, stdout, stderr io.Writer) int {
 func moveAside(src, name string) (to string, err error) {
 	to = name
 	for n := 2; ; n++ {
-		err = unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+		err = renameNoReplace(src, to)
 		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) { // the file system cannot
 			if err = os.Link(src, to); err == nil {
-				err = os.Remove(src)
+				err = removeLinked(src, to)
 			}
 		}
 		if !errors.Is(err, os.ErrExist) || n > 1000 {
@@ -352,6 +360,28 @@ func moveAside(src, name string) (to string, err error) {
 		return to, fmt.Errorf("move %s to %s: %w", src, to, err)
 	}
 	return to, nil
+}
+
+// removeLinked removes src, which has the name to as well. If that fails, to is
+// removed again, but only while src is still the same file: otherwise to is the
+// only name of the ban state, which is then moved, or an old copy worth keeping.
+func removeLinked(src, to string) error {
+	err := removeFile(src)
+	if err == nil {
+		return nil
+	}
+	from, errFrom := os.Lstat(src)
+	if errors.Is(errFrom, os.ErrNotExist) {
+		return nil
+	}
+	link, errLink := os.Lstat(to)
+	if errFrom != nil || errLink != nil || !os.SameFile(from, link) {
+		return fmt.Errorf("%w; %s is kept", err, to)
+	}
+	if errUndo := removeFile(to); errUndo != nil {
+		return errors.Join(err, fmt.Errorf("%s is kept as well: %w", to, errUndo))
+	}
+	return err
 }
 
 type movedState struct {
