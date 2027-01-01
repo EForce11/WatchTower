@@ -1,0 +1,216 @@
+package source
+
+import (
+	"bytes"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
+)
+
+// maxComm is the length to which the kernel cuts _COMM.
+const maxComm = 15
+
+// trustOf decides who wrote an entry (design §3.1 and §3.3). journald sets the
+// fields that start with an underscore from kernel data; all others are up to
+// the writer. A UID of 0 is not enough: without user namespaces, root in a
+// container is UID 0 too, and chooses its _COMM.
+func trustOf(f map[string][]byte) (trust Trust, program string, container *synapsev1.Container) {
+	for _, name := range []string{"_UID", "_COMM", "_EXE", "_SYSTEMD_UNIT", "_SYSTEMD_CGROUP"} {
+		if bytes.IndexByte(f[name], '\n') >= 0 { // repeated, see ReadExport
+			return TrustForgeable, "", nil
+		}
+	}
+	w := writerOf(string(f["_SYSTEMD_CGROUP"]))
+	if w.kind == inContainer {
+		// A container that reaches the log socket of the host. Its name and
+		// program would be its own claim; its cgroup is not.
+		if w.id != "" {
+			container = &synapsev1.Container{Id: w.id}
+		}
+		return TrustForgeable, "", container
+	}
+	program = programOf(f)
+	if f["CONTAINER_NAME"] != nil || f["CONTAINER_ID"] != nil || f["CONTAINER_ID_FULL"] != nil {
+		trust, container = trustOfRuntime(f, w)
+		return trust, program, container
+	}
+	if string(f["_UID"]) == "0" && w.onHost() && isSystemProgram(f) {
+		return TrustSystem, program, nil
+	}
+	return TrustForgeable, program, nil
+}
+
+// isSystemProgram is false for sudo and su: they run for the user who called
+// them, and a user can imitate their path in a namespace.
+func isSystemProgram(f map[string][]byte) bool {
+	comm := string(f["_COMM"])
+	return comm != "" && comm != "sudo" && comm != "su" && exeMatches(f)
+}
+
+// programOf returns _COMM. Any program can call itself sudo or su, so those
+// count only with their path.
+func programOf(f map[string][]byte) string {
+	exe := string(f["_EXE"])
+	switch string(f["_COMM"]) {
+	case "sudo":
+		if exe != "/usr/bin/sudo" {
+			return ""
+		}
+	case "su":
+		if exe != "/usr/bin/su" && exe != "/bin/su" {
+			return ""
+		}
+	}
+	return cleanText(f["_COMM"], maxName)
+}
+
+// exeMatches reports whether _COMM is the name of the program file, as far as
+// journald knows the file. A process can change _COMM, but not _EXE.
+func exeMatches(f map[string][]byte) bool {
+	if len(f["_EXE"]) == 0 {
+		return true
+	}
+	// The kernel adds this when an upgrade replaced the file.
+	name := path.Base(strings.TrimSuffix(string(f["_EXE"]), " (deleted)"))
+	return name[:min(len(name), maxComm)] == string(f["_COMM"])
+}
+
+// trustOfRuntime decides about an entry with CONTAINER_* fields, which any
+// program can write. They count only from a container runtime.
+func trustOfRuntime(f map[string][]byte, w writer) (Trust, *synapsev1.Container) {
+	uid, err := strconv.ParseUint(string(f["_UID"]), 10, 32)
+	root := string(f["_UID"]) == "0" && exeMatches(f)
+	switch comm := string(f["_COMM"]); {
+	case root && comm == "dockerd" && w.kind == inService && string(f["_SYSTEMD_UNIT"]) == "docker.service",
+		root && comm == "conmon" && w.kind == inService,
+		root && comm == "conmon" && w.kind == inConmon && w.id == string(f["CONTAINER_ID_FULL"]):
+		return TrustContainer, containerOf(f)
+	case comm == "conmon" && err == nil && uid != 0: // rootless Podman
+		return TrustForgeable, containerOf(f)
+	}
+	return TrustForgeable, nil
+}
+
+var containerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func containerOf(f map[string][]byte) *synapsev1.Container {
+	c := &synapsev1.Container{
+		Name:  cleanText(f["CONTAINER_NAME"], maxName),
+		Image: cleanText(f["IMAGE_NAME"], maxName),
+	}
+	if containerID.Match(f["CONTAINER_ID_FULL"]) {
+		c.Id = string(f["CONTAINER_ID_FULL"])
+	}
+	return c
+}
+
+// writerKind says where in the system a process runs.
+type writerKind uint8
+
+const (
+	elsewhere   writerKind = iota // unknown, or a program of a user
+	inService                     // a service of the host
+	inSession                     // a login session of the host
+	inInit                        // PID 1
+	inConmon                      // the process with which Podman watches a container
+	inContainer                   // inside a container
+)
+
+type writer struct {
+	kind writerKind
+	id   string // ID of the container, if it is known
+}
+
+func (w writer) onHost() bool {
+	return w.kind == inService || w.kind == inSession || w.kind == inInit
+}
+
+var (
+	anyID = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
+	// Docker, Podman, CRI-O, containerd, Kubernetes, LXC and systemd-nspawn.
+	containerPart = regexp.MustCompile(`^(docker-.*\.scope|docker|libpod.*|(crio|cri-containerd)-.*|kubepods.*|lxc.*|machine-.*|machine\.slice)$`)
+	conmonScope   = regexp.MustCompile(`^libpod-conmon-([0-9a-f]{64})\.scope$`)
+	userManager   = regexp.MustCompile(`^user@\d+\.service$`)
+	sessionScope  = regexp.MustCompile(`^session-[^/]+\.scope$`)
+)
+
+// writerOf reads the cgroup path of a process (_SYSTEMD_CGROUP). Everything
+// below the cgroup of a container belongs to the container, whatever it is
+// called.
+func writerOf(cgroup string) writer {
+	if !strings.HasPrefix(cgroup, "/") {
+		return writer{}
+	}
+	parts := strings.Split(cgroup[1:], "/")
+	// Podman puts conmon next to the container, below the same slice.
+	if m := conmonScope.FindStringSubmatch(parts[len(parts)-1]); m != nil && conmonParents(parts[:len(parts)-1]) {
+		return writer{kind: inConmon, id: m[1]}
+	}
+	if anyContainer(parts) {
+		if m := anyID.FindStringSubmatch(cgroup); m != nil {
+			return writer{kind: inContainer, id: m[1]}
+		}
+		return writer{kind: inContainer}
+	}
+	i := 0
+	for i < len(parts)-1 && strings.HasSuffix(parts[i], ".slice") {
+		i++
+	}
+	switch first := parts[i]; {
+	case cgroup == "/init.scope":
+		return writer{kind: inInit}
+	case parts[0] == "system.slice" && strings.HasSuffix(first, ".service"):
+		return writer{kind: inService}
+	case parts[0] == "user.slice" && sessionScope.MatchString(first):
+		return writer{kind: inSession}
+	}
+	return writer{}
+}
+
+// conmonParents reports whether a scope of conmon can be there: below slices,
+// or below the service manager of a user, but not inside a container.
+func conmonParents(parts []string) bool {
+	for i, p := range parts {
+		switch {
+		case i == 0 && p == "machine.slice":
+		case containerPart.MatchString(p), anyID.MatchString(p):
+			return false
+		case !strings.HasSuffix(p, ".slice") && !userManager.MatchString(p):
+			return false
+		}
+	}
+	return true
+}
+
+func anyContainer(parts []string) bool {
+	for _, p := range parts {
+		if containerPart.MatchString(p) || anyID.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// systemd: src/journal/journald-server.c, server_dispatch_message.
+var suppressedPattern = regexp.MustCompile(`^Suppressed (\d{1,20}) messages from (.+)$`)
+
+// suppressed recognizes the message with which journald reports that its rate
+// limit dropped messages of a unit. Its other reports are no loss for Sentry:
+// kernel messages ("Missed … kernel messages") carry no user and no program, so
+// no parser uses them, and what was not forwarded to syslog is in the journal.
+func suppressed(f map[string][]byte) (lost uint64, unit string, ok bool) {
+	comm := string(f["_COMM"])
+	// Only journald itself can write with the transport "driver".
+	if string(f["_TRANSPORT"]) != "driver" || string(f["_UID"]) != "0" || (comm != "systemd-journald"[:maxComm] && comm != "systemd-journald") {
+		return 0, "", false
+	}
+	m := suppressedPattern.FindSubmatch(f["MESSAGE"])
+	if m == nil {
+		return 0, "", false
+	}
+	lost, _ = strconv.ParseUint(string(m[1]), 10, 64) // too large: 0, unknown
+	return lost, string(m[2]), true
+}

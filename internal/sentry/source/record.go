@@ -52,7 +52,8 @@ type Sink interface {
 	// more meanwhile. It must return when ctx ends. After an error the record
 	// counts as not delivered.
 	Record(ctx context.Context, r Record) error
-	// Gap reports missing records. It must not block.
+	// Gap reports missing records. It must not block, and can be called while
+	// Record runs.
 	Gap(g Gap)
 }
 

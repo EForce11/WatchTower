@@ -1,22 +1,20 @@
 package source
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 const (
@@ -35,28 +33,38 @@ const (
 	// waitDelay is how long the output may stay open after the child ended.
 	waitDelay = 200 * time.Millisecond
 
+	// triesBeforeSkip is how often journalctl may end without a new entry before
+	// Sentry looks for a damaged entry.
+	triesBeforeSkip = 3
+
 	maxTimeSkew = time.Hour // between the time of the writer and that of journald
 )
 
+// damageSteps are the distances by which Sentry skips damaged entries.
+var damageSteps = []time.Duration{time.Second, time.Minute, time.Hour}
+
 // Journald reads the systemd journal through journalctl.
 //
-// journalctl does not say that a position is gone: it goes on with the nearest
-// entry it has, and --after-cursor= even drops that one. Sentry therefore
-// starts at the position itself (--cursor=) and looks at the first entry. If it
-// is the one of the position, nothing was lost, and it is skipped. Otherwise a
-// gap is reported, unless the sequence numbers show that nothing was between.
+// journalctl never says that something is missing, so Sentry checks:
 //
-// A position in the future, left by a clock that was wrong, is worse: if its
-// entry is gone, journalctl prints nothing, not even new entries. So if the
-// first entry does not come in time, or journalctl refuses the position, Sentry
-// starts at the time of the position instead, or now if that is earlier. If the
-// entry of the position comes up there, nothing was lost.
+//   - A position that is gone. journalctl goes on with the nearest entry, and
+//     --after-cursor= even drops that one. Sentry starts at the position itself
+//     (--cursor=) and compares the first entry. If none comes in time, or
+//     journalctl refuses the position, it starts at the time of the position
+//     (--since=).
+//   - Another boot. journalctl orders the entries of different boots by time. If
+//     the clock is behind the position after a boot, as on a Raspberry Pi, new
+//     entries would never come, and old ones would come as new if it is ahead. So
+//     the rest of the older boots is read first, without --follow, and then the
+//     current boot alone, from its start.
+//   - Entries that are not there anymore. Each entry has a number, see holes.
+//   - A damaged entry, at which journalctl ends each time, see skipDamage.
 //
-// What cannot be recognized: entries that journald removed after the position
-// while the entry of the position itself is still there (the journals of users
-// are files of their own), or while Sentry was reading and too far behind;
-// entries that journald never stored; and a journal file that someone with the
-// rights of root replaced.
+// What cannot be recognized: entries that journald never stored; a whole boot
+// that is missing or ran with an earlier clock, if journald started a new
+// sequence of numbers for it, which it does when the clock went back; a loss
+// whose gap was not reported yet when Sentry was killed (up to a minute); and
+// files that someone with the rights of root replaced.
 type Journald struct {
 	// Command is the program and its first arguments, before the fixed ones.
 	// Empty: /usr/bin/journalctl. Only tests set it.
@@ -66,10 +74,15 @@ type Journald struct {
 
 	counts exportCounts
 
+	// mu protects gaps, and that saved positions only go forward.
+	mu   sync.Mutex
+	gaps holes
+
 	// Replaced in tests.
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
 	quiet time.Duration
+	boot  func() string
 }
 
 // Available returns nil if the system journal can be read. Entries of the own
@@ -78,7 +91,7 @@ func (j *Journald) Available(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, availableFor)
 	defer cancel()
 	found := false
-	_, stderr, err := j.follow(ctx, []string{"--output=export", "--no-pager", "--quiet", "--system", "--lines=1"}, 0,
+	e, err := j.read(ctx, []string{"--output=export", "--no-pager", "--quiet", "--system", "--lines=1"}, 0,
 		func(map[string][]byte) error { found = true; return nil })
 	switch {
 	case found:
@@ -86,7 +99,7 @@ func (j *Journald) Available(ctx context.Context) error {
 	case ctx.Err() != nil:
 		return fmt.Errorf("read the journal: %w", ctx.Err())
 	case err != nil:
-		return fmt.Errorf("read the journal: %w: %q", err, stderr)
+		return fmt.Errorf("read the journal: %w: %q", err, e.stderr)
 	}
 	return errors.New("read the journal: no entry of the system is readable")
 }
@@ -99,8 +112,52 @@ func (j *Journald) Discarded() (cut, skipped uint64) {
 
 // Run reads the journal until ctx ends and returns its error, or the error of
 // out.Record. It starts after the saved position, or with new entries if there
-// is none. If journalctl ends, Run starts it again after a growing delay.
+// is none. If journalctl ends, Run starts it again after a growing delay. Run
+// must not be called twice at the same time.
 func (j *Journald) Run(ctx context.Context, out Sink) error {
+	j.setDefaults()
+	p := j.savedPosition(out)
+	j.gaps = holes{prev: p.last, handled: p.last.raw}
+	defer j.reportHoles(out)()
+
+	for delay := minDelay; ; {
+		began := j.now()
+		follow := !p.olderBoot()
+		args := p.start(began, follow)
+		quiet := j.quiet
+		if !follow || !p.pending { // it ends by itself, or may have nothing to say
+			quiet = 0
+		}
+		var sinkErr error
+		e, err := j.read(ctx, args, quiet, func(f map[string][]byte) error {
+			sinkErr = j.entry(ctx, f, p, out)
+			return sinkErr
+		})
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case sinkErr != nil:
+			return sinkErr
+		case err == nil && !follow:
+			p.enterCurrentBoot()
+			continue
+		case e.silent:
+			p.byTime = p.pending
+			continue
+		}
+		j.afterEnd(ctx, p, &e, out)
+		if j.now().Sub(began) >= maxDelay {
+			delay = minDelay
+		}
+		j.Log.Warn("journalctl ended; starting it again", "err", err, "stderr", e.stderr, "delay", delay)
+		if err := j.sleep(ctx, delay); err != nil {
+			return err
+		}
+		delay = min(2*delay, maxDelay)
+	}
+}
+
+func (j *Journald) setDefaults() {
 	if j.Log == nil {
 		j.Log = slog.Default()
 	}
@@ -113,40 +170,19 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 	if j.quiet == 0 {
 		j.quiet = defaultQuiet
 	}
-	p := j.savedPosition(out)
-	for delay := minDelay; ; {
-		began := j.now()
-		args := p.start(began)
-		quiet := j.quiet
-		if !p.pending { // only new entries are wanted, and they may take any time
-			quiet = 0
-		}
-		var sinkErr error
-		silent, stderr, err := j.follow(ctx, append([]string{"--output=export", "--follow", "--no-pager", "--quiet"}, args...), quiet,
-			func(f map[string][]byte) error {
-				sinkErr = j.entry(ctx, f, p, out)
-				return sinkErr
-			})
-		switch {
-		case ctx.Err() != nil:
-			return ctx.Err()
-		case sinkErr != nil:
-			return sinkErr
-		}
-		// Without a first entry, the position itself may be the problem.
-		p.byTime = p.pending
-		if silent {
-			continue
-		}
-		if j.now().Sub(began) >= maxDelay {
-			delay = minDelay
-		}
-		j.Log.Warn("journalctl ended; starting it again", "err", err, "stderr", stderr, "delay", delay)
-		if err := j.sleep(ctx, delay); err != nil {
-			return err
-		}
-		delay = min(2*delay, maxDelay)
+	if j.boot == nil {
+		j.boot = bootID
 	}
+}
+
+// bootID returns the ID of this boot as journald writes it, or "".
+func bootID() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	id := strings.ReplaceAll(strings.TrimSpace(string(b)), "-", "")
+	if err != nil || !bootPattern.MatchString(id) {
+		return ""
+	}
+	return id
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -161,12 +197,15 @@ func sleep(ctx context.Context, d time.Duration) error {
 }
 
 // savedPosition returns where to start, and reports a gap if a position was
-// saved but is of no use.
+// saved but is of no use. At a first start it saves the time, so that entries
+// before the first record are not lost if Sentry is stopped early.
 func (j *Journald) savedPosition(out Sink) *position {
+	boot := j.boot()
 	saved := j.Positions.Get(journaldSource)
 	if c, ok := parseCursor(saved); ok {
-		return &position{last: &c}
+		return &position{boot: boot, last: c}
 	}
+	now := j.now()
 	reason := ""
 	switch {
 	case saved != "":
@@ -175,47 +214,130 @@ func (j *Journald) savedPosition(out Sink) *position {
 		reason = "the saved positions are lost"
 	}
 	if reason != "" {
-		out.Gap(Gap{Source: journaldSource, Reason: reason, To: j.now()})
+		out.Gap(Gap{Source: journaldSource, Reason: reason, To: now})
 	}
-	return &position{}
+	m := mark(boot, now.UnixMicro())
+	j.Positions.Set(journaldSource, m.raw)
+	return &position{boot: boot, last: m, tail: true}
 }
 
 // entry handles one entry of the journal.
 func (j *Journald) entry(ctx context.Context, f map[string][]byte, p *position, out Sink) error {
 	// Only a cursor that could be used later becomes a position.
-	c, hasCursor := parseCursor(string(f["__CURSOR"]))
+	c, ok := parseCursor(string(f["__CURSOR"]))
+	if !ok {
+		c = cursor{}
+	}
 	at := microseconds(f["__REALTIME_TIMESTAMP"])
+	if p.olderBoot() && c.boot != "" && c.boot == p.boot {
+		return nil // comes again when the current boot is read
+	}
 	if p.pending {
-		if p.before(c, at) {
+		if p.last.same(&c) {
+			p.pending = false
+			j.mu.Lock()
+			j.gaps.prev, j.gaps.seqIDs = c, []string{c.seqID} // its number may have changed
+			j.mu.Unlock()
+			return nil
+		}
+		if p.before(at) {
 			return nil
 		}
 		p.pending = false
-		if g, lost := p.gap(c, at); lost {
-			out.Gap(g)
-		}
+		p.noteGone()
 	}
-	pos := ""
-	if hasCursor {
-		pos = c.raw
+	if p.gone != 0 {
+		j.reportGone(p, &c, at, out)
 	}
-	if err := j.deliver(ctx, f, pos, out); err != nil {
+	recorded, err := j.deliver(ctx, f, c.raw, out)
+	if err != nil {
 		return err
 	}
-	if hasCursor {
-		p.last = &c
+	p.failed, p.level, p.moved = 0, 0, true
+	if c.raw != "" {
+		p.last = c
+		j.advance(c, recorded)
 	}
 	return nil
 }
 
-// deliver passes on what an entry says, and saves pos if it was accepted.
-func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string, out Sink) error {
+// reportGone reports that the entry of the position is gone, unless the
+// numbers tell exactly what is missing.
+func (j *Journald) reportGone(p *position, c *cursor, at int64, out Sink) {
+	from := p.gone
+	p.gone = 0
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.gaps.comparable(c) {
+		return
+	}
+	g := Gap{Source: journaldSource, Reason: "the journal no longer has the entry at which reading stopped", From: time.UnixMicro(from)}
+	if at > 0 {
+		g.To = time.UnixMicro(at)
+		// So that a stop before the next record does not repeat the gap.
+		j.Positions.Set(journaldSource, mark(c.boot, at).raw)
+	}
+	out.Gap(g)
+}
+
+// advance notes that an entry was handled, and saves its position if it was
+// recorded.
+func (j *Journald) advance(c cursor, recorded bool) { //nolint:gocritic // a copy is kept
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.gaps.add(c, j.now())
+	if recorded {
+		j.Positions.Set(journaldSource, c.raw)
+	}
+}
+
+// reportHoles reports missing numbers from time to time, also while no entry
+// comes. The function it returns stops that and reports the rest.
+func (j *Journald) reportHoles(out Sink) (stop func()) {
+	report := func(all bool) {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if g, ok := j.gaps.due(j.now(), all); ok {
+			out.Gap(g)
+			// Entries without a record after the hole do not save a position.
+			j.Positions.Set(journaldSource, j.gaps.handled)
+		}
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				report(false)
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+		report(true)
+	}
+}
+
+// deliver passes on what an entry says. recorded: out accepted a record.
+func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string, out Sink) (recorded bool, err error) {
 	if string(f["_SYSTEMD_UNIT"]) == ownUnit {
-		return nil
+		return false, nil
 	}
 	r, ok := recordOf(f)
 	if !ok {
-		return nil
+		return false, nil
 	}
+	r.Pos = pos
+	if err := out.Record(ctx, r); err != nil {
+		return false, err
+	}
+	// After the record, so that a stop in between does not repeat the gap.
 	if lost, unit, ok := suppressed(f); ok && unit != ownUnit {
 		out.Gap(Gap{
 			Source: journaldSource,
@@ -223,134 +345,100 @@ func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string,
 			To:     r.Time, Lost: lost,
 		})
 	}
-	r.Pos = pos
-	if err := out.Record(ctx, r); err != nil {
-		return err
-	}
-	if pos != "" {
-		j.Positions.Set(journaldSource, pos)
-	}
-	return nil
+	return true, nil
 }
 
-// position is where reading goes on.
-type position struct {
-	last  *cursor // the last entry that was handled; nil: none yet
-	since int64   // without last: when Sentry started for the first time, in µs
-
-	byTime  bool  // start at the time of last, not at its entry
-	from    int64 // the time that journalctl was started at, in µs; 0: none
-	pending bool  // journalctl was started at a position, and its first entry is to come
+// afterEnd decides how to go on after journalctl ended although it should not.
+func (j *Journald) afterEnd(ctx context.Context, p *position, e *ending, out Sink) {
+	if p.moved {
+		p.byTime = false
+		return
+	}
+	// Without a first entry, the position itself may be the problem.
+	p.byTime = p.pending
+	p.failed++
+	if e.partial > p.partial {
+		p.partial = e.partial
+	}
+	if p.failed < triesBeforeSkip && p.level == 0 {
+		return
+	}
+	if j.stuck(ctx, p) {
+		j.skipDamage(p, out)
+	}
 }
 
-// start returns the arguments that start journalctl at the position, and sets
-// up the check of the first entry. Nothing that was read from outside becomes
-// an argument, except a cursor that parseCursor accepted.
-func (p *position) start(now time.Time) []string {
-	t := now.UnixMicro()
-	p.from = 0
-	switch {
-	case p.last == nil && p.since == 0:
-		p.since = t
-		return []string{"--lines=0"}
-	case p.last != nil && !p.byTime:
-		p.pending = true
-		return []string{"--no-tail", "--cursor=" + p.last.raw}
-	}
-	p.pending = true
-	p.from = min(p.wanted(), t)
-	return []string{"--no-tail", "--since=@" + strconv.FormatInt(p.from/1e6, 10)}
-}
-
-// wanted is the time from which entries are wanted, in µs.
-func (p *position) wanted() int64 {
-	if p.last != nil {
-		return p.last.usec
-	}
-	return p.since
-}
-
-// before reports whether an entry at the start was there before the position,
-// or is the one of the position. --since= has a resolution of a second, so up
-// to a second of old entries comes first.
-func (p *position) before(c cursor, at int64) bool {
-	if p.last != nil && p.last.same(&c) {
-		p.pending = false
-		return true
-	}
-	return p.from != 0 && p.from == p.wanted() && at >= p.from/1e6*1e6 && at < p.from
-}
-
-// gap compares the first entry that is not before the position with it.
-func (p *position) gap(c cursor, at int64) (Gap, bool) {
-	if p.last == nil {
-		return Gap{}, false
-	}
-	g := Gap{
-		Source: journaldSource,
-		Reason: "the journal no longer has the entry at which reading stopped",
-		From:   time.UnixMicro(p.last.usec),
-	}
-	if at > 0 {
-		g.To = time.UnixMicro(at)
-	}
-	// journald numbers the entries of all its files in one sequence.
-	if c.seqID != "" && c.seqID == p.last.seqID && c.seq > p.last.seq {
-		g.Lost = c.seq - p.last.seq - 1
-		return g, g.Lost > 0
-	}
-	return g, true
-}
-
-// cursor is a journal cursor, such as s=…;i=6622;b=…;m=1df43db7d7;t=664082144a632;x=….
-type cursor struct {
-	raw   string
-	seqID string // s: which sequence of numbers
-	seq   uint64 // i
-	usec  int64  // t: when journald received the entry, in µs since 1970
-	where string // b, m, t and x, which stay when an entry moves to another file
-}
-
-var cursorPattern = regexp.MustCompile(`^[A-Za-z0-9=;]{1,512}$`)
-
-// parseCursor accepts a cursor that is safe as an argument and has a time. s
-// may come from a damaged file.
-func parseCursor(s string) (cursor, bool) {
-	if !cursorPattern.MatchString(s) {
-		return cursor{}, false
-	}
-	parts := make(map[string]string, 6)
-	for _, part := range strings.Split(s, ";") {
-		k, v, _ := strings.Cut(part, "=")
-		if _, twice := parts[k]; twice {
-			return cursor{}, false
+// stuck reports whether a damaged entry after the position stops journalctl:
+// without --follow it must end with success (then there is merely nothing new)
+// or print a new entry (then reading goes on). If it does neither, it must
+// still be able to print the newest entry; otherwise it does not work at all,
+// and skipping would only lose entries.
+func (j *Journald) stuck(ctx context.Context, p *position) bool {
+	ctx, cancel := context.WithTimeout(ctx, availableFor)
+	defer cancel()
+	isNew := errors.New("new entry")
+	probe := *p
+	_, err := j.read(ctx, probe.start(j.now(), false), 0, func(f map[string][]byte) error {
+		c, _ := parseCursor(string(f["__CURSOR"]))
+		if p.last.same(&c) || probe.before(microseconds(f["__REALTIME_TIMESTAMP"])) || (p.olderBoot() && c.boot == p.boot) {
+			return nil
 		}
-		parts[k] = v
+		return isNew
+	})
+	if err == nil || errors.Is(err, isNew) || ctx.Err() != nil {
+		return false
 	}
-	t, err := strconv.ParseInt(parts["t"], 16, 64)
-	if err != nil || t <= 0 {
-		return cursor{}, false
-	}
-	c := cursor{raw: s, usec: t}
-	if seq, err := strconv.ParseUint(parts["i"], 16, 64); err == nil {
-		c.seqID, c.seq = parts["s"], seq
-	}
-	if parts["b"] != "" && parts["m"] != "" && parts["x"] != "" {
-		c.where = strings.Join([]string{parts["b"], parts["m"], parts["t"], parts["x"]}, ";")
-	}
-	return c, true
+	works := false
+	_, _ = j.read(ctx, []string{"--output=export", "--no-pager", "--quiet", "--lines=1"}, 0,
+		func(map[string][]byte) error { works = true; return nil })
+	return works
 }
 
-// same reports whether both are cursors of one entry. When journald moves its
-// files from /run to /var, entries get new numbers.
-func (c *cursor) same(d *cursor) bool {
-	return c.raw == d.raw || (c.where != "" && c.where == d.where)
+// skipDamage moves the position past a damaged entry: to the next second, then
+// by a minute and an hour, and at last to the end of the journal, or to the
+// current boot if an older one is being read.
+func (j *Journald) skipDamage(p *position, out Sink) {
+	now := j.now().UnixMicro()
+	from, older := p.last.usec, p.olderBoot()
+	if p.level == 0 {
+		p.damage = max(from, p.partial)
+	}
+	target := int64(math.MaxInt64)
+	if p.level < len(damageSteps) && p.damage > 0 {
+		target = p.damage/1e6*1e6 + damageSteps[p.level].Microseconds()
+	}
+	p.level++
+	g := Gap{Source: journaldSource, Reason: "the journal is damaged after this time"}
+	if from > 0 {
+		g.From = time.UnixMicro(from)
+	}
+	boot := p.last.boot
+	switch {
+	case older && target == math.MaxInt64:
+		p.last = mark(p.boot, 0)
+	case !older && target > now:
+		p.last, p.tail = mark(boot, now), true
+		g.To = time.UnixMicro(now)
+	default:
+		p.last = mark(boot, target)
+		g.To = time.UnixMicro(target)
+	}
+	p.byTime, p.gone, p.partial = false, 0, 0
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.gaps.prev, j.gaps.seqIDs = cursor{}, nil // this gap covers the numbers up to the next entry
+	if p.last.usec > 0 {
+		j.gaps.handled = p.last.raw
+		j.Positions.Set(journaldSource, p.last.raw)
+	}
+	out.Gap(g)
 }
 
 // wantedFields are all fields of an entry that Sentry looks at.
 var wantedFields = map[string]bool{
 	"__CURSOR": true, "__REALTIME_TIMESTAMP": true, "_SOURCE_REALTIME_TIMESTAMP": true, "MESSAGE": true,
 	"_UID": true, "_COMM": true, "_EXE": true, "_SYSTEMD_UNIT": true, "_PID": true,
+	"_SYSTEMD_CGROUP": true, "_TRANSPORT": true,
 	"CONTAINER_NAME": true, "CONTAINER_ID": true, "CONTAINER_ID_FULL": true, "IMAGE_NAME": true,
 }
 
@@ -387,100 +475,19 @@ func microseconds(b []byte) int64 {
 	return n
 }
 
-// trustOf decides who wrote an entry (design §3.1 and §3.3). journald sets the
-// fields that start with an underscore from kernel data; all others are up to
-// the writer.
-func trustOf(f map[string][]byte) (trust Trust, program string, container *synapsev1.Container) {
-	for _, name := range []string{"_UID", "_COMM", "_EXE", "_SYSTEMD_UNIT"} {
-		if bytes.IndexByte(f[name], '\n') >= 0 { // repeated, see ReadExport
-			return TrustForgeable, "", nil
-		}
-	}
-	program = programOf(f)
-	if f["CONTAINER_NAME"] != nil || f["CONTAINER_ID"] != nil || f["CONTAINER_ID_FULL"] != nil {
-		trust, container = trustOfContainer(f)
-		return trust, program, container
-	}
-	// sudo and su run for the user who called them, and a user can imitate
-	// their path in a namespace.
-	comm := string(f["_COMM"])
-	if string(f["_UID"]) != "0" || comm == "" || comm == "sudo" || comm == "su" {
-		return TrustForgeable, program, nil
-	}
-	return TrustSystem, program, nil
+// ending says how a run of journalctl ended.
+type ending struct {
+	// silent: it was stopped because the first entry did not come in time.
+	silent bool
+	stderr string
+	// partial is the time of an entry that was cut off, in µs; 0: none.
+	partial int64
 }
 
-// programOf returns _COMM. Any program can call itself sudo or su, so those
-// count only with their path.
-func programOf(f map[string][]byte) string {
-	exe := string(f["_EXE"])
-	switch string(f["_COMM"]) {
-	case "sudo":
-		if exe != "/usr/bin/sudo" {
-			return ""
-		}
-	case "su":
-		if exe != "/usr/bin/su" && exe != "/bin/su" {
-			return ""
-		}
-	}
-	return cleanText(f["_COMM"], maxName)
-}
-
-// trustOfContainer decides about an entry with CONTAINER_* fields, which any
-// program can write. They count only from a container runtime.
-func trustOfContainer(f map[string][]byte) (Trust, *synapsev1.Container) {
-	uid, err := strconv.ParseUint(string(f["_UID"]), 10, 32)
-	root := string(f["_UID"]) == "0"
-	switch comm := string(f["_COMM"]); {
-	case root && comm == "dockerd" && string(f["_SYSTEMD_UNIT"]) == "docker.service",
-		root && comm == "conmon":
-		return TrustContainer, containerOf(f)
-	case comm == "conmon" && err == nil && uid != 0: // rootless Podman
-		return TrustForgeable, containerOf(f)
-	}
-	return TrustForgeable, nil
-}
-
-var containerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
-func containerOf(f map[string][]byte) *synapsev1.Container {
-	c := &synapsev1.Container{
-		Name:  cleanText(f["CONTAINER_NAME"], maxName),
-		Image: cleanText(f["IMAGE_NAME"], maxName),
-	}
-	if containerID.Match(f["CONTAINER_ID_FULL"]) {
-		c.Id = string(f["CONTAINER_ID_FULL"])
-	}
-	return c
-}
-
-// systemd: src/journal/journald-server.c, server_dispatch_message.
-var suppressedPattern = regexp.MustCompile(`^Suppressed (\d{1,20}) messages from (.+)$`)
-
-// suppressed recognizes the message with which journald reports that its rate
-// limit dropped messages of a unit. Its other reports are no loss for Sentry:
-// kernel messages ("Missed … kernel messages") carry no user and no program, so
-// no parser uses them, and what was not forwarded to syslog is in the journal.
-func suppressed(f map[string][]byte) (lost uint64, unit string, ok bool) {
-	// The kernel cuts _COMM to 15 characters.
-	comm := string(f["_COMM"])
-	if string(f["_UID"]) != "0" || (comm != "systemd-journal" && comm != "systemd-journald") {
-		return 0, "", false
-	}
-	m := suppressedPattern.FindSubmatch(f["MESSAGE"])
-	if m == nil {
-		return 0, "", false
-	}
-	lost, _ = strconv.ParseUint(string(m[1]), 10, 64) // too large: 0, unknown
-	return lost, string(m[2]), true
-}
-
-// follow runs journalctl with args and calls handle for each entry until
+// read runs journalctl with args and calls handle for each entry until
 // journalctl ends, handle fails or ctx ends. The child is gone and reaped when
-// it returns. silent: it was stopped because the first entry did not come
-// within quiet; 0 means no such limit.
-func (j *Journald) follow(ctx context.Context, args []string, quiet time.Duration, handle func(map[string][]byte) error) (silent bool, stderr string, err error) {
+// it returns. quiet limits the time until the first entry; 0 means no limit.
+func (j *Journald) read(ctx context.Context, args []string, quiet time.Duration, handle func(map[string][]byte) error) (ending, error) {
 	command := j.Command
 	if len(command) == 0 {
 		command = []string{journalctl}
@@ -494,13 +501,13 @@ func (j *Journald) follow(ctx context.Context, args []string, quiet time.Duratio
 	cmd.Stderr = errOut
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, "", err
+		return ending{}, err
 	}
 
 	c := child{cmd: cmd, stdout: stdout, started: make(chan error, 1), first: make(chan struct{}), read: make(chan struct{}), ended: make(chan error, 1)}
 	go c.run(ctx, quiet)
 	if err := <-c.started; err != nil {
-		return false, "", err
+		return ending{}, err
 	}
 	first := sync.OnceFunc(func() { close(c.first) })
 	x := exportReader{want: func(name string) bool { return wantedFields[name] }, counts: &j.counts}
@@ -510,10 +517,14 @@ func (j *Journald) follow(ctx context.Context, args []string, quiet time.Duratio
 	})
 	close(c.read)
 	err = <-c.ended
-	if err == nil {
+	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) || err == nil {
 		err = readErr
 	}
-	return c.silent, errOut.String(), err
+	e := ending{silent: c.silent, stderr: errOut.String()}
+	if readErr != nil {
+		e.partial = microseconds(x.fields["__REALTIME_TIMESTAMP"])
+	}
+	return e, err
 }
 
 // child is a running journalctl.
