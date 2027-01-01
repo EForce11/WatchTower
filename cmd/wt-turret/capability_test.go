@@ -127,11 +127,8 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 		{name: "table missing", running: true, want: "its firewall table is missing"},
 		{name: "panic-flushed", running: true, marker: true, want: "because of panic-flush"},
 		{name: "marker beside a table", running: true, table: true, marker: true, want: "panic-flush"},
-		{name: "cannot look", running: true, err: errors.New("no permission"), want: "is unknown: look for its firewall table: no permission"},
 		{name: "cannot look, no daemon", err: errors.New("no permission")},
 		{name: "cannot list the sockets", running: true, table: true, procErr: errors.New("no permission"), want: "is unknown: list the sockets: no permission"},
-		{name: "cannot read the marker", running: true, table: true, foreign: true, want: "is unknown: panic-flush marker"},
-		{name: "table missing, cannot read the marker", running: true, foreign: true, want: "its firewall table is missing"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stubMarker(t)
@@ -167,6 +164,61 @@ func TestDoctorNamesDisabledDaemon(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What doctor cannot read of a running daemon is a problem, not a note.
+func TestDoctorShowsTableError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prober capability.Prober
+		table  bool
+		err    error // of the look for the table
+		marker bool  // something else is at the place of the marker
+		code   int
+		want   string // the line after the checks begins like this
+		reason string
+	}{
+		"table": {err: errors.New("no permission"), code: 1,
+			want: "✖ whether a running wt-turret enforces is unknown: ", reason: "look for its firewall table: no permission"},
+		"marker": {table: true, marker: true, code: 1,
+			want: "✖ whether a running wt-turret enforces is unknown: ", reason: "panic-flush marker"},
+		"marker, and no table": {marker: true, code: 1,
+			want: "✖ wt-turret is running, but its firewall table is missing", reason: "is unknown: panic-flush marker"},
+		// This stays what it was: a note.
+		"no table": {want: "! wt-turret is running, but its firewall table is missing", reason: "restores the table"},
+		"table, and degraded": {prober: capability.Prober{NFT: pass, Flood: pass, Pidfd: func() error { return errors.New("boom") }, Isolation: pass, Procfs: pass, KillRights: pass},
+			err: errors.New("no permission"), code: 1, want: "✖ whether", reason: "no permission"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.prober.NFT == nil {
+				tc.prober = fullProber()
+			}
+			stubProber(t, tc.prober)
+			isolateDoctor(t)
+			tableExists = func() (bool, error) { return tc.table, tc.err }
+			if tc.marker {
+				if err := os.MkdirAll(panicMarker, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l := listenAsDaemon(t)
+			defer l.Close()
+			code, stdout, stderr := runCmd(t, "doctor")
+			i := strings.Index(stdout, tc.want)
+			if code != tc.code || stderr != "" || i < 0 || !strings.Contains(stdout[i:], tc.reason) || strings.Count(stdout[i:], "\n") != 1 {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
+// listenAsDaemon listens where doctor looks for a daemon.
+func listenAsDaemon(t *testing.T) net.Listener {
+	t.Helper()
+	l, err := net.Listen("unix", daemonSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
 }
 
 func TestServeRemovesMarker(t *testing.T) {

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - An own address, default gateway or resolver that disappears stays protected until two answers in a row lack it and 60 seconds have passed since the first of them, so a short link outage costs no protection. Resolvers lost it at once before. Entries removed from the whitelist file still lose it at the next refresh
+- `wt-turret doctor` shows `✖` and exits with 1 if it cannot read the firewall table or the `panic-flush` marker of a running daemon; before, it added a note and could exit with 0
 - The log entry `protected set updated` has the number of prefixes and names at most 100 of them
 - **Breaking (gRPC):** `StreamEvents` is bidirectional, so that Core can acknowledge while the stream is open. No release has used this call
 - Architecture v3.5: journald is the primary log source, and `auth.log` a fallback that is marked as forgeable; container logs come through journald or a shared folder; `ISOLATE_CONTAINER` is a requirement for v0.8.0; IOC matching moves from Phase 2 to Phase 3; the agent key is in `/var/lib/watchtower-sentry/`; new known limitations
