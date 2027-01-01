@@ -45,7 +45,7 @@ import (
 var Version = "dev"
 
 const (
-	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | doctor | version"
+	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | doctor [--socket PATH] | version"
 	protectedRefresh = safety.Hold // an address that is gone is held for as long
 	tableCheck       = 60 * time.Second
 	floodPoll        = time.Second // how often the Flood Guard offenders are listed
@@ -176,10 +176,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 // doctor runs every capability check and prints one line per check. It needs
 // no config, takes no lock and leaves the Turret table alone, so it can run
-// beside the daemon and as any user (who then sees what is missing).
+// beside the daemon and as any user (who then sees what is missing). --socket is
+// for a daemon with another socket_path.
 func doctor(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 0 {
-		fmt.Fprintf(stderr, "doctor: unexpected argument %q\n%s\n", args[0], usage)
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	socket := fs.String("socket", daemonSocket, "socket_path of the running wt-turret to look for")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "doctor: unexpected argument %q\n%s\n", fs.Arg(0), usage)
 		return 2
 	}
 	caps, err := checkCapabilities(bounded.NewShared("check what the kernel can do", startTimeout))
@@ -196,7 +203,7 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 	}
 	failed := false // something that doctor must be able to read, or serve needs
 	if caps.NFTables.OK() {
-		running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), daemonRunning)
+		running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (bool, error) { return daemonRunning(*socket) })
 		switch {
 		case err != nil:
 			fmt.Fprintf(stdout, "! whether a running wt-turret enforces is unknown: %v\n", err)
@@ -246,15 +253,15 @@ func checkCapabilities(call *bounded.Call) (capability.Report, error) {
 }
 
 // daemonRunning reports whether a process in this network namespace, which is the
-// one whose firewall doctor sees, listens on the default socket.
-func daemonRunning() (bool, error) {
+// one whose firewall doctor sees, listens on the socket.
+func daemonRunning(socket string) (bool, error) {
 	b, err := readProc("net/unix")
 	if err != nil {
 		return false, fmt.Errorf("list the sockets: %w", err)
 	}
 	const listening = "00010000" // the flag __SO_ACCEPTCON
 	for line := range strings.Lines(string(b)) {
-		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && f[7] == daemonSocket {
+		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && f[7] == socket {
 			return true, nil
 		}
 	}

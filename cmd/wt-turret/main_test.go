@@ -197,7 +197,7 @@ func TestServeNoAllowedPeers(t *testing.T) {
 func TestUnknownSubcommandAndUsage(t *testing.T) {
 	for _, args := range [][]string{{"bogus"}, {}} {
 		code, _, stderr := runCmd(t, args...)
-		if code != 2 || !strings.Contains(stderr, "usage:") || !strings.Contains(stderr, "| doctor |") {
+		if code != 2 || !strings.Contains(stderr, "usage:") || !strings.Contains(stderr, "| doctor [--socket PATH] |") {
 			t.Fatalf("args=%v code=%d stderr=%q", args, code, stderr)
 		}
 	}
