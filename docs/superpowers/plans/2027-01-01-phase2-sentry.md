@@ -87,7 +87,7 @@ message SourceState { string name = 1; bool ok = 2; string reason = 3; }
 // HeartbeatRequest: repeated SourceState sources = 7;
 ```
 
-- [ ] **Step 1:** Write `TestValidateEventLimits` cases: 1001 listeners, 1001 services or 1001 containers → `ErrInventoryTooLong`; a `container.id` that is not 64 lowercase hex characters → `ErrContainerID`; an event with an empty container → valid.
+- [ ] **Step 1:** Write `TestValidateEventLimits` cases: 1001 listeners, 1001 services or 1001 containers → `ErrInventoryTooLong`; a `container.id` that is neither empty nor 64 lowercase hex characters → `ErrContainerID`; a container with only a name (shared folder) → valid.
 - [ ] **Step 2:** `go test ./pkg/synapse/v1/` → FAIL (undefined).
 - [ ] **Step 3:** Change the `.proto` files, run `make proto`, extend `ValidateEvent`, and add `container.id`, `container.name`, `container.image`, `via.ip`, `http.method`, `http.user_agent`, `http.query` and `source_trust` (from `attrs.source_trust`) to the mapping. `http.query` exists only inside Sentry and has no protobuf field.
 - [ ] **Step 4:** `make proto-check && go test ./pkg/... ./internal/rules/` → PASS.
@@ -144,6 +144,7 @@ type Trust uint8
 const ( TrustForgeable Trust = iota; TrustContainer; TrustSystem )
 type Record struct {
     Time time.Time; Program, Text, Source string  // Program: _COMM, or the syslog tag of a file
+    PID int                                       // 0: unknown
     Trust Trust; Container *synapsev1.Container
     Pos string                                    // journal cursor, or "inode:offset"
 }
@@ -168,7 +169,7 @@ func Load(path string) (Config, error)            // strict
 |---|---|
 | `TestReadExport` | text fields, binary fields (name, newline, 64-bit little-endian length, data), several entries |
 | `TestReadExportLimits` | a field over 16 KiB is cut and counted; over 64 fields per entry the rest is skipped; a declared length of 2^63 allocates nothing |
-| `TestTrustOfEntry` | `_UID=0,_COMM=sshd-session` → `TrustSystem`; `_UID=999,_COMM=logger,SYSLOG_IDENTIFIER=sshd` → `TrustForgeable`; `_UID=0,_COMM=dockerd,_SYSTEMD_UNIT=docker.service,CONTAINER_NAME=web` → `TrustContainer` with a name; any other program with `CONTAINER_NAME` → `TrustForgeable` and no container; `conmon` with `_UID=0` → `TrustContainer`; `conmon` with `_UID=1000` (rootless Podman) → `TrustForgeable` with the container |
+| `TestTrustOfEntry` | `_UID=0,_COMM=sshd-session` → `TrustSystem`; `_UID=999,_COMM=logger,SYSLOG_IDENTIFIER=sshd` → `TrustForgeable`; `_UID=1000,_COMM=sudo,_EXE=/usr/bin/sudo` → `TrustForgeable` with `Program=sudo`; the same with `_EXE=/home/a/sudo` or none → `Program` empty; `_UID=0,_COMM=dockerd,_SYSTEMD_UNIT=docker.service,CONTAINER_NAME=web,CONTAINER_ID_FULL=…` → `TrustContainer` with name and full ID; any other program with `CONTAINER_NAME` → `TrustForgeable` and no container; `conmon` with `_UID=0` → `TrustContainer`; `conmon` with `_UID=1000` (rootless Podman) → `TrustForgeable` with the container |
 | `TestCursorPattern` | only `^[A-Za-z0-9=;]{1,512}$` becomes an argument; anything else starts with `--lines=0` and gives a gap |
 | `TestJournaldRestart` | a fake command that exits after 3 entries is started again with the last cursor; the delay grows from 1 s to 60 s (injected clock) |
 | `TestCursorGone` | the command rejects the cursor → Sentry goes on with the oldest entry after the saved time and sends one gap (Review Focus 2) |
@@ -192,9 +193,9 @@ func Load(path string) (Config, error)            // strict
 
 **Files:** Create `internal/sentry/parse/{parse,auth}.go`, `testdata/auth/*.txt` and tests.
 
-**Interfaces, produces:** `func Auth(r *source.Record) *synapsev1.Event` (nil if it is not an authentication event); `func NewID(t time.Time, agentID, source, pos string, n int) string` gives a UUIDv7 whose random bits come from SHA-256 over the arguments, so a record that is read again after a crash keeps its ID and Core can remove the duplicate.
+**Interfaces, produces:** `func NewAuth() *Auth` and `func (a *Auth) Parse(r *source.Record) *synapsev1.Event` (nil if it is not an authentication event, or if it repeats an attempt that was already reported). Parsers leave `event_id` and `agent_id` empty; the agent (Task 18) fills them in. `func NewID(t time.Time, agentID, source, pos string, n int) string` gives a UUIDv7 whose random bits come from SHA-256 over the arguments, so a record that is read again after a crash keeps its ID and Core can remove the duplicate.
 
-- [ ] **Step 1:** Write `TestAuth` with real lines of OpenSSH 8.4, 9.2 and 10.0, sudo and su: failed and accepted password, accepted key, invalid user, `Connection closed by invalid user … [preauth]`, `maximum authentication attempts exceeded`, PAM failure, `sudo: 3 incorrect password attempts`. IPv4, IPv6 and IPv6 with zone. One failed attempt that OpenSSH logs in several lines gives **one** failure event.
+- [ ] **Step 1:** Write `TestAuth` with real lines of OpenSSH 8.4, 9.2 and 10.0, sudo and su: failed and accepted password, accepted key, invalid user, `Connection closed by invalid user … [preauth]`, `maximum authentication attempts exceeded`, PAM failure, `sudo: 3 incorrect password attempts`. IPv4, IPv6 and IPv6 with zone. One failed attempt that OpenSSH logs in several lines gives **one** failure event, decided per PID (at most 4096 PIDs are remembered, each for 10 min): `Invalid user` reports a failure, and the first `Failed … for invalid user` of the same PID does not; every further `Failed …` line does; `Connection closed by invalid user` or `… authenticating user` reports one only if that PID had none yet, which covers hosts that allow only keys.
 
 ```go
 // Review Focus 1
@@ -202,7 +203,7 @@ func Load(path string) (Config, error)            // strict
 {"Invalid user a from 198.51.100.1 port 22 from 203.0.113.9 port 4711", "203.0.113.9"},
 ```
 
-  `TestAuthTrust`: a record with `TrustContainer` gives nil; with `TrustForgeable` from a file, `attrs["source_trust"]` is `forgeable`; with `TrustForgeable` from journald it gives nil. `TestNewID`: same arguments → same ID; the version and variant bits are right.
+  `TestAuthTrust`: a record with `TrustContainer` gives nil; with `TrustForgeable` from a file, `attrs["source_trust"]` is `forgeable`; with `TrustForgeable` from journald it gives nil for `sshd`, and for `sudo` and `su` an event with `source_trust=forgeable`. `TestNewID`: same arguments → same ID; the version and variant bits are right.
 - [ ] **Step 2:** Run → FAIL. Implement by matching from the end of the line with anchored patterns. User names are cut to 64 bytes, and control characters are replaced.
 - [ ] **Step 3:** PASS, plus `FuzzAuth` for 60 s with the property: a reported address always stands in the last `from … port …` of the line. Commit.
 
@@ -323,7 +324,7 @@ Record: length (4 bytes), CRC-32C (4), sequence (8), protobuf. Folders `1` to `5
 
 **Interfaces, produces:** `type Link struct { Address string; Identity enroll.Identity; Spool *spool.Spool; Turret string; Sources func() []*synapsev1.SourceState; Log *slog.Logger }` with `Run(ctx context.Context) error`.
 
-- [ ] **Step 1:** Write the tests: 10,000 events arrive in order; Core is gone for a while and nothing is lost; Core never acknowledges → at most 4 batches are open; the delay grows from 1 s to 5 min with ±20 % jitter and starts again after 1 min of connection; a command reaches a fake Turret socket byte for byte, and the result goes back; a command over `MaxFrameBytes` is refused and reported; Turret not there → `FAILED` with a reason within 5 s; commands do not wait for events; a renewed certificate is used without a restart; `AGENT_STATUS_DISABLED` stops events but keeps commands and heartbeat.
+- [ ] **Step 1:** Write the tests: 10,000 events arrive in order; Core is gone for a while and nothing is lost; Core never acknowledges → at most 4 batches are open; the delay grows from 1 s to 5 min with ±20 % jitter and starts again after 1 min of connection; a command reaches a fake Turret socket byte for byte, and the result goes back; a command over `MaxFrameBytes` is refused and reported; Turret not there → `FAILED` with a reason within 5 s; commands do not wait for events; certificate files that were replaced (by a new `enroll --force`) are used without a restart; `AGENT_STATUS_DISABLED` stops events but keeps commands and heartbeat.
 - [ ] **Step 2:** Run → FAIL, implement, → PASS with `-race -count=10`. `go test ./test/integration/` → PASS. Commit. Open pull request E.
 
 ---
