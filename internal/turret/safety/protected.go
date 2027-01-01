@@ -73,12 +73,66 @@ type Protected struct {
 	prefixes []netip.Prefix
 	missing  []string // see Missing
 
+	whitelist []netip.Prefix // what the whitelist file said last
+	noGateway bool           // see HasGateway
+
 	files *[numFiles]file // shared with the next Discover, which nobody reads meanwhile
 }
 
 // Missing returns the sources that have not answered yet since the first Discover,
 // or have more than Turret takes. Then the set may lack addresses.
 func (p *Protected) Missing() []string { return p.missing }
+
+// HasGateway reports whether the kernel knew a default gateway, link-local ones
+// included, when it last answered. It is false only if the kernel said that there is
+// none, not if it has not answered yet, for which there is Missing. One that is gone
+// can stay protected for longer, see file.readKernel.
+func (p *Protected) HasGateway() bool { return !p.noGateway }
+
+// WhitelistRemoved returns the entries of the whitelist file that old has and that
+// are not protected in p any more. An entry that is still protected as a whole for
+// another reason, for example as the gateway or by a wider entry, is not among them.
+func (p *Protected) WhitelistRemoved(old *Protected) []netip.Prefix {
+	if old == nil || slices.Equal(p.whitelist, old.whitelist) {
+		return nil
+	}
+	covered := withUnions(p.prefixes)
+	return slices.DeleteFunc(dedupe(slices.Clone(old.whitelist)), func(q netip.Prefix) bool {
+		for bits := q.Bits(); bits >= 0; bits-- {
+			if covered[netip.PrefixFrom(q.Addr(), bits).Masked()] {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// withUnions returns ps, which are masked, and every prefix whose two halves are
+// there.
+func withUnions(ps []netip.Prefix) map[netip.Prefix]bool {
+	all := make(map[netip.Prefix]bool, len(ps))
+	var byBits [129][]netip.Prefix
+	add := func(p netip.Prefix) {
+		if !all[p] {
+			all[p] = true
+			byBits[p.Bits()] = append(byBits[p.Bits()], p)
+		}
+	}
+	for _, p := range ps {
+		add(p)
+	}
+	for bits := len(byBits) - 1; bits > 0; bits-- {
+		half := make(map[netip.Prefix]bool, len(byBits[bits]))
+		for _, p := range byBits[bits] {
+			whole := netip.PrefixFrom(p.Addr(), bits-1).Masked()
+			if half[whole] {
+				add(whole)
+			}
+			half[whole] = true
+		}
+	}
+	return all
+}
 
 // Incomplete returns p as if these files had not answered yet, for tests of what
 // uses it.
@@ -115,6 +169,7 @@ type file struct {
 	known bool           // it has answered once, and the last answer was complete
 	last  []netip.Prefix // what it said then; for the kernel see readKernel
 	found []netip.Prefix // only for the kernel: what its last usable answer had
+	none  bool           // the same: that answer was empty, also without what skip leaves out
 	err   string         // the last trouble that was logged; "" once good again
 
 	servers []netip.Addr  // only for resolvedServers: what it returned last
@@ -179,12 +234,17 @@ func (f *file) trouble(name string, log *slog.Logger, err error) {
 // there stays until two usable answers in a row do not have it.
 //
 // At most this many of what the kernel has now are taken, those known for longest
-// first. If there are more the answer does not count as complete.
-func (f *file) readKernel(name string, log *slog.Logger, most int, ask func() ([]netip.Prefix, error)) []netip.Prefix {
+// first. If there are more the answer does not count as complete. What skip, if any,
+// returns true for is left out.
+func (f *file) readKernel(name string, log *slog.Logger, most int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) []netip.Prefix {
 	now, err := f.askTwice(ask)
 	if err != nil {
 		f.trouble(name, log, err)
 		return f.last
+	}
+	f.none = len(now) == 0
+	if skip != nil {
+		now = slices.DeleteFunc(now, skip)
 	}
 	f.last, f.found = stay(f.last, f.found, now, most)
 	if len(now) > most {
@@ -265,14 +325,14 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 
 	var missing []string
-	kernel := func(i int, name string, most int, ask func() ([]netip.Prefix, error)) {
-		ps = append(ps, files[i].readKernel(name, src.Log, most, ask)...)
+	kernel := func(i int, name string, most int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) {
+		ps = append(ps, files[i].readKernel(name, src.Log, most, skip, ask)...)
 		if !files[i].known {
 			missing = append(missing, name)
 		}
 	}
-	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
-	kernel(fileGateways, "the routes of the kernel", maxGateways, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
+	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, nil, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
+	kernel(fileGateways, "the routes of the kernel", maxGateways, isLinkLocal, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
 	refresh := src.Previous != nil
 	read := func(i int, name string, parse func(string) ([]netip.Prefix, error)) error {
 		more, err := files[i].read(name, refresh, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
@@ -322,7 +382,11 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = append(ps, wgn)
 	}
 
-	return &Protected{prefixes: dedupe(ps), missing: missing, files: files}, nil
+	return &Protected{
+		prefixes: dedupe(ps), missing: missing,
+		whitelist: files[fileWhitelist].last, noGateway: files[fileGateways].none,
+		files: files,
+	}, nil
 }
 
 var linkLocal4, linkLocal6 = netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("fe80::/10")
@@ -340,15 +404,15 @@ func hostAddrs(ask func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	return appendAddrs(nil, as), nil
 }
 
-// gateways returns the default gateways that are not link-local.
+func isLinkLocal(p netip.Prefix) bool { return linkLocal4.Overlaps(p) || linkLocal6.Overlaps(p) }
+
+// gateways returns the default gateways.
 func gateways(ask func() ([]netip.Addr, error)) ([]netip.Prefix, error) {
 	as, err := ask()
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(dedupe(appendAddrs(nil, as)), func(p netip.Prefix) bool {
-		return linkLocal4.Overlaps(p) || linkLocal6.Overlaps(p)
-	}), nil
+	return appendAddrs(nil, as), nil
 }
 
 // atMost returns n of all, which has more. The ones in before come first.

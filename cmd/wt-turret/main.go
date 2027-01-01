@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/netip"
 	"os"
 	"os/signal"
 	"os/user"
@@ -497,71 +498,159 @@ type protectedSetter interface {
 	SetProtected(*safety.Protected) error
 }
 
-// refreshProtected re-runs discover every interval and installs the result
-// when it changed. A discover error keeps the old set. While the set is not
-// complete it tries more often.
-func refreshProtected(stop <-chan struct{}, interval time.Duration, cur *safety.Protected,
+// refreshProtected re-runs discover every interval, and soon after a value from
+// changed, and installs the result when it is another one. A discover error keeps
+// the old set. Without a default gateway it looks for one more often. While the set
+// is not complete, or could not be installed, it tries again with a growing delay.
+func refreshProtected(stop <-chan struct{}, interval time.Duration, changed <-chan struct{}, cur *safety.Protected,
 	discover func() (*safety.Protected, error), set protectedSetter, log *slog.Logger) {
-	retry := protectedRetryMin
-	soon := func() (wait time.Duration) {
-		wait, retry = retry, min(retry*2, interval)
-		return wait
+	r := refresher{
+		interval: interval, discover: discover, set: set, log: log,
+		seen: cur, sent: cur, retry: protectedRetryMin, ended: time.Now(),
 	}
-	wait := interval
-	if len(cur.Missing()) > 0 {
-		wait = soon()
-	}
-	t := time.NewTimer(wait)
+	r.planRetry(false)
+	t := time.NewTimer(time.Until(r.next(false)))
 	defer t.Stop()
-	// Whether the last set given to SetProtected was not applied. The engine has
-	// it, so cur is not what it has, and the kernel lacks an update.
-	due := false
+	events := changed
 	for {
 		select {
 		case <-stop:
 			return
+		case <-events:
+			events = nil // the refresh that is due now sees all changes until it begins
+			t.Reset(time.Until(r.next(true)))
+			continue
 		case <-t.C:
 		}
-		wait = interval
-		next, err := discover()
-		switch {
-		case err != nil:
-			log.Error("protected set refresh failed; keeping previous set", "err", err)
-			if due || len(cur.Missing()) > 0 {
-				wait = soon()
-			}
-		case !due && slices.Equal(next.Prefixes(), cur.Prefixes()) && slices.Equal(next.Missing(), cur.Missing()):
-			if len(cur.Missing()) > 0 {
-				wait = soon()
-			} else {
-				retry = protectedRetryMin
-			}
+		select {
+		case <-changed:
 		default:
-			if err := set.SetProtected(next); err != nil {
-				// The engine already uses the new (stricter) set for overlap
-				// checks, but the kernel allow list is stale, so a newly
-				// protected address may still hit an existing ban. Keep cur
-				// and retry soon with backoff instead of waiting a full
-				// interval.
-				due = true
-				wait = soon()
-				log.Error("applying protected set failed; retrying", "err", err, "in", wait)
-				break
-			}
-			cur, due = next, false
-			retry = protectedRetryMin
-			log.Info("protected set updated", "prefixes", fmt.Sprint(next.Prefixes()), "no_answer_from", next.Missing())
-			if len(cur.Missing()) > 0 {
-				wait = soon()
-			}
 		}
-		t.Reset(wait)
+		events = changed // a change from here on causes another refresh
+		r.refresh()
+		t.Reset(time.Until(r.next(false)))
 	}
 }
 
-// protectedRetryMin is the first retry delay after a failed allow-list
-// update; it doubles up to the refresh interval. A variable for tests.
-var protectedRetryMin = time.Second
+// Variables for tests.
+var (
+	// protectedRetryMin is the first delay before trying again; it doubles up to the
+	// refresh interval.
+	protectedRetryMin = time.Second
+	// changeGap is the least time between a refresh and the next one that a change
+	// of the network causes.
+	changeGap = time.Second
+	// noGatewayRefresh is the interval while there is no default gateway.
+	noGatewayRefresh = 5 * time.Second
+)
+
+// refresher is the state of refreshProtected.
+type refresher struct {
+	interval time.Duration
+	discover func() (*safety.Protected, error)
+	set      protectedSetter
+	log      *slog.Logger
+
+	seen *safety.Protected // what discover returned last
+	sent *safety.Protected // the last set given to SetProtected: the engine has it
+	// due says that sent was not applied: the kernel lacks an update.
+	due bool
+
+	retry   time.Duration // the delay after the next retry
+	retryAt time.Time     // zero if there is nothing to try again
+	ended   time.Time     // when the last refresh did
+}
+
+// next returns when the next refresh is due; change says that one is waiting.
+func (r *refresher) next(change bool) time.Time {
+	wait := r.interval
+	if !r.seen.HasGateway() {
+		wait = min(wait, noGatewayRefresh)
+	}
+	if change {
+		wait = min(wait, changeGap)
+	}
+	at := r.ended.Add(wait)
+	if !r.retryAt.IsZero() && r.retryAt.Before(at) {
+		at = r.retryAt
+	}
+	return at
+}
+
+func (r *refresher) refresh() {
+	// Other refreshes in between neither count as a retry nor put it off.
+	retrying := !r.retryAt.IsZero() && !time.Now().Before(r.retryAt)
+	var notApplied error
+	if next, err := r.discover(); err != nil {
+		r.log.Error("protected set refresh failed; keeping previous set", "err", err)
+	} else {
+		r.warnRemoved(next)
+		r.seen = next
+		notApplied = r.install(next, retrying)
+	}
+	r.ended = time.Now()
+	r.planRetry(retrying)
+	if notApplied != nil {
+		r.log.Error("applying protected set failed; retrying", "err", notApplied, "in", r.retryAt.Sub(r.ended))
+	}
+}
+
+// install gives next to the engine if that has another set, or if it is time to
+// try the same one again.
+func (r *refresher) install(next *safety.Protected, retrying bool) error {
+	same := slices.Equal(next.Prefixes(), r.sent.Prefixes()) && slices.Equal(next.Missing(), r.sent.Missing())
+	if same && (!r.due || !retrying) {
+		return nil
+	}
+	r.sent = next
+	if err := r.set.SetProtected(next); err != nil {
+		// The engine already uses the new (stricter) set for overlap checks, but the
+		// kernel allow list is stale, so a newly protected address may still hit an
+		// existing ban. So this is tried again soon, not after a full interval.
+		r.due = true
+		return err
+	}
+	r.due = false
+	r.retry, r.retryAt = protectedRetryMin, time.Time{}
+	r.log.Info("protected set updated", "count", len(next.Prefixes()), "prefixes", listed(next.Prefixes(), maxLogPrefixes), "no_answer_from", next.Missing())
+	return nil
+}
+
+// planRetry sets when to try again, if something is left to do. retrying says that
+// the time for it had come.
+func (r *refresher) planRetry(retrying bool) {
+	switch {
+	case !r.due && len(r.sent.Missing()) == 0:
+		r.retry, r.retryAt = protectedRetryMin, time.Time{}
+	case retrying || r.retryAt.IsZero():
+		r.retryAt = r.ended.Add(r.retry)
+		r.retry = min(r.retry*2, r.interval)
+	}
+}
+
+// warnRemoved logs which addresses are not protected any more because the whitelist
+// file lost them. It compares with the refresh before, applied or not, so that each
+// change is reported once.
+func (r *refresher) warnRemoved(next *safety.Protected) {
+	if gone := next.WhitelistRemoved(r.seen); len(gone) > 0 {
+		r.log.Warn("entries were removed from the whitelist file and are not protected any more; bans on them can take effect",
+			"count", len(gone), "prefixes", listed(gone, maxLogRemoved))
+	}
+}
+
+// How many prefixes a log entry names: a whitelist file can have any number.
+const (
+	maxLogPrefixes = 100
+	maxLogRemoved  = 20
+)
+
+// listed returns the first n of ps as text, and how many more there are.
+func listed(ps []netip.Prefix, n int) string {
+	if len(ps) <= n {
+		return fmt.Sprint(ps)
+	}
+	return fmt.Sprintf("%v and %d more", ps[:n], len(ps)-n)
+}
 
 // checkTable calls check, which logs its errors, every interval. It does not wait
 // for the protected set: finding that needs the file system.
@@ -867,7 +956,7 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 	}
 
 	jobs := []func(context.Context){func(ctx context.Context) {
-		refreshProtected(ctx.Done(), protectedRefresh, prot, discover, eng, log)
+		refreshProtected(ctx.Done(), protectedRefresh, safety.WatchNetwork(ctx, log), prot, discover, eng, log)
 	}, func(ctx context.Context) {
 		checkTable(ctx.Done(), tableCheck, eng.CheckTable)
 	}}
