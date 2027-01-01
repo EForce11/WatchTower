@@ -671,7 +671,8 @@ var (
 
 // slowFactor is how many times longer than the last refresh Turret waits for the next
 // one, if it is due to a change or to the missing gateway: with very many routes one
-// takes long, and a CPU core must not be busy with that all the time.
+// takes long, and a CPU core must not be busy with that all the time. Not after one
+// in which a source did not answer: waiting for it took the time.
 const slowFactor = 10
 
 // refresher is the state of refreshProtected.
@@ -690,11 +691,16 @@ type refresher struct {
 	retryAt time.Time     // zero if there is nothing to try again
 	ended   time.Time     // when the last refresh did
 	took    time.Duration // and how long it took
+	// unanswered says that a source did not answer in it, see next.
+	unanswered bool
 }
 
 // next returns when the next refresh is due; change says that one is waiting.
 func (r *refresher) next(change bool) time.Time {
 	wait, least := r.interval, slowFactor*r.took
+	if r.unanswered {
+		least = 0
+	}
 	if !r.seen.HasGateway() {
 		wait = min(wait, max(noGatewayRefresh, least))
 	}
@@ -713,11 +719,12 @@ func (r *refresher) refresh() {
 	began := time.Now()
 	retrying := !r.retryAt.IsZero() && !began.Before(r.retryAt)
 	var notApplied error
+	r.unanswered = false
 	if next, err := r.discover(); err != nil {
 		r.log.Error("protected set refresh failed; keeping previous set", "err", err)
 	} else {
 		r.warnRemoved(next)
-		r.seen = next
+		r.seen, r.unanswered = next, next.Unanswered()
 		notApplied = r.install(next, retrying)
 	}
 	r.ended = time.Now()

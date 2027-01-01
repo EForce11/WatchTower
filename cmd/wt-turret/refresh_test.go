@@ -345,23 +345,27 @@ func TestNextRefreshAfterASlowOne(t *testing.T) {
 	now := time.Now()
 	with, without := newWorld(t, "10.1.0.1").first(), newWorld(t).first()
 	for _, tc := range []struct {
-		took   time.Duration
-		seen   *safety.Protected
-		change bool
-		want   time.Duration
+		took       time.Duration
+		seen       *safety.Protected
+		change     bool
+		want       time.Duration
+		unanswered bool // a source did not answer, which is why it took long
 	}{
-		{0, with, false, time.Minute},
-		{0, with, true, time.Second},
-		{100 * time.Millisecond, with, true, time.Second},
-		{300 * time.Millisecond, with, true, 3 * time.Second},
-		{20 * time.Second, with, true, time.Minute},
-		{300 * time.Millisecond, without, false, 5 * time.Second},
-		{2 * time.Second, without, false, 20 * time.Second},
-		{300 * time.Millisecond, without, true, 3 * time.Second},
+		{0, with, false, time.Minute, false},
+		{0, with, true, time.Second, false},
+		{100 * time.Millisecond, with, true, time.Second, false},
+		{300 * time.Millisecond, with, true, 3 * time.Second, false},
+		{20 * time.Second, with, true, time.Minute, false},
+		{300 * time.Millisecond, without, false, 5 * time.Second, false},
+		{2 * time.Second, without, false, 20 * time.Second, false},
+		{300 * time.Millisecond, without, true, 3 * time.Second, false},
+		{2 * time.Second, with, true, time.Second, true},
+		{2 * time.Second, without, true, time.Second, true},
+		{2 * time.Second, without, false, 5 * time.Second, true},
 	} {
-		r := refresher{interval: time.Minute, seen: tc.seen, sent: tc.seen, ended: now, took: tc.took}
+		r := refresher{interval: time.Minute, seen: tc.seen, sent: tc.seen, ended: now, took: tc.took, unanswered: tc.unanswered}
 		if got := r.next(tc.change).Sub(now); got != tc.want {
-			t.Errorf("took %v, gateway %v, change %v: %v, want %v", tc.took, tc.seen.HasGateway(), tc.change, got, tc.want)
+			t.Errorf("took %v, gateway %v, change %v, unanswered %v: %v, want %v", tc.took, tc.seen.HasGateway(), tc.change, tc.unanswered, got, tc.want)
 		}
 		r.retryAt = now.Add(time.Millisecond) // a retry does not wait for that
 		if got := r.next(tc.change).Sub(now); got != time.Millisecond {
@@ -383,6 +387,73 @@ func TestSlowRefreshesAreRarer(t *testing.T) {
 		if d := at[i].Sub(at[i-1]); d < 10*slow {
 			t.Errorf("two refreshes within %v", d)
 		}
+	}
+}
+
+// A refresh that only waited for a source that did not answer does not keep the
+// next change waiting ten times as long. A source that never answers again causes
+// at most one refresh per changeGap, and is logged once.
+func TestChangeAfterAnUnansweredRefresh(t *testing.T) {
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	var logs testenv.LogBuffer
+	var mu sync.Mutex
+	own, hanging := "10.1.0.5/24", false
+	var last *safety.Protected
+	var began []time.Time
+	var ended atomic.Int64
+	discover := func() (*safety.Protected, error) {
+		mu.Lock()
+		a, h := netip.MustParsePrefix(own), hanging
+		began = append(began, time.Now())
+		mu.Unlock()
+		defer ended.Add(1)
+		p, err := safety.Discover(testCfg(), safety.Sources{
+			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{a}, nil },
+			Gateways: func() ([]netip.Addr, error) {
+				if h {
+					<-hang
+				}
+				return []netip.Addr{netip.MustParseAddr("10.1.0.1")}, nil
+			},
+			ResolvConf: "/nonexistent", ResolvedConf: "/nonexistent",
+			Previous: last, Log: slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err == nil {
+			last = p
+		}
+		return p, err
+	}
+	first, err := discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, changed := &recorder{}, make(chan struct{}, 1)
+	mu.Lock()
+	hanging = true
+	mu.Unlock()
+	refreshing(t, time.Hour, changed, first, discover, set, discardLogger())
+	signalChange(changed)
+	waitFor(t, 30*time.Second, "the refresh without an answer", func() bool { return ended.Load() >= 2 })
+	mu.Lock()
+	own = "10.2.0.5/24"
+	mu.Unlock()
+	signalChange(changed)
+	// Ten times as long as the refresh before would be 20 s.
+	waitFor(t, 8*time.Second, "the new address", func() bool { return set.lastHas("10.2.0.5/32") })
+
+	defer storm(changed)()
+	n := ended.Load()
+	waitFor(t, 20*time.Second, "a few more refreshes", func() bool { return ended.Load() >= n+3 })
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 2; i < len(began); i++ {
+		if d := began[i].Sub(began[i-1]); d < changeGap {
+			t.Errorf("two refreshes within %v", d)
+		}
+	}
+	if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
+		t.Errorf("logged %d errors, want 1:\n%s", n, logs.String())
 	}
 }
 

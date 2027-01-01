@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Contracts for the sensor: the event classes `dns_activity`, `device_inventory`, `host_inventory` and `agent_health`; `Event.via`, `device`, `container`, `host` and `health`; `PACKAGE_STATUS_UNKNOWN`; the state of each source in the heartbeat
 - `ValidateEvent` refuses an inventory with more than 1000 listeners, services or containers, and a container ID that is not empty and not 64 lowercase hex characters
 - WES field mapping for containers, `via.ip`, HTTP method, user agent and query, and `source_trust`. The query exists only inside Sentry and is never sent
-- Turret listens to the kernel's messages about interfaces, addresses and routes, and protects a new gateway or own address about a second after it appears, instead of up to 60 seconds. Without a default gateway it looks for one every 5 seconds. With a very large routing table it refreshes less often
+- Turret listens to the kernel's messages about interfaces, addresses and routes, and protects a new gateway or own address about a second after it appears, instead of up to 60 seconds. Without a default gateway it looks for one every 5 seconds. With a very large routing table it refreshes less often; a refresh that was slow only because a source did not answer does not delay the next one
 - `wt-turret doctor --socket PATH` looks for a running daemon with another `socket_path`
 - Turret logs a warning that names the entries that were removed from the whitelist file and are not protected any more
 

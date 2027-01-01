@@ -78,8 +78,9 @@ type Protected struct {
 	prefixes []netip.Prefix
 	missing  []string // see Missing
 
-	whitelist []netip.Prefix // what the whitelist file said last
-	noGateway bool           // see HasGateway
+	whitelist  []netip.Prefix // what the whitelist file said last
+	noGateway  bool           // see HasGateway
+	unanswered bool           // see Unanswered
 
 	files *[numFiles]file // shared with the next Discover, which nobody reads meanwhile
 }
@@ -87,6 +88,11 @@ type Protected struct {
 // Missing returns the sources that have not answered yet since the first Discover,
 // or have more than Turret takes. Then the set may lack addresses.
 func (p *Protected) Missing() []string { return p.missing }
+
+// Unanswered reports whether a source did not answer in time, so that the set
+// has what it said before, or lacks it, see Missing. Then the time that Discover
+// took says nothing about how much there is to read.
+func (p *Protected) Unanswered() bool { return p.unanswered }
 
 // HasGateway reports whether the kernel knew a default gateway, link-local ones
 // included, when it last answered. It is false only if the kernel said that there is
@@ -192,6 +198,8 @@ type file struct {
 	// of the first answer without them, see held.
 	gone map[netip.Prefix]time.Time
 	err  string // the last trouble that was logged; "" once good again
+	// silent says that there was no answer in time in this Discover.
+	silent bool
 
 	servers     []netip.Addr             // only for resolvedServers: what it returned last
 	goneServers map[netip.Addr]time.Time // the same as gone, for servers
@@ -214,6 +222,7 @@ func newFiles() *[numFiles]file {
 // as long as there are at most this many in all; 0 holds none.
 func (f *file) read(name string, refresh bool, most int, src *Sources, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
+	f.silent = errors.Is(err, bounded.ErrNoAnswer)
 	var stub *stubError
 	isStub := errors.As(err, &stub)
 	log := src.Log
@@ -265,6 +274,7 @@ func (f *file) trouble(name string, log *slog.Logger, err error) {
 func (f *file) readKernel(name string, src *Sources, most, hold int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) []netip.Prefix {
 	log := src.Log
 	now, err := f.askTwice(ask)
+	f.silent = errors.Is(err, bounded.ErrNoAnswer)
 	if err != nil {
 		f.trouble(name, log, err)
 		return f.last
@@ -373,6 +383,9 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	if src.Previous != nil && src.Previous.files != nil {
 		files = src.Previous.files
 	}
+	for i := range files {
+		files[i].silent = false // not every file is asked every time
+	}
 
 	ps := []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),
@@ -444,8 +457,9 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = append(ps, wgn)
 	}
 
+	unanswered := slices.ContainsFunc(files[:], func(f file) bool { return f.silent })
 	return &Protected{
-		prefixes: dedupe(ps), missing: missing,
+		prefixes: dedupe(ps), missing: missing, unanswered: unanswered,
 		whitelist: files[fileWhitelist].last, noGateway: files[fileGateways].none,
 		files: files,
 	}, nil
@@ -531,6 +545,7 @@ func resolvedServers(path string, src *Sources, f *file, read func(string) ([]ne
 		err = nil
 		f.known = true
 	}
+	f.silent = errors.Is(err, bounded.ErrNoAnswer)
 	servers, usable := a.servers, err == nil
 	if !usable { // a server that is not in it may have been
 		servers = slices.DeleteFunc(slices.Clone(f.servers), func(a netip.Addr) bool {
