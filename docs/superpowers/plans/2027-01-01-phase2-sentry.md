@@ -227,7 +227,7 @@ func Access(r *source.Record) *Request
 ```
 
 - [ ] **Step 1:** Tests for the registry with a fake tree: cgroup v2 with the systemd driver (`docker-<id>.scope`), cgroupfs (`/docker/<id>`), Podman (`libpod-<id>.scope`), cgroup v1 and nested paths; a folder whose name only resembles an ID gives nil; `Learn` adds the name to a later `OfPID`; an ID that ends is removed after 1 h.
-- [ ] **Step 2:** Tests for access logs: common, combined, combined with a trailing `"$http_x_forwarded_for"`, IPv6, escaped quotes in the user agent, a request line that is no HTTP (`\x16\x03\x01`), an absolute URL, a 16 KiB path (cut to 1024 bytes). A line in another format gives nil. A record with `TrustForgeable` carries `attrs["source_trust"]=forgeable`. The path is decoded once for matching, and the sent path has no query.
+- [ ] **Step 2:** Tests for access logs: common, combined, combined with a trailing `"$http_x_forwarded_for"`, IPv6, escaped quotes in the user agent, a request line that is no HTTP (`\x16\x03\x01`), an absolute URL, a 16 KiB path (cut to 1024 bytes). Caddy's JSON access log (`logger` begins with `http.log.access`) is the third format, read with a strict size limit; it can come from a file or from the journal of `caddy.service`. A line in another format gives nil. A record with `TrustForgeable` carries `attrs["source_trust"]=forgeable`. The path is decoded once for matching, and the sent path has no query.
 - [ ] **Step 3:** Run → FAIL, implement, → PASS. `FuzzAccess` for 60 s: no crash, and every event passes `ValidateEvent`. Commit. Review that tries to break Tasks 4 to 7, then open pull request C.
 
 ---
