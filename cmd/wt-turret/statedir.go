@@ -79,7 +79,8 @@ func walkStateDir(dir string) (p statePath, err error) {
 		p.next[at] = append(p.next[at], next)
 		switch {
 		case e.mode&fs.ModeSymlink != 0:
-			if links++; links > maxStateLinks {
+			links++
+			if links > maxStateLinks {
 				return p, fmt.Errorf("%s: %w", dir, unix.ELOOP)
 			}
 			if filepath.IsAbs(e.link) {
