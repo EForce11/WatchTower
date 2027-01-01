@@ -10,15 +10,18 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
 	journalctl     = "/usr/bin/journalctl"
+	bootIDPath     = "/proc/sys/kernel/random/boot_id"
 	journaldSource = "journald"          // Record.Source, and the name in Positions
 	ownUnit        = "wt-sentry.service" // its entries are ignored: Sentry must not feed itself
 
@@ -36,6 +39,13 @@ const (
 	// triesBeforeSkip is how often journalctl may end without a new entry before
 	// Sentry looks for a damaged entry.
 	triesBeforeSkip = 3
+
+	// maxOlderEnds is how often journalctl may fail in older boots, with or
+	// without new entries, before Sentry leaves the rest of them for the
+	// current boot, which matters more.
+	maxOlderEnds = 12
+	// olderBootPause times quiet is the longest pause while older boots are read.
+	olderBootPause = 4
 
 	maxTimeSkew = time.Hour // between the time of the writer and that of journald
 )
@@ -61,8 +71,10 @@ var damageSteps = []time.Duration{time.Second, time.Minute, time.Hour}
 //   - A damaged entry, at which journalctl ends each time, see skipDamage.
 //
 // What cannot be recognized: entries that journald never stored; a whole boot
-// that is missing or ran with an earlier clock, if journald started a new
-// sequence of numbers for it, which it does when the clock went back; a loss
+// that is missing or ran with an earlier clock, and entries at the change of
+// boots, if journald started a new sequence of numbers, which it does when the
+// clock went back (another s and another boot: nothing can be compared), or if
+// Sentry was stopped while it read boots with overlapping clocks; a loss
 // whose gap was not reported yet when Sentry was killed (up to a minute); and
 // files that someone with the rights of root replaced.
 type Journald struct {
@@ -83,6 +95,7 @@ type Journald struct {
 	sleep func(context.Context, time.Duration) error
 	quiet time.Duration
 	boot  func() string
+	read  func(ctx context.Context, args []string, quiet time.Duration, handle func(map[string][]byte) error) (ending, error)
 }
 
 // Available returns nil if the system journal can be read. Entries of the own
@@ -91,7 +104,7 @@ func (j *Journald) Available(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, availableFor)
 	defer cancel()
 	found := false
-	e, err := j.read(ctx, []string{"--output=export", "--no-pager", "--quiet", "--system", "--lines=1"}, 0,
+	e, err := j.runJournalctl(ctx, []string{"--output=export", "--no-pager", "--quiet", "--system", "--lines=1"}, 0,
 		func(map[string][]byte) error { found = true; return nil })
 	switch {
 	case found:
@@ -117,7 +130,7 @@ func (j *Journald) Discarded() (cut, skipped uint64) {
 func (j *Journald) Run(ctx context.Context, out Sink) error {
 	j.setDefaults()
 	p := j.savedPosition(out)
-	j.gaps = holes{prev: p.last, handled: p.last.raw}
+	j.gaps = newHoles(p.last)
 	defer j.reportHoles(out)()
 
 	for delay := minDelay; ; {
@@ -125,7 +138,10 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 		follow := !p.olderBoot()
 		args := p.start(began, follow)
 		quiet := j.quiet
-		if !follow || !p.pending { // it ends by itself, or may have nothing to say
+		switch {
+		case !follow: // it prints without a pause until it ends
+			quiet = olderBootPause * j.quiet
+		case !p.pending: // it may have nothing to say
 			quiet = 0
 		}
 		var sinkErr error
@@ -141,7 +157,10 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 		case err == nil && !follow:
 			p.enterCurrentBoot()
 			continue
-		case e.silent:
+		case !follow && e.partialBoot == p.boot && !p.oneBoot:
+			j.readOneBoot(ctx, p, e.partial, out)
+			continue
+		case e.silent && follow:
 			p.byTime = p.pending
 			continue
 		}
@@ -149,11 +168,16 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 		if j.now().Sub(began) >= maxDelay {
 			delay = minDelay
 		}
-		j.Log.Warn("journalctl ended; starting it again", "err", err, "stderr", e.stderr, "delay", delay)
-		if err := j.sleep(ctx, delay); err != nil {
+		wait := delay
+		if p.olderBoot() && p.olderEnds <= maxOlderEnds {
+			wait = minDelay // the current boot waits behind this
+		} else {
+			delay = min(2*delay, maxDelay)
+		}
+		j.Log.Warn("journalctl ended; starting it again", "err", err, "stderr", e.stderr, "delay", wait)
+		if err := j.sleep(ctx, wait); err != nil {
 			return err
 		}
-		delay = min(2*delay, maxDelay)
 	}
 }
 
@@ -173,11 +197,17 @@ func (j *Journald) setDefaults() {
 	if j.boot == nil {
 		j.boot = bootID
 	}
+	if j.read == nil {
+		j.read = j.runJournalctl
+	}
 }
 
-// bootID returns the ID of this boot as journald writes it, or "".
+// bootID returns the ID of this boot as journald writes it, or "". Without it
+// Sentry cannot tell the boots apart: after a boot with the clock set back, new
+// entries do not come until the clock has caught up, and with the clock ahead
+// before, old entries come again as new.
 func bootID() string {
-	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	b, err := os.ReadFile(bootIDPath)
 	id := strings.ReplaceAll(strings.TrimSpace(string(b)), "-", "")
 	if err != nil || !bootPattern.MatchString(id) {
 		return ""
@@ -201,9 +231,13 @@ func sleep(ctx context.Context, d time.Duration) error {
 // before the first record are not lost if Sentry is stopped early.
 func (j *Journald) savedPosition(out Sink) *position {
 	boot := j.boot()
+	if boot == "" {
+		j.Log.Warn("the ID of this boot is not readable; if the clock was set back at the boot, entries of the journal can be missed or come twice", "path", bootIDPath)
+	}
 	saved := j.Positions.Get(journaldSource)
 	if c, ok := parseCursor(saved); ok {
-		return &position{boot: boot, last: c}
+		// A mark after an entry comes from skipDamage.
+		return &position{boot: boot, last: c, oneBoot: c.prev != nil}
 	}
 	now := j.now()
 	reason := ""
@@ -236,7 +270,7 @@ func (j *Journald) entry(ctx context.Context, f map[string][]byte, p *position, 
 		if p.last.same(&c) {
 			p.pending = false
 			j.mu.Lock()
-			j.gaps.prev, j.gaps.seqIDs = c, []string{c.seqID} // its number may have changed
+			j.gaps.restart(&c) // its number may have changed
 			j.mu.Unlock()
 			return nil
 		}
@@ -268,12 +302,15 @@ func (j *Journald) reportGone(p *position, c *cursor, at int64, out Sink) {
 	p.gone = 0
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.gaps.comparable(c) {
+	if j.gaps.find(c) >= 0 {
 		return
 	}
-	g := Gap{Source: journaldSource, Reason: "the journal no longer has the entry at which reading stopped", From: time.UnixMicro(from)}
+	g := Gap{Source: journaldSource, Reason: "the journal no longer has the entry at which reading stopped"}
+	g.From, g.To = span(from, at)
+	if last := j.gaps.last(); last.boot == c.boot {
+		j.gaps.restart(&cursor{}) // the jump of the numbers is not one more gap
+	}
 	if at > 0 {
-		g.To = time.UnixMicro(at)
 		// So that a stop before the next record does not repeat the gap.
 		j.Positions.Set(journaldSource, mark(c.boot, at).raw)
 	}
@@ -350,6 +387,14 @@ func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string,
 
 // afterEnd decides how to go on after journalctl ended although it should not.
 func (j *Journald) afterEnd(ctx context.Context, p *position, e *ending, out Sink) {
+	if p.olderBoot() {
+		p.olderEnds++
+		if p.olderEnds >= maxOlderEnds && j.works(ctx, p) {
+			p.level = len(damageSteps)
+			j.skipDamage(p, out)
+			return
+		}
+	}
 	if p.moved {
 		p.byTime = false
 		return
@@ -363,24 +408,77 @@ func (j *Journald) afterEnd(ctx context.Context, p *position, e *ending, out Sin
 	if p.failed < triesBeforeSkip && p.level == 0 {
 		return
 	}
-	if j.stuck(ctx, p) {
+	switch {
+	case !j.stuck(ctx, p):
+	case p.olderBoot() && !p.oneBoot:
+		j.readOneBoot(ctx, p, 0, out)
+	default:
 		j.skipDamage(p, out)
 	}
 }
 
-// stuck reports whether a damaged entry after the position stops journalctl:
-// without --follow it must end with success (then there is merely nothing new)
+// readOneBoot is called when a damaged entry stopped journalctl while it read
+// older boots mixed. If it belongs to the current boot, it is for later. From
+// here on the boot of the position is read alone, in which the time does not
+// jump, so that damage can be skipped by time without reading anything twice. A
+// gap is reported unless it is sure that there is no other older boot.
+func (j *Journald) readOneBoot(ctx context.Context, p *position, partial int64, out Sink) {
+	p.oneBoot, p.byTime, p.failed = true, false, 0
+	probe, cancel := context.WithTimeout(ctx, availableFor)
+	defer cancel()
+	other := errors.New("entry of another boot")
+	from := p.last.usec
+	if partial > 0 {
+		from = partial + time.Second.Microseconds() // past the damage
+	}
+	rest := position{last: mark("", from)}
+	_, err := j.read(probe, rest.start(j.now(), false), olderBootPause*j.quiet, func(f map[string][]byte) error {
+		if c, ok := parseCursor(string(f["__CURSOR"])); ok && c.boot != p.boot && c.boot != p.last.boot {
+			return other
+		}
+		return nil
+	})
+	if ctx.Err() != nil || (err == nil && partial > 0) {
+		return
+	}
+	out.Gap(Gap{Source: journaldSource, Reason: "the journal is damaged; entries of an earlier boot may be missing"})
+}
+
+// works reports whether journalctl can read the journal at all. Only the
+// current boot counts: the newest entry by time can be a damaged one of an older
+// boot. While older boots are read, it is enough that journalctl starts, so that
+// they can never keep Sentry from the current one.
+func (j *Journald) works(ctx context.Context, p *position) bool {
+	lines := "--lines=1"
+	if p.olderBoot() {
+		lines = "--lines=0"
+	}
+	args := []string{"--output=export", "--no-pager", "--quiet", lines}
+	if p.boot != "" {
+		args = append(args, "_BOOT_ID="+p.boot)
+	}
+	printed := false
+	_, err := j.read(ctx, args, 0, func(map[string][]byte) error { printed = true; return nil })
+	return printed || (err == nil && p.olderBoot())
+}
+
+// stuck reports whether a damaged entry after the position stops journalctl. In
+// an older boot it was read without --follow, so its failure is enough. In the
+// current one it is started again without: it must end with success (then there is merely nothing new)
 // or print a new entry (then reading goes on). If it does neither, it must
 // still be able to print the newest entry; otherwise it does not work at all,
 // and skipping would only lose entries.
 func (j *Journald) stuck(ctx context.Context, p *position) bool {
 	ctx, cancel := context.WithTimeout(ctx, availableFor)
 	defer cancel()
+	if p.olderBoot() {
+		return j.works(ctx, p)
+	}
 	isNew := errors.New("new entry")
 	probe := *p
 	_, err := j.read(ctx, probe.start(j.now(), false), 0, func(f map[string][]byte) error {
 		c, _ := parseCursor(string(f["__CURSOR"]))
-		if p.last.same(&c) || probe.before(microseconds(f["__REALTIME_TIMESTAMP"])) || (p.olderBoot() && c.boot == p.boot) {
+		if p.last.same(&c) || probe.before(microseconds(f["__REALTIME_TIMESTAMP"])) {
 			return nil
 		}
 		return isNew
@@ -388,10 +486,7 @@ func (j *Journald) stuck(ctx context.Context, p *position) bool {
 	if err == nil || errors.Is(err, isNew) || ctx.Err() != nil {
 		return false
 	}
-	works := false
-	_, _ = j.read(ctx, []string{"--output=export", "--no-pager", "--quiet", "--lines=1"}, 0,
-		func(map[string][]byte) error { works = true; return nil })
-	return works
+	return j.works(ctx, p)
 }
 
 // skipDamage moves the position past a damaged entry: to the next second, then
@@ -409,24 +504,22 @@ func (j *Journald) skipDamage(p *position, out Sink) {
 	}
 	p.level++
 	g := Gap{Source: journaldSource, Reason: "the journal is damaged after this time"}
-	if from > 0 {
-		g.From = time.UnixMicro(from)
-	}
 	boot := p.last.boot
 	switch {
 	case older && target == math.MaxInt64:
 		p.last = mark(p.boot, 0)
+		g.From, _ = span(from, from)
 	case !older && target > now:
 		p.last, p.tail = mark(boot, now), true
-		g.To = time.UnixMicro(now)
+		g.From, g.To = span(from, now)
 	default:
 		p.last = mark(boot, target)
-		g.To = time.UnixMicro(target)
+		g.From, g.To = span(from, target)
 	}
 	p.byTime, p.gone, p.partial = false, 0, 0
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.gaps.prev, j.gaps.seqIDs = cursor{}, nil // this gap covers the numbers up to the next entry
+	p.last = p.last.after(j.gaps.last())
 	if p.last.usec > 0 {
 		j.gaps.handled = p.last.raw
 		j.Positions.Set(journaldSource, p.last.raw)
@@ -480,14 +573,17 @@ type ending struct {
 	// silent: it was stopped because the first entry did not come in time.
 	silent bool
 	stderr string
-	// partial is the time of an entry that was cut off, in µs; 0: none.
-	partial int64
+	// partial is the time of an entry that was cut off, in µs, and partialBoot
+	// its boot; 0 and "": unknown, or none.
+	partial     int64
+	partialBoot string
 }
 
-// read runs journalctl with args and calls handle for each entry until
+// runJournalctl runs journalctl with args and calls handle for each entry until
 // journalctl ends, handle fails or ctx ends. The child is gone and reaped when
-// it returns. quiet limits the time until the first entry; 0 means no limit.
-func (j *Journald) read(ctx context.Context, args []string, quiet time.Duration, handle func(map[string][]byte) error) (ending, error) {
+// it returns. quiet limits the time until the first entry, and without --follow
+// also until the next one or the end; 0 means no limit.
+func (j *Journald) runJournalctl(ctx context.Context, args []string, quiet time.Duration, handle func(map[string][]byte) error) (ending, error) {
 	command := j.Command
 	if len(command) == 0 {
 		command = []string{journalctl}
@@ -504,25 +600,41 @@ func (j *Journald) read(ctx context.Context, args []string, quiet time.Duration,
 		return ending{}, err
 	}
 
-	c := child{cmd: cmd, stdout: stdout, started: make(chan error, 1), first: make(chan struct{}), read: make(chan struct{}), ended: make(chan error, 1)}
-	go c.run(ctx, quiet)
+	c := child{cmd: cmd, stdout: stdout, started: make(chan error, 1), read: make(chan struct{}), ended: make(chan error, 1)}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go c.run(ctx)
 	if err := <-c.started; err != nil {
 		return ending{}, err
 	}
-	first := sync.OnceFunc(func() { close(c.first) })
+	var silent atomic.Bool
+	pause := time.AfterFunc(max(quiet, 1), func() {
+		if quiet > 0 {
+			silent.Store(true)
+			stop()
+		}
+	})
+	defer pause.Stop()
+	follow := slices.Contains(args, "--follow")
 	x := exportReader{want: func(name string) bool { return wantedFields[name] }, counts: &j.counts}
 	readErr := x.read(stdout, func(f map[string][]byte) error {
-		first()
-		return handle(f)
+		pause.Stop() // handle may take any time
+		err := handle(f)
+		if quiet > 0 && !follow {
+			pause.Reset(quiet)
+		}
+		return err
 	})
 	close(c.read)
 	err = <-c.ended
 	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) || err == nil {
 		err = readErr
 	}
-	e := ending{silent: c.silent, stderr: errOut.String()}
+	e := ending{silent: silent.Load(), stderr: errOut.String()}
 	if readErr != nil {
 		e.partial = microseconds(x.fields["__REALTIME_TIMESTAMP"])
+		c, _ := parseCursor(string(x.fields["__CURSOR"]))
+		e.partialBoot = c.boot
 	}
 	return e, err
 }
@@ -532,15 +644,13 @@ type child struct {
 	cmd     *exec.Cmd
 	stdout  io.Closer
 	started chan error
-	first   chan struct{} // closed after the first entry
 	read    chan struct{} // closed when nobody reads stdout anymore
 	ended   chan error
-	silent  bool // valid after ended
 }
 
 // run starts the child and stays until it is reaped. Pdeathsig is sent when
 // the thread that started the child ends, so the thread is held until then.
-func (c *child) run(ctx context.Context, quiet time.Duration) {
+func (c *child) run(ctx context.Context) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	err := c.cmd.Start()
@@ -548,22 +658,9 @@ func (c *child) run(ctx context.Context, quiet time.Duration) {
 	if err != nil {
 		return
 	}
-	var tooQuiet <-chan time.Time
-	if quiet > 0 {
-		t := time.NewTimer(quiet)
-		defer t.Stop()
-		tooQuiet = t.C
-	}
 	select {
 	case <-ctx.Done():
 	case <-c.read:
-	case <-tooQuiet:
-		c.silent = true
-	case <-c.first:
-		select {
-		case <-ctx.Done():
-		case <-c.read:
-		}
 	}
 	// The child is not reaped yet, so the number still belongs to its group. If
 	// it ended by itself, this changes nothing.

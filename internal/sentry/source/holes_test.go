@@ -59,17 +59,19 @@ func TestHolesCounter(t *testing.T) {
 	if g, _ := h.due(now, true); g.Lost != 6+2 {
 		t.Errorf("got %+v", g)
 	}
-	// From /run to /var, seen on a real host: two counters in one boot.
+	// Seen on a real host: journald started at 1, and went on after the highest
+	// number in the file of a user when it opened that.
 	c = numbered(3696, 3697, 211963, 211964, 211966)
-	for i := range c[2:] {
-		c[2+i].seqID = "var"
-	}
+	c[2].seqID = "user"
 	h = holes{}
+	before := numbered(212567)[0] // of the same user, in the boot before
+	before.seqID, before.boot = "user", strings.Repeat("1", 32)
+	h.add(before, now)
 	for _, c := range c {
 		h.add(c, now)
 	}
-	if g, _ := h.due(now, true); g.Lost != 1 {
-		t.Errorf("two counters in one boot: %+v", g)
+	if g, _ := h.due(now, true); g.Lost != 1 || strings.Contains(g.Reason, "may be missing") {
+		t.Errorf("the counter jumped: %+v", g)
 	}
 	// journald counts anew in the same boot.
 	h = holes{}
@@ -80,6 +82,28 @@ func TestHolesCounter(t *testing.T) {
 	h.add(numbered(maxLow + 3)[0], now)
 	if g, _ := h.due(now, true); g.Lost != 2 {
 		t.Errorf("after a new start: %+v", g)
+	}
+}
+
+func TestHolesJumpLaterInBoot(t *testing.T) {
+	now := time.Unix(t0, 0)
+	c := numbered(3696, 3697, 211963)
+	c[2].seqID = "var"
+	// Thousands of entries of another file are gone.
+	for i := range c {
+		c[i].mono = earlyBoot.Microseconds()
+	}
+	h := holes{}
+	h.add(c[1], now)
+	h.add(c[2], now)
+	if g, ok := h.due(now, true); !ok || g.Lost != 0 || !strings.Contains(g.Reason, "may be missing") || g.From.IsZero() || g.To.IsZero() {
+		t.Errorf("jump later in a boot: %+v, %v", g, ok)
+	}
+	h = holes{}
+	h.add(c[2], now)
+	h.add(c[1], now) // lower numbers
+	if g, ok := h.due(now, true); !ok || !g.From.IsZero() {
+		t.Errorf("jump to lower numbers: %+v, %v", g, ok)
 	}
 }
 

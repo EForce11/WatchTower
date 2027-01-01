@@ -550,8 +550,7 @@ func TestCursorGone(t *testing.T) {
 	otherBoot := strings.Replace(otherFile, "b="+fakeBoot, "b=00000000000000000000000000000003", 1)
 	unknown := gap
 	unknown.Lost = 0
-	ahead := gap
-	ahead.From = time.Unix(t0+5000, 0)
+	ahead := Gap{Source: "journald", Lost: 2} // the clock went back: no time
 	flushed := "s=9;i=1;" + strings.SplitN(fakeCursor(5), ";", 3)[2]
 	for _, tc := range []struct {
 		name, options, cursor string
@@ -727,7 +726,7 @@ func TestChildDiesWithParent(t *testing.T) {
 
 func TestStderrIsLimited(t *testing.T) {
 	j := &Journald{Command: fakeCommand(t.TempDir(), "die")}
-	e, err := j.read(context.Background(), []string{"--follow"}, 0, nil)
+	e, err := j.runJournalctl(context.Background(), []string{"--follow"}, 0, nil)
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || len(e.stderr) != maxStderr || !strings.HasPrefix(e.stderr, "no journal\n") {
 		t.Errorf("got %d bytes and %v", len(e.stderr), err)
@@ -867,7 +866,7 @@ func TestRealClockSetBack(t *testing.T) {
 	t.Run("old boot is gone", func(t *testing.T) {
 		s := follow(t, []string{journalctl, both[2]}, first[4], newBoot, len(second))
 		checkPositions(t, s, second)
-		if g := s.allGaps(); len(g) != 1 || g[0].Lost != 0 || g[0].From.IsZero() {
+		if g := s.allGaps(); len(g) != 1 || g[0].Lost != 0 || !g[0].From.IsZero() || !g[0].To.IsZero() {
 			t.Errorf("gaps %+v, want one of unknown size", g)
 		}
 	})
@@ -938,8 +937,8 @@ func TestRealDamagedEntry(t *testing.T) {
 		}
 	}
 	// Another version of journalctl may skip the entry by itself.
-	if len(s.allGaps()) != 1 {
-		t.Errorf("gaps %+v, want one", s.gaps)
+	if g := s.allGaps(); len(g) == 0 || g[len(g)-1].Lost == 0 || len(g) > 2 {
+		t.Errorf("gaps %+v, want the damage and the number of lost entries", g)
 	}
 }
 
