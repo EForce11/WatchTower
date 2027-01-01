@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Upgrading:** `wt-turret serve` no longer starts if its state directory (`/var/lib/watchtower/turret` by default) or the directory above it does not belong to root, or is writable by its group or by others. Such an installation started before, and that account could lift bans. A firewall table that is there goes on enforcing. The error, and `wt-turret doctor`, name the directory and the command that corrects it, for example `sudo chown root /var/lib/watchtower` or `sudo chmod go-w /var/lib/watchtower`. `panic-flush` is not affected.
+
 ### Added
 - Contracts for the sensor: the event classes `dns_activity`, `device_inventory`, `host_inventory` and `agent_health`; `Event.via`, `device`, `container`, `host` and `health`; `PACKAGE_STATUS_UNKNOWN`; the state of each source in the heartbeat
 - `ValidateEvent` refuses an inventory with more than 1000 listeners, services or containers, and a container ID that is not empty and not 64 lowercase hex characters

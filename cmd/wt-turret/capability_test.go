@@ -57,12 +57,20 @@ func stubFirewall(t *testing.T, fn func(nft.FloodPolicy, *slog.Logger) (nft.Fire
 	t.Cleanup(func() { newFirewall = old })
 }
 
+func fullProber() capability.Prober {
+	return capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass}
+}
+
+const fullChecks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✔ thread_isolation\n✔ private_procfs\n✔ kill_rights\n"
+
 // isolateDoctor keeps doctor away from a Turret on this machine.
 func isolateDoctor(t *testing.T) {
 	t.Helper()
-	oldSocket, oldExists, oldProc := daemonSocket, tableExists, readProc
-	t.Cleanup(func() { daemonSocket, tableExists, readProc = oldSocket, oldExists, oldProc })
-	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
+	oldSocket, oldState, oldExists, oldProc := daemonSocket, doctorStateDir, tableExists, readProc
+	t.Cleanup(func() { daemonSocket, doctorStateDir, tableExists, readProc = oldSocket, oldState, oldExists, oldProc })
+	dir := testenv.KeyDir(t)
+	daemonSocket = filepath.Join(dir, "turret.sock")
+	doctorStateDir = filepath.Join(dir, "state")
 	stubMarker(t)
 }
 
