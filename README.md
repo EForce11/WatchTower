@@ -52,7 +52,7 @@ What sets it apart from per-host tools like Fail2Ban:
 │  - CSR enrollment CA, ingest, heartbeat, command stream          │
 │  - entity correlator + deterministic scoring (tiers T0–T3)       │
 │  - fleet immunity, agentless device inventory (IoT)              │
-│  - signs reversible network actions only                         │
+│  - signs reversible network actions and malware kills in /tmp    │
 │  Web Console · PostgreSQL + TimescaleDB · wt-frontal (opt. AI)   │
 └──────────────┬───────────────────────────────────────────────────┘
                │ LAN, Tailscale or WireGuard
