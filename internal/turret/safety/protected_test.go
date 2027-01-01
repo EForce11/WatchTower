@@ -836,3 +836,42 @@ func TestStubWithRealServers(t *testing.T) {
 	expect(t, p, true, "8.8.8.8")
 	expect(t, p, false, "203.0.113.9")
 }
+
+// Trouble with the file that /etc/resolv.conf leads to is logged again after
+// resolv.conf led elsewhere meanwhile.
+func TestStubTroubleLoggedAgain(t *testing.T) {
+	f := newFixture(t)
+	logs := f.logTo()
+	dir := filepath.Join(f.dir, "resolve")
+	stub := filepath.Join(dir, "stub-resolv.conf")
+	f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
+	f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "stub-resolv.conf", "nameserver") // cut off
+	link := func() {
+		t.Helper()
+		_ = os.Remove(f.src.ResolvConf)
+		if err := os.Symlink(stub, f.src.ResolvConf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func(want int) {
+		t.Helper()
+		f.next(t, 5*time.Second)
+		if n := strings.Count(logs.String(), "level=ERROR"); n != want {
+			t.Fatalf("logged %d errors, want %d:\n%s", n, want, logs.String())
+		}
+	}
+	link()
+	next(1)
+	next(1)
+	if err := os.Remove(f.src.ResolvConf); err != nil {
+		t.Fatal(err)
+	}
+	write(t, f.dir, "etc-resolv.conf", "nameserver 9.9.9.9\n")
+	next(1)
+	link()
+	next(2)
+}
