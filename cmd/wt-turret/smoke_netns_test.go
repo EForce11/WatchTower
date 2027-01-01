@@ -159,7 +159,7 @@ func TestPanicFlushWhileDaemonStarts(t *testing.T) {
 func buildDaemon(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "wt-turret")
-	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker, "-o", bin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.panicMarker="+panicMarker+" -X main.hostRoot="+hostRoot, "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	return bin

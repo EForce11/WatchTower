@@ -183,12 +183,12 @@ make test-netns
 After building, first check what the host supports. This needs no configuration and leaves Turret's own table alone:
 
 ```bash
-sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
+sudo ./wt-turret doctor    # exit code 0: full, 1: degraded or something to correct, 2: cannot enforce
 ```
 
 `doctor` looks for a running daemon at the default socket; with another `socket_path` use `doctor --socket PATH`.
 
-`serve` starts only if the state directory (`/var/lib/watchtower/turret`) and the directory above it belong to root and nobody else can write to them; `doctor` shows what to correct.
+`serve` starts only if the state directory (`/var/lib/watchtower/turret`), the directory above it and every directory further up belong to root and nobody else can write to them (a sticky directory like `/tmp` is accepted further up). Otherwise `doctor` shows `✖` with what to correct and exits with 1; it checks the default state directory only. Before you start Turret again, look at the owner and content of `bans.json` and `replay.json`, because somebody else may have written them.
 
 There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.
 

@@ -99,6 +99,11 @@ var doctorStateDir = defaultStateDir
 // to: root. Replaced in tests, which are not root.
 var stateOwner uint32
 
+// hostRoot is the uid as which root of the machine appears where it is not mapped
+// into the user namespace of the tests, which set it, also with -ldflags -X. It
+// is "" otherwise.
+var hostRoot string
+
 // tableExists looks for the Turret firewall table; replaced in tests.
 var tableExists = nft.TableExists
 
@@ -446,10 +451,15 @@ func markAndFlush() (markErr, err error) {
 // creating stateDir (0700) if needed. The caller holds the file open for the
 // process lifetime; closing it releases the lock.
 func acquireLock(stateDir string) (*os.File, error) {
+	stateDir = filepath.Clean(stateDir) // as filepath.Join does for the files in it
 	if err := checkStateDir(stateDir, stateOwner); err != nil {
 		return nil, fmt.Errorf("state dir: %w", err)
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("state dir: %w", err)
+	}
+	// Somebody else may have created what was missing a moment ago.
+	if err := checkStateDir(stateDir, stateOwner); err != nil {
 		return nil, fmt.Errorf("state dir: %w", err)
 	}
 	if err := closeStateDir(stateDir); err != nil {
@@ -467,62 +477,6 @@ func acquireLock(stateDir string) (*os.File, error) {
 		return nil, fmt.Errorf("lock: %w", err)
 	}
 	return f, nil
-}
-
-// checkStateDir makes sure that only owner can put another bans.json or replay
-// record in place (docs/architecture.md §3.4): the state directory and the one
-// above it belong to owner and nobody else can write to them. Symbolic links are
-// followed to the directory that is really used. If that does not exist yet, the
-// nearest one above it that does is checked. It changes nothing.
-func checkStateDir(dir string, owner uint32) error {
-	dir = filepath.Clean(dir)
-	used, err := filepath.EvalSymlinks(dir)
-	check := []string{used, filepath.Dir(used)}
-	for p := dir; errors.Is(err, os.ErrNotExist) && p != filepath.Dir(p); {
-		p = filepath.Dir(p)
-		used, err = filepath.EvalSymlinks(p)
-		check = []string{used}
-	}
-	if err != nil {
-		return err
-	}
-	for _, d := range check {
-		if err := checkOwner(d, owner); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// checkOwner is checkStateDir for one directory. The error names the remedy.
-func checkOwner(dir string, owner uint32) error {
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("%s: its owner is unknown", dir)
-	}
-	const other = "set state_dir to a directory such as " + defaultStateDir
-	var wrong, remedy []string
-	if st.Uid != owner {
-		wrong = append(wrong, fmt.Sprintf("belongs to uid %d, not %d", st.Uid, owner))
-		remedy = append(remedy, fmt.Sprintf("`chown %d %s`", owner, dir))
-	}
-	if fi.Mode().Perm()&0o022 != 0 {
-		// Changing the mode of a directory like /tmp would break other programs.
-		if fi.Mode()&os.ModeSticky != 0 {
-			return fmt.Errorf("%s is a shared directory like /tmp, where everybody can create entries; %s", dir, other)
-		}
-		wrong = append(wrong, fmt.Sprintf("has mode %04o, writable by others than its owner", fi.Mode().Perm()))
-		remedy = append(remedy, fmt.Sprintf("`chmod go-w %s`", dir))
-	}
-	if len(wrong) == 0 {
-		return nil
-	}
-	return fmt.Errorf("%s %s, so others can lift bans and replay commands; run %s, or %s",
-		dir, strings.Join(wrong, " and "), strings.Join(remedy, " and "), other)
 }
 
 // closeStateDir makes sure that only its owner can read the state directory:
