@@ -10,3 +10,13 @@ process.cmdline: process.cmdline
 file.path: file.path
 http.path: http.path
 http.status: http.status
+container.id: container.id
+container.name: container.name
+container.image: container.image
+via.ip: via.ip
+http.method: http.method
+http.user_agent: http.user_agent
+# http.query exists only inside Sentry: rules match it in memory, Event has no
+# such field and it is never sent.
+http.query: http.query
+source_trust: attrs.source_trust

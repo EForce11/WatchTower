@@ -36,19 +36,28 @@ const (
 	EventClass_EVENT_CLASS_FILE_ACTIVITY     EventClass = 5
 	EventClass_EVENT_CLASS_METRIC_SAMPLE     EventClass = 6
 	EventClass_EVENT_CLASS_DETECTION_FINDING EventClass = 7
+	EventClass_EVENT_CLASS_DNS_ACTIVITY      EventClass = 8
+	EventClass_EVENT_CLASS_DEVICE_INVENTORY  EventClass = 9
+	EventClass_EVENT_CLASS_HOST_INVENTORY    EventClass = 10
+	// Gaps and source errors that the agent reports about itself.
+	EventClass_EVENT_CLASS_AGENT_HEALTH EventClass = 11
 )
 
 // Enum value maps for EventClass.
 var (
 	EventClass_name = map[int32]string{
-		0: "EVENT_CLASS_UNSPECIFIED",
-		1: "EVENT_CLASS_AUTHENTICATION",
-		2: "EVENT_CLASS_HTTP_ACTIVITY",
-		3: "EVENT_CLASS_PROCESS_ACTIVITY",
-		4: "EVENT_CLASS_NETWORK_ACTIVITY",
-		5: "EVENT_CLASS_FILE_ACTIVITY",
-		6: "EVENT_CLASS_METRIC_SAMPLE",
-		7: "EVENT_CLASS_DETECTION_FINDING",
+		0:  "EVENT_CLASS_UNSPECIFIED",
+		1:  "EVENT_CLASS_AUTHENTICATION",
+		2:  "EVENT_CLASS_HTTP_ACTIVITY",
+		3:  "EVENT_CLASS_PROCESS_ACTIVITY",
+		4:  "EVENT_CLASS_NETWORK_ACTIVITY",
+		5:  "EVENT_CLASS_FILE_ACTIVITY",
+		6:  "EVENT_CLASS_METRIC_SAMPLE",
+		7:  "EVENT_CLASS_DETECTION_FINDING",
+		8:  "EVENT_CLASS_DNS_ACTIVITY",
+		9:  "EVENT_CLASS_DEVICE_INVENTORY",
+		10: "EVENT_CLASS_HOST_INVENTORY",
+		11: "EVENT_CLASS_AGENT_HEALTH",
 	}
 	EventClass_value = map[string]int32{
 		"EVENT_CLASS_UNSPECIFIED":       0,
@@ -59,6 +68,10 @@ var (
 		"EVENT_CLASS_FILE_ACTIVITY":     5,
 		"EVENT_CLASS_METRIC_SAMPLE":     6,
 		"EVENT_CLASS_DETECTION_FINDING": 7,
+		"EVENT_CLASS_DNS_ACTIVITY":      8,
+		"EVENT_CLASS_DEVICE_INVENTORY":  9,
+		"EVENT_CLASS_HOST_INVENTORY":    10,
+		"EVENT_CLASS_AGENT_HEALTH":      11,
 	}
 )
 
@@ -206,6 +219,8 @@ const (
 	PackageStatus_PACKAGE_STATUS_CONSISTENT  PackageStatus = 1
 	PackageStatus_PACKAGE_STATUS_MODIFIED    PackageStatus = 2
 	PackageStatus_PACKAGE_STATUS_UNOWNED     PackageStatus = 3
+	// No package database could be read.
+	PackageStatus_PACKAGE_STATUS_UNKNOWN PackageStatus = 4
 )
 
 // Enum value maps for PackageStatus.
@@ -215,12 +230,14 @@ var (
 		1: "PACKAGE_STATUS_CONSISTENT",
 		2: "PACKAGE_STATUS_MODIFIED",
 		3: "PACKAGE_STATUS_UNOWNED",
+		4: "PACKAGE_STATUS_UNKNOWN",
 	}
 	PackageStatus_value = map[string]int32{
 		"PACKAGE_STATUS_UNSPECIFIED": 0,
 		"PACKAGE_STATUS_CONSISTENT":  1,
 		"PACKAGE_STATUS_MODIFIED":    2,
 		"PACKAGE_STATUS_UNOWNED":     3,
+		"PACKAGE_STATUS_UNKNOWN":     4,
 	}
 )
 
@@ -275,7 +292,17 @@ type Event struct {
 	// at most 256 bytes per value.
 	Attrs map[string]string `protobuf:"bytes,13,rep,name=attrs,proto3" json:"attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Sanitized raw log excerpt, at most 512 bytes. Optional.
-	RawExcerpt    string `protobuf:"bytes,14,opt,name=raw_excerpt,json=rawExcerpt,proto3" json:"raw_excerpt,omitempty"`
+	RawExcerpt string `protobuf:"bytes,14,opt,name=raw_excerpt,json=rawExcerpt,proto3" json:"raw_excerpt,omitempty"`
+	// Trusted proxy the client came through.
+	Via *Endpoint `protobuf:"bytes,15,opt,name=via,proto3" json:"via,omitempty"`
+	// Agentless device.
+	Device *Device `protobuf:"bytes,16,opt,name=device,proto3" json:"device,omitempty"`
+	// Container the event comes from.
+	Container *Container `protobuf:"bytes,17,opt,name=container,proto3" json:"container,omitempty"`
+	// Set for host_inventory events.
+	Host *HostInventory `protobuf:"bytes,18,opt,name=host,proto3" json:"host,omitempty"`
+	// Set for agent_health events.
+	Health        *Health `protobuf:"bytes,19,opt,name=health,proto3" json:"health,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -406,6 +433,41 @@ func (x *Event) GetRawExcerpt() string {
 		return x.RawExcerpt
 	}
 	return ""
+}
+
+func (x *Event) GetVia() *Endpoint {
+	if x != nil {
+		return x.Via
+	}
+	return nil
+}
+
+func (x *Event) GetDevice() *Device {
+	if x != nil {
+		return x.Device
+	}
+	return nil
+}
+
+func (x *Event) GetContainer() *Container {
+	if x != nil {
+		return x.Container
+	}
+	return nil
+}
+
+func (x *Event) GetHost() *HostInventory {
+	if x != nil {
+		return x.Host
+	}
+	return nil
+}
+
+func (x *Event) GetHealth() *Health {
+	if x != nil {
+		return x.Health
+	}
+	return nil
 }
 
 // Endpoint is a network endpoint.
@@ -819,6 +881,488 @@ func (x *Auth) GetService() string {
 	return ""
 }
 
+// Container identifies a container on the host.
+type Container struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Full container ID: 64 lowercase hex characters, or empty if unknown.
+	Id    string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name  string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Image string `protobuf:"bytes,3,opt,name=image,proto3" json:"image,omitempty"`
+	// comm of the first process in the container's cgroup.
+	MainProcess   string `protobuf:"bytes,4,opt,name=main_process,json=mainProcess,proto3" json:"main_process,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Container) Reset() {
+	*x = Container{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Container) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Container) ProtoMessage() {}
+
+func (x *Container) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Container.ProtoReflect.Descriptor instead.
+func (*Container) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Container) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Container) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Container) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *Container) GetMainProcess() string {
+	if x != nil {
+		return x.MainProcess
+	}
+	return ""
+}
+
+// Device is a device without an agent.
+type Device struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Mac           string                 `protobuf:"bytes,2,opt,name=mac,proto3" json:"mac,omitempty"`
+	Vendor        string                 `protobuf:"bytes,3,opt,name=vendor,proto3" json:"vendor,omitempty"`
+	Name          string                 `protobuf:"bytes,4,opt,name=name,proto3" json:"name,omitempty"`
+	Addresses     []string               `protobuf:"bytes,5,rep,name=addresses,proto3" json:"addresses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Device) Reset() {
+	*x = Device{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Device) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Device) ProtoMessage() {}
+
+func (x *Device) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Device.ProtoReflect.Descriptor instead.
+func (*Device) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *Device) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Device) GetMac() string {
+	if x != nil {
+		return x.Mac
+	}
+	return ""
+}
+
+func (x *Device) GetVendor() string {
+	if x != nil {
+		return x.Vendor
+	}
+	return ""
+}
+
+func (x *Device) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Device) GetAddresses() []string {
+	if x != nil {
+		return x.Addresses
+	}
+	return nil
+}
+
+// HostInventory says what a host is and what runs on it.
+type HostInventory struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OsId             string                 `protobuf:"bytes,1,opt,name=os_id,json=osId,proto3" json:"os_id,omitempty"`
+	OsVersion        string                 `protobuf:"bytes,2,opt,name=os_version,json=osVersion,proto3" json:"os_version,omitempty"`
+	Kernel           string                 `protobuf:"bytes,3,opt,name=kernel,proto3" json:"kernel,omitempty"`
+	InitSystem       string                 `protobuf:"bytes,4,opt,name=init_system,json=initSystem,proto3" json:"init_system,omitempty"`
+	PackageManager   string                 `protobuf:"bytes,5,opt,name=package_manager,json=packageManager,proto3" json:"package_manager,omitempty"`
+	Listeners        []*Listener            `protobuf:"bytes,6,rep,name=listeners,proto3" json:"listeners,omitempty"`
+	Services         []*Service             `protobuf:"bytes,7,rep,name=services,proto3" json:"services,omitempty"`
+	Containers       []*Container           `protobuf:"bytes,8,rep,name=containers,proto3" json:"containers,omitempty"`
+	ContainerRuntime string                 `protobuf:"bytes,9,opt,name=container_runtime,json=containerRuntime,proto3" json:"container_runtime,omitempty"`
+	// True for a full snapshot, false if only what changed is listed.
+	Snapshot      bool `protobuf:"varint,10,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostInventory) Reset() {
+	*x = HostInventory{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostInventory) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostInventory) ProtoMessage() {}
+
+func (x *HostInventory) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostInventory.ProtoReflect.Descriptor instead.
+func (*HostInventory) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *HostInventory) GetOsId() string {
+	if x != nil {
+		return x.OsId
+	}
+	return ""
+}
+
+func (x *HostInventory) GetOsVersion() string {
+	if x != nil {
+		return x.OsVersion
+	}
+	return ""
+}
+
+func (x *HostInventory) GetKernel() string {
+	if x != nil {
+		return x.Kernel
+	}
+	return ""
+}
+
+func (x *HostInventory) GetInitSystem() string {
+	if x != nil {
+		return x.InitSystem
+	}
+	return ""
+}
+
+func (x *HostInventory) GetPackageManager() string {
+	if x != nil {
+		return x.PackageManager
+	}
+	return ""
+}
+
+func (x *HostInventory) GetListeners() []*Listener {
+	if x != nil {
+		return x.Listeners
+	}
+	return nil
+}
+
+func (x *HostInventory) GetServices() []*Service {
+	if x != nil {
+		return x.Services
+	}
+	return nil
+}
+
+func (x *HostInventory) GetContainers() []*Container {
+	if x != nil {
+		return x.Containers
+	}
+	return nil
+}
+
+func (x *HostInventory) GetContainerRuntime() string {
+	if x != nil {
+		return x.ContainerRuntime
+	}
+	return ""
+}
+
+func (x *HostInventory) GetSnapshot() bool {
+	if x != nil {
+		return x.Snapshot
+	}
+	return false
+}
+
+// Listener is a listening port and the user that owns it.
+type Listener struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Proto         string                 `protobuf:"bytes,1,opt,name=proto,proto3" json:"proto,omitempty"`
+	Ip            string                 `protobuf:"bytes,2,opt,name=ip,proto3" json:"ip,omitempty"`
+	Port          uint32                 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
+	Uid           uint32                 `protobuf:"varint,4,opt,name=uid,proto3" json:"uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Listener) Reset() {
+	*x = Listener{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Listener) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Listener) ProtoMessage() {}
+
+func (x *Listener) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Listener.ProtoReflect.Descriptor instead.
+func (*Listener) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *Listener) GetProto() string {
+	if x != nil {
+		return x.Proto
+	}
+	return ""
+}
+
+func (x *Listener) GetIp() string {
+	if x != nil {
+		return x.Ip
+	}
+	return ""
+}
+
+func (x *Listener) GetPort() uint32 {
+	if x != nil {
+		return x.Port
+	}
+	return 0
+}
+
+func (x *Listener) GetUid() uint32 {
+	if x != nil {
+		return x.Uid
+	}
+	return 0
+}
+
+// Service is a service of the init system.
+type Service struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Running       bool                   `protobuf:"varint,2,opt,name=running,proto3" json:"running,omitempty"`
+	Enabled       bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Service) Reset() {
+	*x = Service{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Service) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Service) ProtoMessage() {}
+
+func (x *Service) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Service.ProtoReflect.Descriptor instead.
+func (*Service) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *Service) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Service) GetRunning() bool {
+	if x != nil {
+		return x.Running
+	}
+	return false
+}
+
+func (x *Service) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+// Health reports a gap or an error of a source.
+type Health struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Source string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	Reason string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	From   *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	To     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=to,proto3" json:"to,omitempty"`
+	// Number of lost entries.
+	Lost          uint64     `protobuf:"varint,5,opt,name=lost,proto3" json:"lost,omitempty"`
+	LostClass     EventClass `protobuf:"varint,6,opt,name=lost_class,json=lostClass,proto3,enum=watchtower.synapse.v1.EventClass" json:"lost_class,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Health) Reset() {
+	*x = Health{}
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Health) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Health) ProtoMessage() {}
+
+func (x *Health) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Health.ProtoReflect.Descriptor instead.
+func (*Health) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *Health) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *Health) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *Health) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *Health) GetTo() *timestamppb.Timestamp {
+	if x != nil {
+		return x.To
+	}
+	return nil
+}
+
+func (x *Health) GetLost() uint64 {
+	if x != nil {
+		return x.Lost
+	}
+	return 0
+}
+
+func (x *Health) GetLostClass() EventClass {
+	if x != nil {
+		return x.LostClass
+	}
+	return EventClass_EVENT_CLASS_UNSPECIFIED
+}
+
 // EventBatch is a sequenced group of events sent by an agent.
 type EventBatch struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -832,7 +1376,7 @@ type EventBatch struct {
 
 func (x *EventBatch) Reset() {
 	*x = EventBatch{}
-	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[7]
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -844,7 +1388,7 @@ func (x *EventBatch) String() string {
 func (*EventBatch) ProtoMessage() {}
 
 func (x *EventBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[7]
+	mi := &file_watchtower_synapse_v1_event_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -857,7 +1401,7 @@ func (x *EventBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventBatch.ProtoReflect.Descriptor instead.
 func (*EventBatch) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{7}
+	return file_watchtower_synapse_v1_event_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *EventBatch) GetAgentId() string {
@@ -885,7 +1429,7 @@ var File_watchtower_synapse_v1_event_proto protoreflect.FileDescriptor
 
 const file_watchtower_synapse_v1_event_proto_rawDesc = "" +
 	"\n" +
-	"!watchtower/synapse/v1/event.proto\x12\x15watchtower.synapse.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe1\x05\n" +
+	"!watchtower/synapse/v1/event.proto\x12\x15watchtower.synapse.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xfc\a\n" +
 	"\x05Event\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12.\n" +
 	"\x04time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x04time\x12\x19\n" +
@@ -902,7 +1446,12 @@ const file_watchtower_synapse_v1_event_proto_rawDesc = "" +
 	"\x04auth\x18\f \x01(\v2\x1b.watchtower.synapse.v1.AuthR\x04auth\x12=\n" +
 	"\x05attrs\x18\r \x03(\v2'.watchtower.synapse.v1.Event.AttrsEntryR\x05attrs\x12\x1f\n" +
 	"\vraw_excerpt\x18\x0e \x01(\tR\n" +
-	"rawExcerpt\x1a8\n" +
+	"rawExcerpt\x121\n" +
+	"\x03via\x18\x0f \x01(\v2\x1f.watchtower.synapse.v1.EndpointR\x03via\x125\n" +
+	"\x06device\x18\x10 \x01(\v2\x1d.watchtower.synapse.v1.DeviceR\x06device\x12>\n" +
+	"\tcontainer\x18\x11 \x01(\v2 .watchtower.synapse.v1.ContainerR\tcontainer\x128\n" +
+	"\x04host\x18\x12 \x01(\v2$.watchtower.synapse.v1.HostInventoryR\x04host\x125\n" +
+	"\x06health\x18\x13 \x01(\v2\x1d.watchtower.synapse.v1.HealthR\x06health\x1a8\n" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
@@ -938,12 +1487,56 @@ const file_watchtower_synapse_v1_event_proto_rawDesc = "" +
 	"\x04Auth\x12<\n" +
 	"\aoutcome\x18\x01 \x01(\x0e2\".watchtower.synapse.v1.AuthOutcomeR\aoutcome\x12\x16\n" +
 	"\x06method\x18\x02 \x01(\tR\x06method\x12\x18\n" +
-	"\aservice\x18\x03 \x01(\tR\aservice\"z\n" +
+	"\aservice\x18\x03 \x01(\tR\aservice\"h\n" +
+	"\tContainer\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
+	"\x05image\x18\x03 \x01(\tR\x05image\x12!\n" +
+	"\fmain_process\x18\x04 \x01(\tR\vmainProcess\"t\n" +
+	"\x06Device\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
+	"\x03mac\x18\x02 \x01(\tR\x03mac\x12\x16\n" +
+	"\x06vendor\x18\x03 \x01(\tR\x06vendor\x12\x12\n" +
+	"\x04name\x18\x04 \x01(\tR\x04name\x12\x1c\n" +
+	"\taddresses\x18\x05 \x03(\tR\taddresses\"\xab\x03\n" +
+	"\rHostInventory\x12\x13\n" +
+	"\x05os_id\x18\x01 \x01(\tR\x04osId\x12\x1d\n" +
+	"\n" +
+	"os_version\x18\x02 \x01(\tR\tosVersion\x12\x16\n" +
+	"\x06kernel\x18\x03 \x01(\tR\x06kernel\x12\x1f\n" +
+	"\vinit_system\x18\x04 \x01(\tR\n" +
+	"initSystem\x12'\n" +
+	"\x0fpackage_manager\x18\x05 \x01(\tR\x0epackageManager\x12=\n" +
+	"\tlisteners\x18\x06 \x03(\v2\x1f.watchtower.synapse.v1.ListenerR\tlisteners\x12:\n" +
+	"\bservices\x18\a \x03(\v2\x1e.watchtower.synapse.v1.ServiceR\bservices\x12@\n" +
+	"\n" +
+	"containers\x18\b \x03(\v2 .watchtower.synapse.v1.ContainerR\n" +
+	"containers\x12+\n" +
+	"\x11container_runtime\x18\t \x01(\tR\x10containerRuntime\x12\x1a\n" +
+	"\bsnapshot\x18\n" +
+	" \x01(\bR\bsnapshot\"V\n" +
+	"\bListener\x12\x14\n" +
+	"\x05proto\x18\x01 \x01(\tR\x05proto\x12\x0e\n" +
+	"\x02ip\x18\x02 \x01(\tR\x02ip\x12\x12\n" +
+	"\x04port\x18\x03 \x01(\rR\x04port\x12\x10\n" +
+	"\x03uid\x18\x04 \x01(\rR\x03uid\"Q\n" +
+	"\aService\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
+	"\arunning\x18\x02 \x01(\bR\arunning\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\"\xea\x01\n" +
+	"\x06Health\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12.\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x04from\x12*\n" +
+	"\x02to\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x02to\x12\x12\n" +
+	"\x04lost\x18\x05 \x01(\x04R\x04lost\x12@\n" +
+	"\n" +
+	"lost_class\x18\x06 \x01(\x0e2!.watchtower.synapse.v1.EventClassR\tlostClass\"z\n" +
 	"\n" +
 	"EventBatch\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x1b\n" +
 	"\tbatch_seq\x18\x02 \x01(\x04R\bbatchSeq\x124\n" +
-	"\x06events\x18\x03 \x03(\v2\x1c.watchtower.synapse.v1.EventR\x06events*\x8d\x02\n" +
+	"\x06events\x18\x03 \x03(\v2\x1c.watchtower.synapse.v1.EventR\x06events*\x8b\x03\n" +
 	"\n" +
 	"EventClass\x12\x1b\n" +
 	"\x17EVENT_CLASS_UNSPECIFIED\x10\x00\x12\x1e\n" +
@@ -953,7 +1546,12 @@ const file_watchtower_synapse_v1_event_proto_rawDesc = "" +
 	"\x1cEVENT_CLASS_NETWORK_ACTIVITY\x10\x04\x12\x1d\n" +
 	"\x19EVENT_CLASS_FILE_ACTIVITY\x10\x05\x12\x1d\n" +
 	"\x19EVENT_CLASS_METRIC_SAMPLE\x10\x06\x12!\n" +
-	"\x1dEVENT_CLASS_DETECTION_FINDING\x10\a*\x88\x01\n" +
+	"\x1dEVENT_CLASS_DETECTION_FINDING\x10\a\x12\x1c\n" +
+	"\x18EVENT_CLASS_DNS_ACTIVITY\x10\b\x12 \n" +
+	"\x1cEVENT_CLASS_DEVICE_INVENTORY\x10\t\x12\x1e\n" +
+	"\x1aEVENT_CLASS_HOST_INVENTORY\x10\n" +
+	"\x12\x1c\n" +
+	"\x18EVENT_CLASS_AGENT_HEALTH\x10\v*\x88\x01\n" +
 	"\bSeverity\x12\x18\n" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rSEVERITY_INFO\x10\x01\x12\x10\n" +
@@ -964,12 +1562,13 @@ const file_watchtower_synapse_v1_event_proto_rawDesc = "" +
 	"\vAuthOutcome\x12\x1c\n" +
 	"\x18AUTH_OUTCOME_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14AUTH_OUTCOME_SUCCESS\x10\x01\x12\x18\n" +
-	"\x14AUTH_OUTCOME_FAILURE\x10\x02*\x87\x01\n" +
+	"\x14AUTH_OUTCOME_FAILURE\x10\x02*\xa3\x01\n" +
 	"\rPackageStatus\x12\x1e\n" +
 	"\x1aPACKAGE_STATUS_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19PACKAGE_STATUS_CONSISTENT\x10\x01\x12\x1b\n" +
 	"\x17PACKAGE_STATUS_MODIFIED\x10\x02\x12\x1a\n" +
-	"\x16PACKAGE_STATUS_UNOWNED\x10\x03B9Z7github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1b\x06proto3"
+	"\x16PACKAGE_STATUS_UNOWNED\x10\x03\x12\x1a\n" +
+	"\x16PACKAGE_STATUS_UNKNOWN\x10\x04B9Z7github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1b\x06proto3"
 
 var (
 	file_watchtower_synapse_v1_event_proto_rawDescOnce sync.Once
@@ -984,7 +1583,7 @@ func file_watchtower_synapse_v1_event_proto_rawDescGZIP() []byte {
 }
 
 var file_watchtower_synapse_v1_event_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_watchtower_synapse_v1_event_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_watchtower_synapse_v1_event_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_watchtower_synapse_v1_event_proto_goTypes = []any{
 	(EventClass)(0),               // 0: watchtower.synapse.v1.EventClass
 	(Severity)(0),                 // 1: watchtower.synapse.v1.Severity
@@ -997,12 +1596,18 @@ var file_watchtower_synapse_v1_event_proto_goTypes = []any{
 	(*File)(nil),                  // 8: watchtower.synapse.v1.File
 	(*Http)(nil),                  // 9: watchtower.synapse.v1.Http
 	(*Auth)(nil),                  // 10: watchtower.synapse.v1.Auth
-	(*EventBatch)(nil),            // 11: watchtower.synapse.v1.EventBatch
-	nil,                           // 12: watchtower.synapse.v1.Event.AttrsEntry
-	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
+	(*Container)(nil),             // 11: watchtower.synapse.v1.Container
+	(*Device)(nil),                // 12: watchtower.synapse.v1.Device
+	(*HostInventory)(nil),         // 13: watchtower.synapse.v1.HostInventory
+	(*Listener)(nil),              // 14: watchtower.synapse.v1.Listener
+	(*Service)(nil),               // 15: watchtower.synapse.v1.Service
+	(*Health)(nil),                // 16: watchtower.synapse.v1.Health
+	(*EventBatch)(nil),            // 17: watchtower.synapse.v1.EventBatch
+	nil,                           // 18: watchtower.synapse.v1.Event.AttrsEntry
+	(*timestamppb.Timestamp)(nil), // 19: google.protobuf.Timestamp
 }
 var file_watchtower_synapse_v1_event_proto_depIdxs = []int32{
-	13, // 0: watchtower.synapse.v1.Event.time:type_name -> google.protobuf.Timestamp
+	19, // 0: watchtower.synapse.v1.Event.time:type_name -> google.protobuf.Timestamp
 	0,  // 1: watchtower.synapse.v1.Event.class:type_name -> watchtower.synapse.v1.EventClass
 	1,  // 2: watchtower.synapse.v1.Event.severity:type_name -> watchtower.synapse.v1.Severity
 	5,  // 3: watchtower.synapse.v1.Event.src:type_name -> watchtower.synapse.v1.Endpoint
@@ -1012,15 +1617,26 @@ var file_watchtower_synapse_v1_event_proto_depIdxs = []int32{
 	8,  // 7: watchtower.synapse.v1.Event.file:type_name -> watchtower.synapse.v1.File
 	9,  // 8: watchtower.synapse.v1.Event.http:type_name -> watchtower.synapse.v1.Http
 	10, // 9: watchtower.synapse.v1.Event.auth:type_name -> watchtower.synapse.v1.Auth
-	12, // 10: watchtower.synapse.v1.Event.attrs:type_name -> watchtower.synapse.v1.Event.AttrsEntry
-	3,  // 11: watchtower.synapse.v1.File.package_status:type_name -> watchtower.synapse.v1.PackageStatus
-	2,  // 12: watchtower.synapse.v1.Auth.outcome:type_name -> watchtower.synapse.v1.AuthOutcome
-	4,  // 13: watchtower.synapse.v1.EventBatch.events:type_name -> watchtower.synapse.v1.Event
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	18, // 10: watchtower.synapse.v1.Event.attrs:type_name -> watchtower.synapse.v1.Event.AttrsEntry
+	5,  // 11: watchtower.synapse.v1.Event.via:type_name -> watchtower.synapse.v1.Endpoint
+	12, // 12: watchtower.synapse.v1.Event.device:type_name -> watchtower.synapse.v1.Device
+	11, // 13: watchtower.synapse.v1.Event.container:type_name -> watchtower.synapse.v1.Container
+	13, // 14: watchtower.synapse.v1.Event.host:type_name -> watchtower.synapse.v1.HostInventory
+	16, // 15: watchtower.synapse.v1.Event.health:type_name -> watchtower.synapse.v1.Health
+	3,  // 16: watchtower.synapse.v1.File.package_status:type_name -> watchtower.synapse.v1.PackageStatus
+	2,  // 17: watchtower.synapse.v1.Auth.outcome:type_name -> watchtower.synapse.v1.AuthOutcome
+	14, // 18: watchtower.synapse.v1.HostInventory.listeners:type_name -> watchtower.synapse.v1.Listener
+	15, // 19: watchtower.synapse.v1.HostInventory.services:type_name -> watchtower.synapse.v1.Service
+	11, // 20: watchtower.synapse.v1.HostInventory.containers:type_name -> watchtower.synapse.v1.Container
+	19, // 21: watchtower.synapse.v1.Health.from:type_name -> google.protobuf.Timestamp
+	19, // 22: watchtower.synapse.v1.Health.to:type_name -> google.protobuf.Timestamp
+	0,  // 23: watchtower.synapse.v1.Health.lost_class:type_name -> watchtower.synapse.v1.EventClass
+	4,  // 24: watchtower.synapse.v1.EventBatch.events:type_name -> watchtower.synapse.v1.Event
+	25, // [25:25] is the sub-list for method output_type
+	25, // [25:25] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_watchtower_synapse_v1_event_proto_init() }
@@ -1034,7 +1650,7 @@ func file_watchtower_synapse_v1_event_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_watchtower_synapse_v1_event_proto_rawDesc), len(file_watchtower_synapse_v1_event_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   9,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

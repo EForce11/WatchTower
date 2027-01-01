@@ -73,3 +73,62 @@ func TestValidateEventNil(t *testing.T) {
 		t.Fatalf("want ErrMissingField, got %v", err)
 	}
 }
+
+func TestValidateEventLimits(t *testing.T) {
+	id := strings.Repeat("0123456789abcdef", 4)
+	listeners := func(n int) []*synapsev1.Listener {
+		s := make([]*synapsev1.Listener, n)
+		for i := range s {
+			s[i] = &synapsev1.Listener{}
+		}
+		return s
+	}
+	services := func(n int) []*synapsev1.Service {
+		s := make([]*synapsev1.Service, n)
+		for i := range s {
+			s[i] = &synapsev1.Service{}
+		}
+		return s
+	}
+	containers := func(n int) []*synapsev1.Container {
+		s := make([]*synapsev1.Container, n)
+		for i := range s {
+			s[i] = &synapsev1.Container{}
+		}
+		return s
+	}
+	host := func(h *synapsev1.HostInventory) func(*synapsev1.Event) {
+		return func(e *synapsev1.Event) { e.Host = h }
+	}
+	container := func(c *synapsev1.Container) func(*synapsev1.Event) {
+		return func(e *synapsev1.Event) { e.Container = c }
+	}
+	tests := []struct {
+		name   string
+		mutate func(e *synapsev1.Event)
+		want   error
+	}{
+		{"1000 listeners", host(&synapsev1.HostInventory{Listeners: listeners(1000)}), nil},
+		{"1001 listeners", host(&synapsev1.HostInventory{Listeners: listeners(1001)}), synapsev1.ErrInventoryTooLong},
+		{"1000 services", host(&synapsev1.HostInventory{Services: services(1000)}), nil},
+		{"1001 services", host(&synapsev1.HostInventory{Services: services(1001)}), synapsev1.ErrInventoryTooLong},
+		{"1000 containers", host(&synapsev1.HostInventory{Containers: containers(1000)}), nil},
+		{"1001 containers", host(&synapsev1.HostInventory{Containers: containers(1001)}), synapsev1.ErrInventoryTooLong},
+		{"container with only a name", container(&synapsev1.Container{Name: "proxy-manager"}), nil},
+		{"container id 64 hex", container(&synapsev1.Container{Id: id}), nil},
+		{"container id 12 hex", container(&synapsev1.Container{Id: id[:12]}), synapsev1.ErrContainerID},
+		{"container id 65 hex", container(&synapsev1.Container{Id: id + "0"}), synapsev1.ErrContainerID},
+		{"container id uppercase", container(&synapsev1.Container{Id: strings.ToUpper(id)}), synapsev1.ErrContainerID},
+		{"container id not hex", container(&synapsev1.Container{Id: id[:63] + "g"}), synapsev1.ErrContainerID},
+		{"inventory container id", host(&synapsev1.HostInventory{Containers: []*synapsev1.Container{{Id: "web"}}}), synapsev1.ErrContainerID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validEvent()
+			tc.mutate(e)
+			if err := synapsev1.ValidateEvent(e); !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+		})
+	}
+}

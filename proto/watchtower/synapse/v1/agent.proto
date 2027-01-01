@@ -36,8 +36,9 @@ service AgentService {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   // EnrollAgent exchanges an enrollment token and CSR for a certificate.
   rpc EnrollAgent(EnrollAgentRequest) returns (EnrollAgentResponse);
-  // StreamEvents uploads event batches; Core acknowledges the last batch.
-  rpc StreamEvents(stream StreamEventsRequest) returns (StreamEventsResponse);
+  // StreamEvents uploads event batches; Core acknowledges them while the
+  // stream is open.
+  rpc StreamEvents(stream StreamEventsRequest) returns (stream StreamEventsResponse);
   // CommandStream delivers signed commands to the agent.
   rpc CommandStream(CommandStreamRequest) returns (stream CommandStreamResponse);
   // ReportCommandResult reports Turret's outcome for a command.
@@ -53,6 +54,16 @@ message HeartbeatRequest {
   // Version of the IOC set the agent holds.
   uint64 ioc_version = 5;
   CollectorTier collector_tier = 6;
+  // State of each source the agent reads.
+  repeated SourceState sources = 7;
+}
+
+// SourceState says whether a source of the agent works.
+message SourceState {
+  string name = 1;
+  bool ok = 2;
+  // Why it does not work; empty if ok.
+  string reason = 3;
 }
 
 message HeartbeatResponse {
