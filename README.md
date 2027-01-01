@@ -186,6 +186,8 @@ After building, first check what the host supports. This needs no configuration 
 sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 ```
 
+`doctor` looks for a running daemon at the default socket; with another `socket_path` use `doctor --socket PATH`.
+
 `serve` starts only if the state directory (`/var/lib/watchtower/turret`) and the directory above it belong to root and nobody else can write to them; `doctor` shows what to correct.
 
 There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.

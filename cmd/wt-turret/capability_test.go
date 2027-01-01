@@ -615,3 +615,23 @@ func TestServeRejectsArguments(t *testing.T) {
 		}
 	}
 }
+
+// A daemon with another socket_path is found with --socket.
+func TestDoctorSocketFlag(t *testing.T) {
+	stubProber(t, fullProber())
+	isolateDoctor(t)
+	tableExists = func() (bool, error) { return false, nil }
+	other := filepath.Join(filepath.Dir(daemonSocket), "other.sock")
+	l, err := net.Listen("unix", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if code, stdout, stderr := runCmd(t, "doctor"); code != 0 || stdout != fullChecks || stderr != "" {
+		t.Fatalf("without the flag: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr := runCmd(t, "doctor", "--socket", other)
+	if code != 0 || !strings.HasPrefix(stdout, fullChecks+"! wt-turret is running, but its firewall table is missing") || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
