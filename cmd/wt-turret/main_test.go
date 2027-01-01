@@ -397,7 +397,7 @@ func TestRefreshProtectedKeepsOldSetOnError(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, time.Millisecond, first, discover, set, discardLogger())
+		refreshProtected(stop, time.Millisecond, nil, first, discover, set, discardLogger())
 		close(finished)
 	}()
 	select {
@@ -465,7 +465,7 @@ func TestRefreshProtectedRetriesFailedApply(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, time.Millisecond, old, func() (*safety.Protected, error) { return next, nil }, set, discardLogger())
+		refreshProtected(stop, time.Millisecond, nil, old, func() (*safety.Protected, error) { return next, nil }, set, discardLogger())
 		close(finished)
 	}()
 	select {
@@ -506,7 +506,7 @@ func TestRefreshProtectedRetriesFailedApplySoon(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, interval, old, func() (*safety.Protected, error) { return next, nil }, set, discardLogger())
+		refreshProtected(stop, interval, nil, old, func() (*safety.Protected, error) { return next, nil }, set, discardLogger())
 		close(finished)
 	}()
 	select {
@@ -551,7 +551,7 @@ func TestRefreshProtectedAppliesAfterAFailureAndARevert(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, time.Millisecond, old, discover, set, discardLogger())
+		refreshProtected(stop, time.Millisecond, nil, old, discover, set, discardLogger())
 		close(finished)
 	}()
 	defer func() { close(stop); <-finished }()
@@ -587,7 +587,7 @@ func TestRefreshProtectedRetriesSoonWhileAnApplyIsDue(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, interval, old, discover, set, discardLogger())
+		refreshProtected(stop, interval, nil, old, discover, set, discardLogger())
 		close(finished)
 	}()
 	defer func() { close(stop); <-finished }()
@@ -620,7 +620,7 @@ func TestRefreshProtectedRetriesSoonWhileAddressesAreMissing(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, time.Hour, safety.Incomplete(next, "a file"), discover, set, discardLogger())
+		refreshProtected(stop, time.Hour, nil, safety.Incomplete(next, "a file"), discover, set, discardLogger())
 		close(finished)
 	}()
 	defer func() { close(stop); <-finished }()
@@ -678,7 +678,7 @@ func TestRefreshProtectedAppliesNetworkChangeWithDamagedFile(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		refreshProtected(stop, time.Millisecond, first, discover, set, discardLogger())
+		refreshProtected(stop, time.Millisecond, nil, first, discover, set, discardLogger())
 		close(finished)
 	}()
 	defer func() { close(stop); <-finished }()

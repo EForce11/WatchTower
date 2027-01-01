@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -221,8 +222,13 @@ func panicFlushBesideDaemon(t *testing.T, p *peer, addr string) {
 // which it creates after its table.
 func startDaemon(t *testing.T, bin, cfgPath, sock string) (stop func()) {
 	t.Helper()
+	return startDaemonLog(t, bin, cfgPath, sock, os.Stderr)
+}
+
+func startDaemonLog(t *testing.T, bin, cfgPath, sock string, log io.Writer) (stop func()) {
+	t.Helper()
 	cmd := exec.Command(bin, "serve", "--config", cfgPath)
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
