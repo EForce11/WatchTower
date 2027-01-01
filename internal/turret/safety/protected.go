@@ -417,7 +417,8 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		ps = appendAddrs(ps, resolvedServers(stub, &src, &files[fileStub], func(path string) ([]netip.Addr, error) {
 			return readStub(path, src.ResolvedConf)
 		}))
-	} else {
+	} else { // if it leads there again, trouble with that file is news
+		files[fileStub].err = ""
 		ps = appendAddrs(ps, files[fileStub].keepServers(nil, true, src.Now()))
 	}
 
