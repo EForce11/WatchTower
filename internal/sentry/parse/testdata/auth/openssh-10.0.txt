@@ -1,0 +1,17 @@
+# OpenSSH 10.0 (Debian 13): the lines of a connection come from sshd-session.
+sshd-session[300]: Invalid user oracle from 2001:db8::9 port 6000
+= failure service=sshd method=none user="oracle" src=[2001:db8::9]:6000 invalid_user=true
+sshd-session[300]: Failed password for invalid user oracle from 2001:db8::9 port 6000 ssh2
+= -
+sshd-session[300]: Failed password for invalid user oracle from 2001:db8::9 port 6000 ssh2
+= failure service=sshd method=password user="oracle" src=[2001:db8::9]:6000 invalid_user=true
+sshd-session[300]: Connection reset by invalid user oracle 2001:db8::9 port 6000 [preauth]
+= -
+sshd-auth[301]: Connection closed by authenticating user root fe80::9%enp0s3 port 6001 [preauth]
+= failure service=sshd method=none user="root" src=[fe80::9]:6001
+sshd-session[302]: Accepted password for root from 203.0.113.9 port 6002 ssh2
+= success service=sshd method=password user="root" src=203.0.113.9:6002
+sshd-session[303]: Timeout before authentication for connection from 203.0.113.9 to 192.0.2.1, pid = 303
+= -
+sshd[304]: drop connection #3 from [203.0.113.9]:6003 on [192.0.2.1]:22 penalty: failed authentication
+= -

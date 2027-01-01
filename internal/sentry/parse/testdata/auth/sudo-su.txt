@@ -1,0 +1,37 @@
+# sudo 1.9 and su of util-linux, as the journal has them: with a PID.
+sudo[400]: pam_unix(sudo:auth): authentication failure; logname=a uid=1000 euid=0 tty=/dev/pts/0 ruser=a rhost=  user=a
+= failure service=sudo method=password user="a" uid=1000
+sudo[400]:        a : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/id
+= -
+sudo[400]: PAM 2 more authentication failures; logname=a uid=1000 euid=0 tty=/dev/pts/0 ruser=a rhost=  user=a
+= -
+# Without a PAM line (another PAM module), the summary is the failure.
+sudo[401]:        a : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/id
+= failure service=sudo method=password user="a" attempts=3
+sudo[402]:        a : 1 incorrect password attempt ; TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/id
+= failure service=sudo method=password user="a" attempts=1
+sudo[403]:        a : TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/id
+= success service=sudo method=none user="a"
+sudo[404]:        a : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/echo : TTY=x
+= -
+sudo[405]:        a : a password is required ; TTY=pts/0 ; PWD=/home/a ; USER=root ; COMMAND=/usr/bin/id
+= -
+sudo[406]: pam_unix(sudo:session): session opened for user root(uid=0) by a(uid=1000)
+= -
+# rootpw: the password, and so the uid, are not those of the caller.
+sudo[407]: pam_unix(sudo-i:auth): authentication failure; logname=a uid=1000 euid=0 tty=/dev/pts/0 ruser=a rhost=  user=root
+= failure service=sudo method=password user="root"
+su[500]: pam_unix(su:auth): authentication failure; logname=a uid=1000 euid=0 tty=/dev/pts/0 ruser=a rhost=  user=root
+= failure service=su method=password user="root"
+su[500]: FAILED SU (to root) a on pts/0
+= -
+su[501]: FAILED SU (to root) a on pts/0
+= failure service=su method=none user="root"
+su[502]: pam_unix(su-l:auth): authentication failure; logname= uid=33 euid=0 tty= ruser=www-data rhost=  user=root
+= failure service=su method=password user="root"
+su[503]: (to root) a on pts/0
+= success service=su method=none user="root"
+su[503]: pam_unix(su:session): session opened for user root(uid=0) by a(uid=1000)
+= -
+su[504]: (to nobody)  on none
+= success service=su method=none user="nobody"
