@@ -57,6 +57,15 @@ func stubFirewall(t *testing.T, fn func(nft.FloodPolicy, *slog.Logger) (nft.Fire
 	t.Cleanup(func() { newFirewall = old })
 }
 
+// isolateDoctor keeps doctor away from a Turret on this machine.
+func isolateDoctor(t *testing.T) {
+	t.Helper()
+	oldSocket, oldExists, oldProc := daemonSocket, tableExists, readProc
+	t.Cleanup(func() { daemonSocket, tableExists, readProc = oldSocket, oldExists, oldProc })
+	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
+	stubMarker(t)
+}
+
 func TestDoctor(t *testing.T) {
 	bad := func() error { return errors.New("boom") }
 	tests := []struct {
@@ -81,6 +90,7 @@ func TestDoctor(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			stubProber(t, tt.p)
+			isolateDoctor(t)
 			t.Chdir(t.TempDir()) // no config anywhere
 			code, stdout, stderr := runCmd(t, "doctor")
 			if code != tt.code || stdout != tt.out || stderr != "" {
@@ -93,9 +103,8 @@ func TestDoctor(t *testing.T) {
 // doctor beside a daemon that listens on the default socket.
 func TestDoctorNamesDisabledDaemon(t *testing.T) {
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
-	oldSocket, oldExists, oldProc := daemonSocket, tableExists, readProc
-	t.Cleanup(func() { daemonSocket, tableExists, readProc = oldSocket, oldExists, oldProc })
-	daemonSocket = filepath.Join(t.TempDir(), "turret.sock")
+	isolateDoctor(t)
+	oldProc := readProc
 	const checks = "✔ nf_tables\n✔ flood_exprs\n✔ pidfd\n✔ thread_isolation\n✔ private_procfs\n✔ kill_rights\n"
 	for _, tt := range []struct {
 		name                   string
