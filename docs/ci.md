@@ -40,7 +40,7 @@ WT_MODEL_SEEDS=300 WT_MODEL_STEPS=300 make test-model
 
 A failure names the seed and the step, prints the last steps, and says which values repeat it. Real time passes during a run, so a failure near the end of a ban may not repeat exactly.
 
-`TestJournaldModel` in `internal/sentry/source` does the same for reading the journal: a fake journalctl with random boots, clocks, removed and damaged entries, and stops. Nothing may come twice or be lost without a gap. `WT_SENTRY_MODEL_SEEDS=300000 go test -run Model ./internal/sentry/source/` runs more than the usual 3,000 seeds, in about 90 s.
+`TestJournaldModel` in `internal/sentry/source` does the same for reading the journal: a fake journalctl with random boots, clocks, removed and damaged entries, and stops. Nothing may come twice or be lost without a gap. `WT_SENTRY_MODEL_SEEDS=300000 go test -run Model ./internal/sentry/source/` runs more than the usual 1,000 seeds, in about 100 s.
 
 The build tag `netns` replaces `internal/turret/nft/kernel.go` with `kernel_netns.go`, which lets tests make transactions fail. The released binary is built without the tag and has none of it.
 

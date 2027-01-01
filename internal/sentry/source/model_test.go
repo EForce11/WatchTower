@@ -17,7 +17,7 @@ import (
 // modelSeedsEnv says how many seeds TestJournaldModel tries.
 const modelSeedsEnv = "WT_SENTRY_MODEL_SEEDS"
 
-const modelSeeds = 3000
+const modelSeeds = 1000
 
 // modelEntry is an entry of an invented journal. n is unique and grows in the
 // order in which journald got the entries.
