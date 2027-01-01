@@ -194,22 +194,26 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "✖ %s: %s\n", c.Name, c.Reason)
 		}
 	}
+	failed := false // something that doctor must be able to read, or serve needs
 	if caps.NFTables.OK() {
-		note, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (string, error) {
-			running, err := daemonRunning()
-			if err != nil || !running {
-				return "", err
-			}
-			return disabledNote()
-		})
+		running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), daemonRunning)
 		switch {
 		case err != nil:
 			fmt.Fprintf(stdout, "! whether a running wt-turret enforces is unknown: %v\n", err)
-		case note != "":
-			fmt.Fprintf(stdout, "! wt-turret is running, but %s\n", note)
+		case running:
+			note, err := bounded.Do(bounded.NewShared("look at its firewall table and the panic-flush marker", clearTimeout), disabledNote)
+			switch {
+			case err != nil && note != "":
+				fmt.Fprintf(stdout, "✖ wt-turret is running, but %s\n", note)
+				failed = true
+			case err != nil:
+				fmt.Fprintf(stdout, "✖ whether a running wt-turret enforces is unknown: %v\n", err)
+				failed = true
+			case note != "":
+				fmt.Fprintf(stdout, "! wt-turret is running, but %s\n", note)
+			}
 		}
 	}
-	failed := false
 	_, err = bounded.Do(bounded.NewShared("check the state directory", clearTimeout), func() (struct{}, error) {
 		return struct{}{}, checkStateDir(doctorStateDir, stateOwner)
 	})
@@ -258,8 +262,8 @@ func daemonRunning() (bool, error) {
 }
 
 // disabledNote says why a running daemon enforces nothing, or returns "". An error
-// means that this cannot be told. The
-// exit code of doctor is only about what the host supports.
+// means that the table or the marker cannot be read; there can be a note all the
+// same.
 func disabledNote() (string, error) {
 	exists, err := tableExists()
 	if err != nil {
@@ -268,7 +272,7 @@ func disabledNote() (string, error) {
 	flushed, err := panicflag.Present(panicMarker)
 	switch {
 	case !exists && err != nil:
-		return fmt.Sprintf("its firewall table is missing, so nothing is enforced; whether because of panic-flush is unknown: %v", err), nil
+		return fmt.Sprintf("its firewall table is missing, so nothing is enforced; whether because of panic-flush is unknown: %v", err), err
 	case err != nil:
 		return "", err
 	case !exists && flushed:
