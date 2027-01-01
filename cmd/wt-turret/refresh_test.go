@@ -479,3 +479,48 @@ func TestListenerThatHangsDoesNotDelayTheEnd(t *testing.T) {
 		}
 	})
 }
+
+// The same addresses in another order are no update: the firewall does not care.
+func TestReorderedResolversAreNoUpdate(t *testing.T) {
+	rc := filepath.Join(t.TempDir(), "resolv.conf")
+	var last *safety.Protected
+	var calls atomic.Int64
+	var reordered atomic.Bool
+	discover := func() (*safety.Protected, error) {
+		servers := "nameserver 9.9.9.9\nnameserver 8.8.8.8\n"
+		if calls.Add(1)%2 == 0 {
+			servers = "nameserver 8.8.8.8\nnameserver 9.9.9.9\n"
+		}
+		if err := os.WriteFile(rc, []byte(servers), 0o600); err != nil {
+			return nil, err
+		}
+		p, err := safety.Discover(testCfg(), safety.Sources{
+			InterfaceAddrs: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.1.0.5/24")}, nil },
+			Gateways:       func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.1.0.1")}, nil },
+			ResolvConf:     rc, ResolvedConf: "/nonexistent",
+			Previous: last, Log: discardLogger(),
+		})
+		if err == nil {
+			if last != nil && !slices.Equal(p.Prefixes(), last.Prefixes()) {
+				reordered.Store(true)
+			}
+			last = p
+		}
+		return p, err
+	}
+	first, err := discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := &recorder{}
+	var logs testenv.LogBuffer
+	stop := refreshing(t, time.Millisecond, nil, first, discover, set, slog.New(slog.NewTextHandler(&logs, nil)))
+	waitFor(t, 10*time.Second, "a few refreshes", func() bool { return calls.Load() >= 6 })
+	stop()
+	if set.count() != 0 || logs.String() != "" {
+		t.Errorf("%d updates, log:\n%s", set.count(), logs.String())
+	}
+	if !reordered.Load() {
+		t.Error("no set differed in order, so this test shows nothing")
+	}
+}
