@@ -115,7 +115,7 @@ func trustedAbove(uid, owner uint32) bool {
 	return uid == owner || uid == 0 || strconv.FormatUint(uint64(uid), 10) == hostRoot
 }
 
-const otherStateDir = "use another state_dir, such as " + defaultStateDir
+const otherStateDir = "use another state_dir, to which only root can write"
 
 // fault returns what is wrong with dir and the remedy, or "". Strict is for the
 // state directory and the one above it.
@@ -140,7 +140,9 @@ func (p *statePath) fault(dir string, owner uint32, strict bool) string {
 		for _, next := range p.next[dir] {
 			if uid := p.entries[next].uid; !trustedAbove(uid, owner) {
 				wrong = append(wrong, fmt.Sprintf("is a shared directory in which %s belongs to uid %d, who can replace it", next, uid))
-				chown(next)
+				if p.entries[next].link == "" { // chown would change what the link leads to
+					chown(next)
+				}
 			}
 		}
 	}
