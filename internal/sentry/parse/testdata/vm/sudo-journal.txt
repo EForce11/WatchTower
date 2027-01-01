@@ -1,0 +1,11 @@
+sudo[4704]: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+sudo[4704]:    alice : user NOT in sudoers ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+sudo[4715]:    alice : user NOT in sudoers ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+sudo[4909]: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+sudo[4909]:    alice : user NOT in sudoers ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+sudo[4925]: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+sudo[4937]: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+sudo[4937]:    alice : PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+sudo[4937]: pam_unix(sudo:session): session opened for user root(uid=0) by tester(uid=1001)
+sudo[4937]: pam_unix(sudo:session): session closed for user root
+sudo[4947]:    alice : a password is required ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true

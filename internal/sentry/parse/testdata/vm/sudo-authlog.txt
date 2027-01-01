@@ -1,0 +1,20 @@
+2027-01-01T22:35:06.799310+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:08.077962+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:08.111614+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:09.388131+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:34.401046+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:34.461278+00:00 sshlog sudo: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+2027-01-01T22:35:40.164768+00:00 sshlog sudo:    alice : user NOT in sudoers ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+2027-01-01T22:35:40.165527+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:40.176163+00:00 sshlog sudo:   tester : PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/tee /etc/sudoers.d/alice
+2027-01-01T22:35:40.185617+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:40.244427+00:00 sshlog sudo: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+2027-01-01T22:35:46.141320+00:00 sshlog sudo:    alice : 3 incorrect password attempts ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+2027-01-01T22:35:46.143051+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:46.169520+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:46.254270+00:00 sshlog sudo: pam_unix(sudo:auth): authentication failure; logname=tester uid=1001 euid=0 tty= ruser=alice rhost=  user=alice
+2027-01-01T22:35:48.105064+00:00 sshlog sudo:    alice : PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+2027-01-01T22:35:48.146319+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:48.155373+00:00 sshlog sudo: pam_unix(sudo:session): session opened for user alice(uid=1001) by tester(uid=1000)
+2027-01-01T22:35:48.164459+00:00 sshlog sudo:    alice : a password is required ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true
+2027-01-01T22:35:48.164958+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice

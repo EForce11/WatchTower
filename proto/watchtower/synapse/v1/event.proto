@@ -96,7 +96,8 @@ message Endpoint {
 // User is an account identity.
 message User {
   string name = 1;
-  uint32 uid = 2;
+  // Set only if it is known: 0 is root.
+  optional uint32 uid = 2;
 }
 
 // Process describes a process.

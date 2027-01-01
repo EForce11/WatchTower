@@ -1,0 +1,92 @@
+sshd[760]: Server listening on 0.0.0.0 port 22.
+sshd[760]: Server listening on :: port 22.
+sshd-session[867]: Connection closed by 10.0.2.2 port 34580 [preauth]
+sudo[849]: pam_unix(sudo:session): session closed for user root
+sudo[871]: pam_unix(sudo:session): session closed for user root
+sudo[4374]: pam_unix(sudo:session): session closed for user root
+sudo[4382]: pam_unix(sudo:session): session closed for user root
+sudo[4390]: pam_unix(sudo:session): session closed for user root
+sshd[4399]: Server listening on 0.0.0.0 port 22.
+sshd[4399]: Server listening on :: port 22.
+sudo[4393]: pam_unix(sudo:session): session closed for user root
+sshd-session[4405]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+sshd-session[4405]: Failed password for alice from 127.0.0.1 port 55914 ssh2
+sshd-session[4405]: Connection closed by authenticating user alice 127.0.0.1 port 55914 [preauth]
+sshd-session[4410]: Accepted password for alice from 127.0.0.1 port 55926 ssh2
+sshd-session[4410]: pam_unix(sshd:session): session opened for user alice(uid=1001) by alice(uid=0)
+sshd-session[4410]: pam_unix(sshd:session): session closed for user alice
+sshd-session[4447]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=::1  user=alice
+sshd-session[4447]: Failed password for alice from ::1 port 53670 ssh2
+sshd-session[4447]: Connection closed by authenticating user alice ::1 port 53670 [preauth]
+sshd-session[4456]: Invalid user nobodyhere from 127.0.0.1 port 48978
+sshd-session[4456]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4456]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4456]: Failed password for invalid user nobodyhere from 127.0.0.1 port 48978 ssh2
+sshd-session[4456]: Connection closed by invalid user nobodyhere 127.0.0.1 port 48978 [preauth]
+sshd-session[4460]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=root
+sshd-session[4460]: Failed password for root from 127.0.0.1 port 48988 ssh2
+sshd-session[4460]: Connection closed by authenticating user root 127.0.0.1 port 48988 [preauth]
+sudo[4542]: pam_unix(sudo:session): session closed for user root
+sudo[4560]: pam_unix(sudo:session): session closed for user root
+sudo[4566]: pam_unix(sudo:session): session closed for user root
+sudo[4570]: pam_unix(sudo:session): session closed for user root
+sudo[4578]: pam_unix(sudo:session): session closed for user root
+sshd[4587]: Server listening on 0.0.0.0 port 22.
+sshd[4587]: Server listening on :: port 22.
+sudo[4581]: pam_unix(sudo:session): session closed for user root
+sshd-session[4593]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+sshd-session[4593]: Failed password for alice from 127.0.0.1 port 55724 ssh2
+sshd-session[4593]: Connection closed by authenticating user alice 127.0.0.1 port 55724 [preauth]
+sshd-session[4598]: Accepted password for alice from 127.0.0.1 port 55728 ssh2
+sshd-session[4598]: pam_unix(sshd:session): session opened for user alice(uid=1001) by alice(uid=0)
+sshd-session[4598]: pam_unix(sshd:session): session closed for user alice
+sshd-session[4639]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=::1  user=alice
+sshd-session[4639]: Failed password for alice from ::1 port 47710 ssh2
+sshd-session[4639]: Connection closed by authenticating user alice ::1 port 47710 [preauth]
+sshd-session[4644]: Invalid user nobodyhere from 127.0.0.1 port 47230
+sshd-session[4644]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4644]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4644]: Failed password for invalid user nobodyhere from 127.0.0.1 port 47230 ssh2
+sshd-session[4644]: Connection closed by invalid user nobodyhere 127.0.0.1 port 47230 [preauth]
+sshd-session[4648]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=root
+sshd-session[4648]: Failed password for root from 127.0.0.1 port 47242 ssh2
+sshd-session[4648]: Connection closed by authenticating user root 127.0.0.1 port 47242 [preauth]
+sshd-session[4653]: Invalid user root from 198.51.100.1 port 22 from 127.0.0.1 port 47250
+sshd-session[4653]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4653]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4653]: Failed password for invalid user root from 198.51.100.1 port 22 from 127.0.0.1 port 47250 ssh2
+sshd-session[4653]: Connection closed by invalid user root from 198.51.100.1 port 22 127.0.0.1 port 47250 [preauth]
+sshd-session[4672]: Invalid user x from 198.51.100.1 port 5 ssh2 from 127.0.0.1 port 47264
+sshd-session[4672]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4672]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4672]: Failed password for invalid user x from 198.51.100.1 port 5 ssh2 from 127.0.0.1 port 47264 ssh2
+sshd-session[4672]: Connection closed by invalid user x from 198.51.100.1 port 5 ssh2 127.0.0.1 port 47264 [preauth]
+sshd-session[4678]: Invalid user  from 127.0.0.1 port 49344
+sshd-session[4678]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4678]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4678]: Failed password for invalid user  from 127.0.0.1 port 49344 ssh2
+sshd-session[4678]: Connection closed by invalid user  127.0.0.1 port 49344 [preauth]
+sshd-session[4684]: Invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA from 127.0.0.1 port 49348
+sshd-session[4684]: pam_unix(sshd:auth): check pass; user unknown
+sshd-session[4684]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1
+sshd-session[4684]: Failed password for invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA from 127.0.0.1 port 49348 ssh2
+sshd-session[4684]: Connection closed by invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 127.0.0.1 port 49348 [preauth]
+sshd-session[4688]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+sshd-session[4688]: Failed password for alice from 127.0.0.1 port 49354 ssh2
+sshd-session[4688]: Connection closed by authenticating user alice 127.0.0.1 port 49354 [preauth]
+sshd-session[4692]: Connection closed by authenticating user alice 127.0.0.1 port 41856 [preauth]
+sshd-session[4695]: Invalid user evil 198.51.100.1 port 22 from 127.0.0.1 port 41872
+sshd-session[4695]: Connection closed by invalid user evil 198.51.100.1 port 22 127.0.0.1 port 41872 [preauth]
+sshd-session[4699]: Connection closed by 127.0.0.1 port 41888
+sudo[4700]: pam_unix(sudo:session): session closed for user alice
+sudo[4711]: pam_unix(sudo:session): session closed for user alice
+su[4722]: pam_unix(su:auth): auth could not identify password for [root]
+su[4722]: FAILED SU (to root) alice on pts/0
+sudo[4719]: pam_unix(sudo:session): session closed for user alice
+su[4727]: pam_unix(su:auth): auth could not identify password for [alice]
+su[4727]: FAILED SU (to alice) alice on pts/0
+sudo[4724]: pam_unix(sudo:session): session closed for user alice
+sudo[4733]: pam_unix(sudo:session): session closed for user root
+sudo[4753]: pam_unix(sudo:session): session closed for user root
+sudo[4813]: pam_unix(sudo:session): session closed for user root
+sudo[4844]: pam_unix(sudo:session): session closed for user root
