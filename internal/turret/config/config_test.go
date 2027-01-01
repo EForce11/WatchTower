@@ -228,6 +228,7 @@ func TestValidate(t *testing.T) {
 		return Config{
 			AgentID:       "a1",
 			SocketPath:    "/run/watchtower/turret.sock",
+			StateDir:      "/var/lib/watchtower/turret",
 			CoreEndpoint:  "10.8.0.1:50051",
 			WireGuardCIDR: "10.8.0.0/24",
 			FloodGuard:    defaultFloodGuard(),
@@ -252,6 +253,11 @@ func TestValidate(t *testing.T) {
 		{"bad cidr", func(c *Config) { c.WireGuardCIDR = "not-a-cidr" }, "wireguard_cidr"},
 		{"mapped cidr", func(c *Config) { c.WireGuardCIDR = "::ffff:10.8.0.0/120" }, "IPv4 range"},
 		{"relative socket", func(c *Config) { c.SocketPath = "turret.sock" }, "socket_path"},
+		// They would leave out the parent from the check of the state directory.
+		{"state_dir .", func(c *Config) { c.StateDir = "." }, "state_dir"},
+		{"state_dir ..", func(c *Config) { c.StateDir = ".." }, "state_dir"},
+		{"relative state_dir", func(c *Config) { c.StateDir = "state/turret" }, "state_dir"},
+		{"empty state_dir", func(c *Config) { c.StateDir = "" }, "state_dir"},
 		{"unknown flood mode", func(c *Config) { c.FloodGuard.Mode = "block" }, "flood_guard.mode"},
 		{"zero syn_rate", func(c *Config) { c.FloodGuard.SynRate = 0 }, "flood_guard.syn_rate"},
 		{"zero syn_burst", func(c *Config) { c.FloodGuard.SynBurst = 0 }, "flood_guard.syn_burst"},
