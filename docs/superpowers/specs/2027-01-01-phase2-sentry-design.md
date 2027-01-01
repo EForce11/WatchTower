@@ -32,7 +32,7 @@ Both were tested on Debian 13 in a throwaway VM (Docker 26.1.5, OpenSSH 10.0); �
 
 ### 3.1 journald (primary)
 
-Sentry runs one child process: `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position (the stored cursor, or `--lines=0` at the first start). It uses no shell and an empty environment, and nothing from configuration or from a log becomes an argument except the cursor, which is checked against a strict pattern first. If the child ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
+Sentry runs one child process: `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position (the stored cursor, or `--lines=0` at the first start). It uses no shell and an environment that contains only `LC_ALL=C`, and nothing from configuration or from a log becomes an argument except the cursor, which is checked against a strict pattern first. If the child ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
 
 **Who wrote an entry decides what it can mean.** Fields that start with `_` are set by journald from kernel data, and a program cannot choose them. An entry becomes an `authentication` event only if `_UID` is 0 and `_COMM` is one of the expected programs (`sshd`, `sshd-session`, `sshd-auth`, `login`, `systemd-logind`). `sudo` and `su` are the exception: journald records them with the user who called them (seen in the test). They count if `_EXE` is `/usr/bin/sudo`, `/usr/bin/su` or `/bin/su`, and are marked `source_trust=forgeable`, because a user can imitate that path in a namespace of their own. They carry no source address, so a forged one cannot lead to a ban. Entries that the container runtime forwards carry `CONTAINER_ID`; they never count as events of the host.
 
@@ -73,7 +73,7 @@ Every event that comes from a container carries a `Container` entity:
 | `name`, `image` | journald fields, or the configuration for a shared folder |
 | `main_process` | `comm` of the first process in the cgroup |
 
-Sentry remembers ID → name, so process, file and network findings in a container get its name once the container has logged through journald. For a container that never did, the name stays empty and the event has its ID, which is unique and sufficient for a response.
+Sentry remembers ID → name, so process, file and network findings in a container get its name once the container has logged through journald. For a container that never did, the name stays empty and the event has its ID, which is unique and sufficient for a response. Events from a shared folder may carry only the configured name, so they cannot be used as a target of isolation directly; how Turret or Core gets from such a name to an ID is decided in the v0.8 design.
 
 **Isolation** is a response and thus belongs to Turret, decided by Core or an administrator. It is a requirement for v0.8, next to `ISOLATE_HOST`: an action `ISOLATE_CONTAINER` with the full container ID as its target (a name can be given to another container later). Turret, which runs as root, resolves the ID itself and does not trust the name that Sentry reports. The reverse action, the time limit and which key may sign it are decided in the v0.8 design. v0.6 makes sure that events carry what this needs.
 

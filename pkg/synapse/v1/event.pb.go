@@ -753,7 +753,7 @@ func (x *File) GetPackageStatus() PackageStatus {
 type Http struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Method string                 `protobuf:"bytes,1,opt,name=method,proto3" json:"method,omitempty"`
-	// Request path; the query string is excluded by default.
+	// Request path without the query string, which is never sent.
 	Path   string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	Status uint32 `protobuf:"varint,3,opt,name=status,proto3" json:"status,omitempty"`
 	// Truncated user agent.

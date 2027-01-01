@@ -401,13 +401,14 @@ The set is applied by the policy engine, so a command signed with the Administra
 
 **journald is the primary source.** Sentry runs `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: the stored cursor, or `--lines=0` at the first start. It uses no shell and an empty environment except `LC_ALL=C`. The only argument that comes from data is the cursor, which is checked against a strict pattern first. If the program ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
 
-**Who wrote an entry decides what it can mean.** journald sets the fields that start with `_` from kernel data, and a program cannot choose them.
+**Who wrote an entry decides what it can mean.** journald sets the fields that start with `_` from kernel data, and a program cannot choose them. An entry becomes an `authentication` event only in these cases:
 
 | Entry | Becomes |
 |---|---|
 | `_UID=0` and `_COMM` is `sshd`, `sshd-session`, `sshd-auth`, `login` or `systemd-logind` | `authentication` event |
 | `_EXE` is `/usr/bin/sudo`, `/usr/bin/su` or `/bin/su` (journald records these with the calling user) | `authentication` event with `source_trust=forgeable`, because a user can imitate the path in a namespace of their own. It has no source address, so it cannot lead to a ban |
 | Carries `CONTAINER_ID` (forwarded by the container runtime) | Never an event of the host |
+| Any other entry (for example `_UID=999`, `_COMM=logger`), whatever its syslog identifier says | Never an `authentication` event |
 
 **Files.**
 - `auth.log` and `secure` are read only if journald is not available. Their events carry `attrs.source_trust=forgeable`, because any local user can write such a line. `doctor` warns, and Core must not ban on them alone.
@@ -702,7 +703,7 @@ The one automatic local response. It exists because waiting for Core during a fl
 
 Adds an `isolate` chain to the same table: drop all input/output except the self-preservation set, the tunnel interface (if used) and the Core endpoint. Isolation persists across Turret restarts (state file) until `RELEASE_HOST`, which also requires the admin key. Because isolation is the most outage-prone action, it is admin-signed only and has its own network-namespace CI test.
 
-**`ISOLATE_CONTAINER`** is a requirement for v0.8.0. Its target is the full container ID, because a name can be given to another container later. Turret resolves the ID itself and does not trust the name that Sentry reports. The reverse action, the time limit and which key may sign it are decided in the v0.8 design. Events carry the ID from v0.6.0 on (§3.3.1).
+**`ISOLATE_CONTAINER`** is a requirement for v0.8.0. Its target is the full container ID, because a name can be given to another container later. Turret resolves the ID itself and does not trust the name that Sentry reports. The reverse action, the time limit and which key may sign it are decided in the v0.8 design. From v0.6.0 on, events from the journald log driver and findings about a process carry the ID (§3.3.1). Events from a shared log folder may carry only the configured name, so they cannot be used as a target directly; how Turret or Core gets from such a name to an ID is decided in the v0.8 design.
 
 ---
 
@@ -888,7 +889,7 @@ message Event {
   User     user       = 8;   // name, uid
   Process  process    = 9;   // pid, ppid, exe, cmdline (truncated), uid, start_time, parent_exe
   File     file       = 10;  // path, sha256, owner, mode, package_status
-  Http     http       = 11;  // method, path (no query by default), status, user_agent (truncated)
+  Http     http       = 11;  // method, path (without the query, which is never sent), status, user_agent (truncated)
   Auth     auth       = 12;  // outcome, method, service
   map<string, string> attrs = 13;  // bounded: ≤ 16 keys, ≤ 64 bytes per key, ≤ 256 bytes per value
   string   raw_excerpt = 14; // sanitized, ≤ 512 bytes, optional
@@ -1438,6 +1439,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
 - **`sudo` and `su` entries can be forged** by a user with a namespace of their own. They are marked `forgeable` and carry no address. The same mark applies to container fields from rootless Podman.
 - **Containers without a journald log driver have no name** unless the configuration names them for a shared folder: other events about them carry only the ID, and Sentry sees their logs only through such a folder (§3.3.1).
+- **Events from a shared log folder may name a container without its ID.** They cannot be used as a target of `ISOLATE_CONTAINER` directly; the way from the name to an ID is decided in the v0.8 design (§3.4.5).
 - **Containers share one journald rate limit** (that of `docker.service`, by default 10,000 entries in 30 s). A noisy container can push out entries of others. journald reports it, and Sentry reports the gap.
 - **The spool can lose up to one second** at a power failure, because it is synced once a second (§3.3.6).
 - **Root on a protected host** can stop Sentry and Turret, edit their config and remove the nftables table for good. WatchTower turns this into a signal (heartbeat loss, FIM on `/etc/watchtower`, `DEAD` agent alert) but cannot prevent it.

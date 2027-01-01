@@ -125,7 +125,7 @@ message File {
 // Http describes an HTTP request.
 message Http {
   string method = 1;
-  // Request path; the query string is excluded by default.
+  // Request path without the query string, which is never sent.
   string path = 2;
   uint32 status = 3;
   // Truncated user agent.
