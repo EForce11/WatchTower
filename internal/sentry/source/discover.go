@@ -1,9 +1,12 @@
 package source
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 )
 
 // discoverRoot is the root of the file system. Tests change it.
@@ -22,8 +25,9 @@ var webLogs = []string{
 // authLogs are read only without journald: any local user can write them.
 var authLogs = []string{"var/log/auth.log", "var/log/secure"}
 
-// Discover returns the default logs of this host, sorted by path: those that
-// are there as regular files. A link is not followed.
+// Discover returns the default logs of this host, sorted by path: all whose
+// path is not known to be missing. One that may not be looked at, or is no
+// regular file, is among them, so that its State says so.
 func Discover(journald bool) []File {
 	names := slices.Clone(webLogs)
 	if !journald {
@@ -35,11 +39,15 @@ func Discover(journald bool) []File {
 	for _, name := range names {
 		path := filepath.Join(discoverRoot, name)
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() ||
-			slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, info) }) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		seen = append(seen, info)
+		if err == nil {
+			if slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, info) }) {
+				continue
+			}
+			seen = append(seen, info)
+		}
 		auth := slices.Contains(authLogs, name)
 		trust := TrustSystem
 		if auth {

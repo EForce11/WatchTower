@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/EForce11/WatchTower/internal/testenv"
 )
 
 func TestDiscover(t *testing.T) {
@@ -41,15 +43,35 @@ func TestDiscover(t *testing.T) {
 	check(false)
 	add("var/log/auth.log", "var/log/nginx/access.log", "var/log/nginx/error.log", "var/log/apache2/other_vhosts_access.log",
 		"var/log/apache2/access.log", "var/log/caddy/access.log")
-	must(t, os.MkdirAll(at("var/log/secure"), 0o700), // not a file
-		os.MkdirAll(at("var/log/httpd"), 0o700),
-		os.Symlink("/dev/null", at("var/log/httpd/access_log")))
 	web := []string{"var/log/apache2/access.log", "var/log/apache2/other_vhosts_access.log"}
 	check(true, append(slices.Clone(web), "var/log/nginx/access.log")...)
 	check(false, append(slices.Clone(web), "var/log/auth.log", "var/log/nginx/access.log")...)
+
+	// What is there but is no file is returned, so that its state says so.
+	must(t, os.MkdirAll(at("var/log/secure"), 0o700), os.MkdirAll(at("var/log/httpd"), 0o700),
+		os.Symlink("/dev/null", at("var/log/httpd/access_log")))
+	check(false, append(slices.Clone(web), "var/log/auth.log", "var/log/httpd/access_log", "var/log/nginx/access.log", "var/log/secure")...)
 	// One file under two names is read once.
 	must(t, os.Remove(at("var/log/secure")), os.Remove(at("var/log/httpd/access_log")),
 		os.Link(at("var/log/auth.log"), at("var/log/secure")),
 		os.Link(at("var/log/nginx/access.log"), at("var/log/httpd/access_log")))
 	check(false, append(slices.Clone(web), "var/log/auth.log", "var/log/httpd/access_log")...)
+}
+
+// A log that may not be looked at is returned, so that its state names it.
+func TestDiscoverDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		testenv.Skip(t, "root looks into every directory")
+	}
+	root := t.TempDir()
+	old := discoverRoot
+	discoverRoot = root
+	t.Cleanup(func() { discoverRoot = old })
+	dir := filepath.Join(root, "var", "log", "apache2")
+	must(t, os.MkdirAll(dir, 0o700), os.Chmod(dir, 0))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) //nolint:gosec // for the removal of the test
+	files := Discover(true)
+	if len(files) != 2 || files[0].Path != filepath.Join(dir, "access.log") {
+		t.Errorf("%d files", len(files))
+	}
 }

@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -91,7 +92,10 @@ func inodeOf(t *testing.T, path string) uint64 {
 
 func posOf(t *testing.T, path string, off int) string {
 	t.Helper()
-	return fmt.Sprintf("%d:%d", inodeOf(t, path), off)
+	data, err := os.ReadFile(path)
+	must(t, err)
+	sum := sha256.Sum256(data[max(0, off-64):off])
+	return fmt.Sprintf("%d:%d:%x", inodeOf(t, path), off, sum[:4])
 }
 
 func texts(s *sink) []string {
@@ -307,7 +311,9 @@ func TestFileStaysWhileNewFileIsEmpty(t *testing.T) {
 	write(t, path+".1", "late\nno newline")
 	wantTexts(t, s, "late")
 	write(t, path, "new\n")
-	wantTexts(t, s, "late", "no newline", "new")
+	wantTexts(t, s, "late", "new")
+	write(t, path+".1", " done\n")
+	wantTexts(t, s, "late", "new", "no newline done")
 	noGap(t, s)
 }
 
@@ -322,7 +328,9 @@ func TestFileOldFileStillWrittenTo(t *testing.T) {
 	must(t, os.Rename(path, path+".1"))
 	write(t, path, "new\n")
 	wantTexts(t, s, "old", "new")
-	wantGap(t, s, path, "still written")
+	write(t, path+".1", "later\n")
+	wantTexts(t, s, "old", "new", "later")
+	noGap(t, s)
 }
 
 // A reader that is far behind reads the whole rotated file before the new one,
@@ -346,7 +354,7 @@ func TestFileBacklog(t *testing.T) {
 	noGap(t, s)
 }
 
-// Two rotations while the reader is busy: the file in between is not read.
+// Two rotations while the reader is busy: the file in between is read too.
 func TestFileRotatedTwiceWhileReading(t *testing.T) {
 	path := newLog(t, "")
 	f, s := testFile(t, path), &sink{}
@@ -360,8 +368,8 @@ func TestFileRotatedTwiceWhileReading(t *testing.T) {
 	write(t, path+".1", "lost\n")
 	write(t, path, "new\n")
 	release()
-	wantTexts(t, s, "one", "new")
-	wantGap(t, s, path, "more than once")
+	wantTexts(t, s, "one", "lost", "new")
+	noGap(t, s)
 }
 
 // A file that cannot be read is a state, not the end of Run.
@@ -442,6 +450,7 @@ func TestFileTruncated(t *testing.T) {
 func TestFileCopyTruncateWhileWriting(t *testing.T) {
 	path := newLog(t, "")
 	f, s := testFile(t, path), &sink{}
+	f.quiet = time.Nanosecond // no gaps are merged
 	followFile(t, f, s)
 	started(t, f)
 	writer, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
@@ -458,16 +467,19 @@ func TestFileCopyTruncateWhileWriting(t *testing.T) {
 		}
 	}
 	waitFor(t, func() bool { got := texts(s); return len(got) > 0 && got[len(got)-1] == "n"+strconv.Itoa(total) })
-	last := 0
+	last, missing := 0, 0
 	for _, text := range texts(s) {
 		n, err := strconv.Atoi(strings.TrimPrefix(text, "n"))
 		if err != nil || n <= last { // twice, out of order or broken
 			t.Fatalf("%q after n%d", text, last)
 		}
+		if n > last+1 {
+			missing++
+		}
 		last = n
 	}
-	if len(texts(s)) < total && len(s.allGaps()) == 0 {
-		t.Errorf("%d of %d lines and no gap", len(texts(s)), total)
+	if gaps := len(s.allGaps()); missing > gaps {
+		t.Errorf("%d missing ranges and %d gaps", missing, gaps)
 	}
 }
 
@@ -539,8 +551,8 @@ func TestFileRestart(t *testing.T) {
 		write(t, path+".1", "lost\n")
 		write(t, path, "new\n")
 		followFile(t, f, s)
-		wantTexts(t, s, "one", "new")
-		wantGap(t, s, path, "more than once")
+		wantTexts(t, s, "one", "lost", "new")
+		noGap(t, s)
 	})
 	t.Run("older files are no loss", func(t *testing.T) {
 		path, f, s := stopped(t)
