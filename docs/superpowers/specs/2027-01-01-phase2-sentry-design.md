@@ -32,9 +32,22 @@ Both were tested on Debian 13 in a throwaway VM (Docker 26.1.5, OpenSSH 10.0); �
 
 ### 3.1 journald (primary)
 
-Sentry runs one child process: `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: `--lines=0` at the first start, later the stored cursor (`--cursor=`), or `--since=@SECONDS` with the time inside that cursor if its entry is gone. journalctl does not report a missing cursor, so Sentry compares the first entry with the stored one and reports a gap. It uses no shell and an environment that contains only `LC_ALL=C`, and nothing from configuration or from a log becomes an argument except the cursor, which is checked against a strict pattern first, and the number taken from it. If the child ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
+Sentry runs one child process: `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: `--lines=0` at the first start, later the stored cursor (`--cursor=`). It uses no shell and an environment that contains only `LC_ALL=C`, and nothing from configuration or from a log becomes an argument except the cursor, which is checked against a strict pattern first, the time taken from it, and the boot ID of the kernel. If the child ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
 
-**Who wrote an entry decides what it can mean.** Fields that start with `_` are set by journald from kernel data, and a program cannot choose them. An entry becomes an `authentication` event only if `_UID` is 0 and `_COMM` is one of the expected programs (`sshd`, `sshd-session`, `sshd-auth`, `login`, `systemd-logind`). `sudo` and `su` are the exception: journald records them with the user who called them (seen in the test). They count if `_EXE` is `/usr/bin/sudo`, `/usr/bin/su` or `/bin/su`, and are marked `source_trust=forgeable`, because a user can imitate that path in a namespace of their own. They carry no source address, so a forged one cannot lead to a ban. Entries that the container runtime forwards carry `CONTAINER_ID`; they never count as events of the host.
+journalctl does not say when something is missing, so Sentry checks it:
+
+- **The entry of the position is gone.** Sentry compares the first entry with the stored one. If none comes, it starts at the time inside the cursor (`--since=@SECONDS`).
+- **Another boot.** journalctl orders the entries of different boots by time, so with a clock that went back (a Raspberry Pi has no battery clock) new entries would never come. Sentry first reads the rest of the older boots without `--follow`, and then follows the current boot alone (`_BOOT_ID=`) from its start.
+- **Missing numbers.** journald numbers the entries of all its files together. Numbers that are left out are reported as a gap, at most one per minute, after 5 s in which a late entry can still come. A journal file that Sentry may not read looks the same, and the reason of repeated gaps says so.
+- **A damaged entry**, at which journalctl ends each time. After three starts without a new entry, and a check that journalctl still works and that there is more to read, Sentry reports a gap and goes on one second later, then one minute, one hour, and at last with new entries only.
+
+**Who wrote an entry decides what it can mean.** Fields that start with `_` are set by journald from kernel data, and a program cannot choose them. An entry becomes an `authentication` event only if `_UID` is 0 and `_COMM` is one of the expected programs (`sshd`, `sshd-session`, `sshd-auth`, `login`, `systemd-logind`), the name of `_EXE` matches if it is there, and `_SYSTEMD_CGROUP` is a place of the host. `sudo` and `su` are the exception: journald records them with the user who called them (seen in the test). They count if `_EXE` is `/usr/bin/sudo`, `/usr/bin/su` or `/bin/su`, and are marked `source_trust=forgeable`, because a user can imitate that path in a namespace of their own. They carry no source address, so a forged one cannot lead to a ban. Entries that the container runtime forwards carry `CONTAINER_ID`; they never count as events of the host.
+
+**`_UID=0` is not enough** (changed after the review of Task 4). Without user namespaces, root in a container is UID 0, and a container that mounts the log socket of the host (`/dev/log`) chooses its `_COMM`. So the cgroup decides:
+
+- A place of the host is a `*.service` in `system.slice`, a `session-*.scope` in `user.slice`, or `init.scope`, and no part of the path belongs to a container: `docker-<id>`, a part with 64 hex characters, `libpod-<id>`, `libpod-payload-<id>`, `crio-` or `cri-containerd-<id>`, `kubepods*`, `lxc*`, `machine-*`, `machine.slice`.
+- Without `_SYSTEMD_CGROUP` there is no trust.
+- An entry from inside a container is `forgeable`, has no program name, and carries the container ID from the cgroup, because it is useful to know which container does this.
 
 *Tested:* as an unprivileged user, `logger -t 'sshd[4242]' 'Failed password for root from 203.0.113.9 …'` produces a line in `auth.log` that looks real. In the journal, the same entry has `_UID=999` and `_COMM=logger`.
 
@@ -56,7 +69,7 @@ Two ways, neither of which needs more rights for Sentry:
 
 Rules:
 
-- The `CONTAINER_*` fields have no underscore, so any program can write them. Sentry accepts them only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`) or `conmon` with `_UID=0`. From rootless Podman they are accepted with `source_trust=forgeable`.
+- The `CONTAINER_*` fields have no underscore, so any program can write them. Sentry accepts them only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`) or `conmon` with `_UID=0`, both only from a place of the host (§3.1); `conmon` also from its own scope `libpod-conmon-<id>.scope`, if the ID is that of `CONTAINER_ID_FULL`. From rootless Podman they are accepted with `source_trust=forgeable`.
 - The text of a container log belongs to the container. It can produce `http_activity` events, never `authentication` events of the host.
 - Parsers are chosen by the format of the lines (common and combined access log), not by name.
 - All containers share journald's rate limit for `docker.service` (by default 10,000 entries in 30 s). A noisy container can therefore push out entries of others. journald reports this ("Suppressed … messages"), and Sentry turns it into a reported gap.
