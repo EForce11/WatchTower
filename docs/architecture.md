@@ -399,7 +399,7 @@ The set is applied by the policy engine, so a command signed with the Administra
 
 #### 3.3.1 LogWatcher (`internal/sentry/source`, `internal/sentry/parse`)
 
-**journald is the primary source.** Sentry runs `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: the stored cursor, or `--lines=0` at the first start. It uses no shell and an empty environment except `LC_ALL=C`. The only argument that comes from data is the cursor, which is checked against a strict pattern first. If the program ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
+**journald is the primary source.** Sentry runs `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: `--lines=0` at the first start, later the stored cursor (`--cursor=`), or `--since=@SECONDS` with the time inside that cursor if its entry is gone. journalctl does not report a missing cursor, so Sentry compares the first entry with the stored one and reports a gap. It uses no shell and an empty environment except `LC_ALL=C`. The only arguments that come from data are the cursor, which is checked against a strict pattern first, and the number taken from it. If the program ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
 
 **Who wrote an entry decides what it can mean.** journald sets the fields that start with `_` from kernel data, and a program cannot choose them. An entry becomes an `authentication` event only in these cases:
 
