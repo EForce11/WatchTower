@@ -1,0 +1,104 @@
+2027-01-01T22:34:01.935313+00:00 sshlog sshd-session[4405]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+2027-01-01T22:34:04.123285+00:00 sshlog sshd-session[4405]: Failed password for alice from 127.0.0.1 port 55914 ssh2
+2027-01-01T22:34:04.746661+00:00 sshlog sshd-session[4405]: Connection closed by authenticating user alice 127.0.0.1 port 55914 [preauth]
+2027-01-01T22:34:04.865066+00:00 sshlog sshd-session[4410]: Accepted password for alice from 127.0.0.1 port 55926 ssh2
+2027-01-01T22:34:04.867264+00:00 sshlog sshd-session[4410]: pam_unix(sshd:session): session opened for user alice(uid=1001) by alice(uid=0)
+2027-01-01T22:34:04.881013+00:00 sshlog systemd-logind[742]: New session 4 of user alice.
+2027-01-01T22:34:04.933784+00:00 sshlog systemd-logind[742]: New session 5 of user alice.
+2027-01-01T22:34:05.323640+00:00 sshlog sshd-session[4442]: Received disconnect from 127.0.0.1 port 55926:11: disconnected by user
+2027-01-01T22:34:05.324219+00:00 sshlog sshd-session[4442]: Disconnected from user alice 127.0.0.1 port 55926
+2027-01-01T22:34:05.324375+00:00 sshlog sshd-session[4410]: pam_unix(sshd:session): session closed for user alice
+2027-01-01T22:34:05.324845+00:00 sshlog sshd-session[4447]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=::1  user=alice
+2027-01-01T22:34:05.325866+00:00 sshlog systemd-logind[742]: Session 4 logged out. Waiting for processes to exit.
+2027-01-01T22:34:05.325975+00:00 sshlog systemd-logind[742]: Removed session 4.
+2027-01-01T22:34:07.067941+00:00 sshlog sshd-session[4447]: Failed password for alice from ::1 port 53670 ssh2
+2027-01-01T22:34:07.989480+00:00 sshlog sshd-session[4447]: Connection closed by authenticating user alice ::1 port 53670 [preauth]
+2027-01-01T22:34:08.081528+00:00 sshlog sshd-session[4456]: Invalid user nobodyhere from 127.0.0.1 port 48978
+2027-01-01T22:34:08.085733+00:00 sshlog sshd-session[4456]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:08.085856+00:00 sshlog sshd-session[4456]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:10.150162+00:00 sshlog sshd-session[4456]: Failed password for invalid user nobodyhere from 127.0.0.1 port 48978 ssh2
+2027-01-01T22:34:11.516977+00:00 sshlog sshd-session[4456]: Connection closed by invalid user nobodyhere 127.0.0.1 port 48978 [preauth]
+2027-01-01T22:34:11.606039+00:00 sshlog sshd-session[4460]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=root
+2027-01-01T22:34:13.744037+00:00 sshlog sshd-session[4460]: Failed password for root from 127.0.0.1 port 48988 ssh2
+2027-01-01T22:34:14.540570+00:00 sshlog sshd-session[4460]: Connection closed by authenticating user root 127.0.0.1 port 48988 [preauth]
+2027-01-01T22:34:14.541269+00:00 sshlog sshd-session[847]: Received disconnect from 10.0.2.2 port 47180:11: disconnected by user
+2027-01-01T22:34:14.544907+00:00 sshlog systemd-logind[742]: Session 3 logged out. Waiting for processes to exit.
+2027-01-01T22:34:14.546586+00:00 sshlog systemd-logind[742]: Removed session 3.
+2027-01-01T22:34:15.384524+00:00 sshlog systemd-logind[742]: Removed session 5.
+2027-01-01T22:34:24.605844+00:00 sshlog systemd-logind[742]: Removed session 2.
+2027-01-01T22:34:26.325861+00:00 sshlog sshd-session[4527]: Received disconnect from 10.0.2.2 port 57210:11: disconnected by user
+2027-01-01T22:34:26.332634+00:00 sshlog systemd-logind[742]: Session 6 logged out. Waiting for processes to exit.
+2027-01-01T22:34:26.333171+00:00 sshlog systemd-logind[742]: Removed session 6.
+2027-01-01T22:34:27.725447+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:28.182868+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:28.195458+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:28.813469+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:28.826504+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:28.840065+00:00 sshlog sshd[4399]: Received signal 15; terminating.
+2027-01-01T22:34:28.916152+00:00 sshlog sshd[4587]: Server listening on 0.0.0.0 port 22.
+2027-01-01T22:34:28.917708+00:00 sshlog sshd[4587]: Server listening on :: port 22.
+2027-01-01T22:34:28.917835+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:34:30.019174+00:00 sshlog sshd-session[4593]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+2027-01-01T22:34:31.857914+00:00 sshlog sshd-session[4593]: Failed password for alice from 127.0.0.1 port 55724 ssh2
+2027-01-01T22:34:32.830396+00:00 sshlog sshd-session[4593]: Connection closed by authenticating user alice 127.0.0.1 port 55724 [preauth]
+2027-01-01T22:34:32.949190+00:00 sshlog sshd-session[4598]: Accepted password for alice from 127.0.0.1 port 55728 ssh2
+2027-01-01T22:34:32.950099+00:00 sshlog sshd-session[4598]: pam_unix(sshd:session): session opened for user alice(uid=1001) by alice(uid=0)
+2027-01-01T22:34:32.966657+00:00 sshlog systemd-logind[742]: New session 9 of user alice.
+2027-01-01T22:34:33.018485+00:00 sshlog systemd-logind[742]: New session 10 of user alice.
+2027-01-01T22:34:33.171298+00:00 sshlog sshd-session[4634]: Received disconnect from 127.0.0.1 port 55728:11: disconnected by user
+2027-01-01T22:34:33.171503+00:00 sshlog sshd-session[4634]: Disconnected from user alice 127.0.0.1 port 55728
+2027-01-01T22:34:33.171682+00:00 sshlog sshd-session[4598]: pam_unix(sshd:session): session closed for user alice
+2027-01-01T22:34:33.175135+00:00 sshlog systemd-logind[742]: Session 9 logged out. Waiting for processes to exit.
+2027-01-01T22:34:33.177851+00:00 sshlog systemd-logind[742]: Removed session 9.
+2027-01-01T22:34:33.276925+00:00 sshlog sshd-session[4639]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=::1  user=alice
+2027-01-01T22:34:35.511285+00:00 sshlog sshd-session[4639]: Failed password for alice from ::1 port 47710 ssh2
+2027-01-01T22:34:36.086575+00:00 sshlog sshd-session[4639]: Connection closed by authenticating user alice ::1 port 47710 [preauth]
+2027-01-01T22:34:36.194971+00:00 sshlog sshd-session[4644]: Invalid user nobodyhere from 127.0.0.1 port 47230
+2027-01-01T22:34:36.203296+00:00 sshlog sshd-session[4644]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:36.203671+00:00 sshlog sshd-session[4644]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:37.670529+00:00 sshlog sshd-session[4644]: Failed password for invalid user nobodyhere from 127.0.0.1 port 47230 ssh2
+2027-01-01T22:34:37.911822+00:00 sshlog sshd-session[4644]: Connection closed by invalid user nobodyhere 127.0.0.1 port 47230 [preauth]
+2027-01-01T22:34:37.988346+00:00 sshlog sshd-session[4648]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=root
+2027-01-01T22:34:39.570613+00:00 sshlog sshd-session[4648]: Failed password for root from 127.0.0.1 port 47242 ssh2
+2027-01-01T22:34:40.921911+00:00 sshlog sshd-session[4648]: Connection closed by authenticating user root 127.0.0.1 port 47242 [preauth]
+2027-01-01T22:34:40.993043+00:00 sshlog sshd-session[4653]: Invalid user root from 198.51.100.1 port 22 from 127.0.0.1 port 47250
+2027-01-01T22:34:40.995416+00:00 sshlog sshd-session[4653]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:40.995540+00:00 sshlog sshd-session[4653]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:43.299493+00:00 sshlog sshd-session[4653]: Failed password for invalid user root from 198.51.100.1 port 22 from 127.0.0.1 port 47250 ssh2
+2027-01-01T22:34:43.428818+00:00 sshlog systemd-logind[742]: Removed session 10.
+2027-01-01T22:34:43.884681+00:00 sshlog sshd-session[4653]: Connection closed by invalid user root from 198.51.100.1 port 22 127.0.0.1 port 47250 [preauth]
+2027-01-01T22:34:43.988743+00:00 sshlog sshd-session[4672]: Invalid user x from 198.51.100.1 port 5 ssh2 from 127.0.0.1 port 47264
+2027-01-01T22:34:43.991946+00:00 sshlog sshd-session[4672]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:43.992113+00:00 sshlog sshd-session[4672]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:46.065600+00:00 sshlog sshd-session[4672]: Failed password for invalid user x from 198.51.100.1 port 5 ssh2 from 127.0.0.1 port 47264 ssh2
+2027-01-01T22:34:47.871647+00:00 sshlog sshd-session[4672]: Connection closed by invalid user x from 198.51.100.1 port 5 ssh2 127.0.0.1 port 47264 [preauth]
+2027-01-01T22:34:47.980616+00:00 sshlog sshd-session[4678]: Invalid user  from 127.0.0.1 port 49344
+2027-01-01T22:34:47.983484+00:00 sshlog sshd-session[4678]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:47.983598+00:00 sshlog sshd-session[4678]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:50.100107+00:00 sshlog sshd-session[4678]: Failed password for invalid user  from 127.0.0.1 port 49344 ssh2
+2027-01-01T22:34:52.134603+00:00 sshlog sshd-session[4678]: Connection closed by invalid user  127.0.0.1 port 49344 [preauth]
+2027-01-01T22:34:52.209391+00:00 sshlog sshd-session[4684]: Invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA from 127.0.0.1 port 49348
+2027-01-01T22:34:52.213633+00:00 sshlog sshd-session[4684]: pam_unix(sshd:auth): check pass; user unknown
+2027-01-01T22:34:52.213729+00:00 sshlog sshd-session[4684]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1 
+2027-01-01T22:34:53.987411+00:00 sshlog sshd-session[4684]: Failed password for invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA from 127.0.0.1 port 49348 ssh2
+2027-01-01T22:34:54.396304+00:00 sshlog sshd-session[4684]: Connection closed by invalid user AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 127.0.0.1 port 49348 [preauth]
+2027-01-01T22:34:54.572076+00:00 sshlog sshd-session[4688]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=127.0.0.1  user=alice
+2027-01-01T22:34:56.952751+00:00 sshlog sshd-session[4688]: Failed password for alice from 127.0.0.1 port 49354 ssh2
+2027-01-01T22:34:57.350647+00:00 sshlog sshd-session[4688]: Connection closed by authenticating user alice 127.0.0.1 port 49354 [preauth]
+2027-01-01T22:34:57.459907+00:00 sshlog sshd-session[4692]: Connection closed by authenticating user alice 127.0.0.1 port 41856 [preauth]
+2027-01-01T22:34:57.564476+00:00 sshlog sshd-session[4695]: Invalid user evil 198.51.100.1 port 22 from 127.0.0.1 port 41872
+2027-01-01T22:34:57.566993+00:00 sshlog sshd-session[4695]: Connection closed by invalid user evil 198.51.100.1 port 22 127.0.0.1 port 41872 [preauth]
+2027-01-01T22:34:59.653537+00:00 sshlog sshd-session[4699]: Connection closed by 127.0.0.1 port 41888
+2027-01-01T22:35:06.695698+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:06.791526+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:07.063717+00:00 sshlog su: pam_unix(su:auth): auth could not identify password for [root]
+2027-01-01T22:35:07.064260+00:00 sshlog su[4722]: FAILED SU (to root) alice on pts/0
+2027-01-01T22:35:08.077962+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:08.376300+00:00 sshlog su: pam_unix(su:auth): auth could not identify password for [alice]
+2027-01-01T22:35:08.376798+00:00 sshlog su[4727]: FAILED SU (to alice) alice on pts/0
+2027-01-01T22:35:09.388131+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user alice
+2027-01-01T22:35:13.077725+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:35:14.468005+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:35:15.448863+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:35:16.426654+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root
+2027-01-01T22:35:20.538528+00:00 sshlog sudo: pam_unix(sudo:session): session closed for user root

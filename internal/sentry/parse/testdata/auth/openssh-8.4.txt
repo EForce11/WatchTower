@@ -20,7 +20,7 @@ sshd[101]: error: maximum authentication attempts exceeded for root from 198.51.
 sshd[101]: Disconnecting authenticating user root 198.51.100.7 port 50022: Too many authentication failures [preauth]
 = -
 sshd[102]: error: maximum authentication attempts exceeded for invalid user x from 2001:db8::7 port 50023 ssh2 [preauth]
-= failure service=sshd method=none user="x" src=[2001:db8::7]:50023 invalid_user=true
+= -
 sshd[103]: Accepted password for alice from 192.0.2.44 port 40000 ssh2
 = success service=sshd method=password user="alice" src=192.0.2.44:40000
 sshd[103]: pam_unix(sshd:session): session opened for user alice(uid=1000) by (uid=0)

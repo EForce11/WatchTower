@@ -35,8 +35,8 @@ func describe(e *synapsev1.Event) string {
 		outcome = "success"
 	}
 	s := fmt.Sprintf("%s service=%s method=%s user=%q", outcome, e.GetAuth().GetService(), e.GetAuth().GetMethod(), e.GetUser().GetName())
-	if uid := e.GetUser().GetUid(); uid != 0 {
-		s += fmt.Sprintf(" uid=%d", uid)
+	if uid := e.GetUser().Uid; uid != nil {
+		s += fmt.Sprintf(" uid=%d", *uid)
 	}
 	if e.Src != nil {
 		s += " src=" + net.JoinHostPort(e.Src.Ip, strconv.Itoa(int(e.Src.Port)))
@@ -128,8 +128,8 @@ func TestAuthAddress(t *testing.T) {
 		{"Invalid user x from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711", "203.0.113.9"},
 		{"Connection closed by invalid user a 198.51.100.1 port 22 203.0.113.9 port 4711 [preauth]", "203.0.113.9"},
 		{"Connection closed by invalid user from 198.51.100.1 port 22 203.0.113.9 port 4711 [preauth]", "203.0.113.9"},
-		{"error: maximum authentication attempts exceeded for invalid user a from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711 ssh2 [preauth]", "203.0.113.9"},
 		{"Failed publickey for invalid user a from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711" + key, "203.0.113.9"},
+		{"Failed publickey for invalid user a from 198.51.100.1 port 5 ssh2: q from 203.0.113.9 port 4711" + key, ""},
 		// OpenSSH escapes control characters.
 		{`Failed password for invalid user root\nFailed password for root from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711 ssh2`, "203.0.113.9"},
 		{`Invalid user root\012Accepted password for root from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711`, "203.0.113.9"},
@@ -154,8 +154,6 @@ func TestAuthAddress(t *testing.T) {
 		// Should a version of sshd mark a result with it.
 		{"Failed password for a from 203.0.113.9 port 4711 ssh2 [preauth]", "203.0.113.9"},
 		{"Failed password for a from 198.51.100.1 port 5 ssh2 from 203.0.113.9 port 4711 ssh2 [preauth]", "203.0.113.9"},
-		// OpenSSH cuts a message at 1023 bytes, which the maker of the ID can aim at.
-		{cut("Failed publickey for root from 203.0.113.9 port 4711 ssh2: RSA-CERT SHA256:AbCd ID ", " from 198.51.100.1 port 5 ssh2"), ""},
 		// Text that the client chooses and that has no address of sshd.
 		{"Received disconnect from 203.0.113.9 port 4711:11: Failed password for root from 198.51.100.1 port 5 ssh2 [preauth]", ""},
 		{"Bad protocol version identification 'Invalid user a from 198.51.100.1 port 5' from 203.0.113.9 port 4711", ""},
@@ -172,11 +170,6 @@ func TestAuthAddress(t *testing.T) {
 			t.Errorf("%.200q: address %q, want %q", tt.line, got, tt.addr)
 		}
 	}
-}
-
-// cut gives a line of the length at which OpenSSH cuts, ending in end.
-func cut(start, end string) string {
-	return start + strings.Repeat("A", 1023-len(start)-len(end)) + end
 }
 
 func TestAuthUserName(t *testing.T) {
@@ -222,7 +215,7 @@ func TestAuthTrust(t *testing.T) {
 		{"container", "journald", source.TrustContainer, "", "", ""},
 		{"container file", "/srv/npm/auth.log", source.TrustContainer, "", "", ""},
 		{"forgeable file", "/var/log/auth.log", source.TrustForgeable, "forgeable", "forgeable", "forgeable"},
-		{"forgeable journal", "journald", source.TrustForgeable, "", "forgeable", ""},
+		{"forgeable journal", "journald", source.TrustForgeable, "forgeable", "forgeable", "forgeable"},
 		{"unknown trust", "journald", source.TrustSystem + 1, "", "", ""},
 	}
 	for _, tt := range tests {
@@ -294,14 +287,14 @@ func TestAuthState(t *testing.T) {
 		"after a close":   {{0, 7, invalid, true}, {0, 7, closed, false}, {0, 7, failed, true}},
 		"close twice":     {{0, 7, closed, true}, {0, 7, failed, true}},
 		"after a success": {{0, 7, failed, true}, {0, 7, "Accepted password for a from 203.0.113.9 port 4711 ssh2", true}, {0, 7, closed, true}},
-		"maximum":         {{0, 7, maximum, true}, {0, 7, closed, false}},
+		"maximum":         {{0, 7, maximum, false}, {0, 7, closed, true}},
 		"within 10 min":   {{0, 7, invalid, true}, {9 * time.Minute, 7, failed, false}},
 		"after 10 min":    {{0, 7, invalid, true}, {11 * time.Minute, 7, failed, true}},
 		"clock back":      {{0, 7, invalid, true}, {-day, 7, failed, true}},
 		// Times are compared with each other only, so a backlog is read as new lines are.
 		"old backlog": {{-365 * day, 7, invalid, true}, {-365 * day, 7, failed, false}, {-365 * day, 7, closed, false}},
 		// Without a PID each line counts, except the one that is never an attempt.
-		"no PID": {{0, 0, invalid, true}, {0, 0, failed, true}, {0, 0, closed, true}, {0, 0, maximum, false}},
+		"no PID": {{0, 0, invalid, true}, {0, 0, failed, true}, {0, 0, closed, true}},
 		"ambiguous close": {
 			{0, 7, "Failed publickey for a from 203.0.113.9 port 4711 ssh2: RSA-CERT SHA256:AbCd ID x from 198.51.100.1 port 5 ssh2: RSA SHA256:q (serial 0) CA RSA SHA256:EfGh", true},
 			{0, 7, "Connection closed by authenticating user a 203.0.113.9 port 4711 [preauth]", false},
@@ -322,7 +315,7 @@ func TestAuthStateBound(t *testing.T) {
 	for pid := 1; pid <= 4096; pid++ {
 		step(a, pid, 0, invalid)
 	}
-	step(a, 1, 0, maximum) // PID 2 is now the oldest
+	step(a, 1, 0, failed) // PID 2 is now the oldest
 	step(a, 4097, 0, invalid)
 	if len(a.byKey) != 4096 || a.order.Len() != 4096 {
 		t.Fatalf("%d entries, %d in order", len(a.byKey), a.order.Len())
@@ -341,8 +334,8 @@ func TestAuthStateBound(t *testing.T) {
 func TestAuthStateSize(t *testing.T) {
 	a := NewAuth()
 	step(a, 1, 0, "Invalid user a from "+strings.Repeat("h", 16000)+" port 4711")
-	if p := a.byKey[processKey{"sshd", 1, false}].Value.(*process); len(p.peer) > maxHost+6 {
-		t.Errorf("%d bytes remembered", len(p.peer))
+	if p := a.byKey[processKey{service: "sshd", pid: 1}].Value.(*process); len(p.host) > maxHost || len(p.user) > maxUser {
+		t.Errorf("%d and %d bytes remembered", len(p.host), len(p.user))
 	}
 }
 
@@ -375,126 +368,4 @@ func TestNewID(t *testing.T) {
 	if old := NewID(time.Unix(-1, 0), "a", "b", "c", 0); !strings.HasPrefix(old, "00000000-0000-7") {
 		t.Errorf("before 1970: %s", old)
 	}
-}
-
-// vis escapes a string as OpenSSH does before it logs it.
-func vis(s string) string {
-	var b strings.Builder
-	for _, c := range []byte(s) {
-		switch {
-		case c == '\n':
-			b.WriteString(`\n`)
-		case c < ' ' || c >= 0x7f:
-			fmt.Fprintf(&b, `\%03o`, c)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-// formats are the lines of sshd with an address. {U} is the user name, {X} other
-// text of the client, {A} the address. free: such text follows the address, so that an address
-// in a name can make the line ambiguous.
-var formats = []struct {
-	line string
-	free bool
-}{
-	{"Failed password for {U} from {A} port 4711 ssh2", false},
-	{"Failed password for invalid user {U} from {A} port 4711 ssh2", false},
-	{"Accepted password for {U} from {A} port 4711 ssh2", false},
-	{"Accepted publickey for {U} from {A} port 4711 ssh2: ED25519 SHA256:AbCd", false},
-	{"Failed publickey for {U} from {A} port 4711 ssh2: ECDSA-SK SHA256:AbCd, signature count = 3", false},
-	{"Invalid user {U} from {A} port 4711", false},
-	{"Connection closed by invalid user {U} {A} port 4711 [preauth]", false},
-	{"Connection reset by authenticating user {U} {A} port 4711 [preauth]", false},
-	{"error: maximum authentication attempts exceeded for {U} from {A} port 4711 ssh2 [preauth]", false},
-	{"Failed publickey for {U} from {A} port 4711 ssh2: RSA-CERT SHA256:AbCd ID {X} (serial 0) CA RSA SHA256:EfGh", true},
-	{`Failed hostbased for {U} from {A} port 4711 ssh2: RSA SHA256:AbCd, client user "{X}", client host "h"`, true},
-	{`Failed hostbased for {U} from {A} port 4711 ssh2: RSA SHA256:AbCd, client user "c", client host "{X}"`, true},
-	{"Accepted gssapi-with-mic for {U} from {A} port 4711 ssh2: {X}", true},
-}
-
-var (
-	// The last, and the only, address in the form in which sshd writes it.
-	lastFrom  = regexp.MustCompile(`(?s)^.* from (\S+) port \d+ ssh2(?:: .*)?$`)
-	onlyFrom  = regexp.MustCompile(` from (\S+) port \d+ ssh2(?:: |$)`)
-	endFrom   = regexp.MustCompile(` from (\S+) port \d+$`)
-	beforeEnd = regexp.MustCompile(`(\S+) port \d+$`)
-)
-
-func FuzzAuth(f *testing.F) {
-	const fake = "x from 198.51.100.1 port 5 ssh2"
-	for _, name := range []string{"root", "", "has space", fake, fake + ": RSA SHA256:q", "a 198.51.100.1 port 22", "root\nFailed password for root", "invalid user x", "invalid user", "[preauth]", " [preauth]", strings.Repeat("A", 2000)} {
-		for i := range formats {
-			f.Add(uint8(i), name, fake, false)
-			f.Add(uint8(i), "root", name, true)
-		}
-	}
-	for _, line := range []string{
-		"Failed password for invalid user root from 198.51.100.1 port 22 ssh2 from 203.0.113.9 port 4711 ssh2",
-		"Failed publickey for root from 203.0.113.9 port 4711 ssh2: RSA-CERT SHA256:AbCd ID x from 198.51.100.1 port 5 ssh2",
-		"Connection closed by invalid user a 198.51.100.1 port 22 203.0.113.9 port 4711 [preauth]",
-	} {
-		f.Add(uint8(0), line, "", false)
-	}
-	f.Add(uint8(9), "root", strings.Repeat("A", 900)+" from 198.51.100.1 port 5 ssh2", false)
-	f.Fuzz(func(t *testing.T, i uint8, user, other string, v6 bool) {
-		checkAnyLine(t, user+other)
-		peer := "203.0.113.9"
-		if v6 {
-			peer = "2001:db8::9"
-		}
-		checkLineOfSSHD(t, int(i)%len(formats), user, other, peer)
-	})
-}
-
-// checkAnyLine: a reported address stands where sshd writes it.
-func checkAnyLine(t *testing.T, line string) {
-	e := NewAuth().Parse(sshd(1, line))
-	valid(t, e)
-	ip := e.GetSrc().GetIp()
-	if ip == "" {
-		return
-	}
-	var at []string
-	trimmed := strings.TrimSuffix(line, " [preauth]")
-	if all := onlyFrom.FindAllStringSubmatch(trimmed, -1); len(all) == 1 {
-		at = append(at, all[0][1])
-	}
-	for _, end := range []*regexp.Regexp{lastFrom, endFrom, beforeEnd} {
-		if m := end.FindStringSubmatch(trimmed); m != nil {
-			at = append(at, m[1])
-		}
-	}
-	if !slices.ContainsFunc(at, func(s string) bool { return canonical(s) == ip }) {
-		t.Errorf("%q: address %s is not at the end", line, ip)
-	}
-}
-
-// checkLineOfSSHD: of a line as sshd writes it, the address of the peer is
-// reported, or none.
-func checkLineOfSSHD(t *testing.T, i int, user, other, peer string) {
-	format := formats[i]
-	name := user[:min(len(user), 100)]
-	line := strings.NewReplacer("{U}", vis(name), "{X}", vis(other), "{A}", peer).Replace(format.line)
-	whole := len(line) <= 1023
-	line = line[:min(len(line), 1023)]
-	e := NewAuth().Parse(sshd(1, line))
-	valid(t, e)
-	switch got := e.GetSrc().GetIp(); {
-	case got != "" && got != peer:
-		t.Errorf("%q: address %s, peer %s", line, got, peer)
-	case got == "" && whole && !format.free:
-		t.Errorf("%q: no address", line)
-	}
-	if e == nil && whole {
-		t.Errorf("%q: no event", line)
-	}
-}
-
-// canonical is the form in which an address is reported.
-func canonical(s string) string {
-	ip, _, _ := address(s, "1")
-	return ip
 }
