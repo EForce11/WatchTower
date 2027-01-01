@@ -77,9 +77,10 @@ var formats = []struct {
 }
 
 var (
-	// The last, and the only, address in the form in which sshd writes it.
+	// The last address in the form in which sshd writes it.
 	lastFrom  = regexp.MustCompile(`(?s)^.* from (\S+) port \d+ ssh2(?::.*| \[preauth\])?$`)
-	onlyFrom  = regexp.MustCompile(` from (\S+) port \d+ ssh2(?::| \[preauth\]|$)`)
+	anyFrom   = regexp.MustCompile(` from (\S+) port \d+ ssh2`)
+	afterAddr = regexp.MustCompile(`^(?:$|:$|: | \[preauth\]$)`) // what can follow it
 	endFrom   = regexp.MustCompile(` from (\S+) port \d+$`)
 	beforeEnd = regexp.MustCompile(`(\S+) port \d+(?: timed out)?$`)
 )
@@ -92,6 +93,7 @@ func FuzzAuth(f *testing.F) {
 			f.Add(uint8(i), "root", name, true)
 		}
 	}
+	f.Add(uint8(11), "0", "from 0 port 0 ssh2", false)
 	for _, n := range []int{300, 400, 420, 900} {
 		f.Add(uint8(8), "root", strings.Repeat("A", n)+" from 198.51.100.1 port 5 ssh2", false)
 	}
@@ -102,6 +104,7 @@ func FuzzAuth(f *testing.F) {
 	} {
 		f.Add(uint8(0), line, "", false)
 	}
+	f.Add(uint8(0), "Failed 0 for a from 100.0.100.0 port 0 ssh2: from 0 port 0 ssh2", ":00", false)
 	f.Fuzz(func(t *testing.T, i uint8, user, other string, v6 bool) {
 		checkAnyLine(t, user+other)
 		peer := "203.0.113.9"
@@ -122,8 +125,14 @@ func checkAnyLine(t *testing.T, line string) {
 	}
 	var at []string
 	trimmed := strings.TrimSuffix(line, " [preauth]")
-	if all := onlyFrom.FindAllStringSubmatch(line, -1); len(all) == 1 {
-		at = append(at, all[0][1])
+	var shaped []string
+	for _, m := range anyFrom.FindAllStringSubmatchIndex(line, -1) {
+		if afterAddr.MatchString(line[m[1]:]) {
+			shaped = append(shaped, line[m[2]:m[3]])
+		}
+	}
+	if len(shaped) == 1 {
+		at = append(at, shaped[0])
 	}
 	for _, end := range []*regexp.Regexp{lastFrom, endFrom, beforeEnd} {
 		if m := end.FindStringSubmatch(trimmed); m != nil {
@@ -162,7 +171,8 @@ func checkLineOfSSHD(t *testing.T, i int, user, other, peer string) {
 	if e == nil {
 		t.Errorf("%q: no event", line)
 	}
-	clientText := strings.Contains(name+other, " from ")
+	// sshd writes a space before the user name and before the other text.
+	clientText := strings.Contains(" "+name+" "+other, " from ")
 	switch {
 	case got != "" || format.kind == extra && clientText, format.kind == child && len(line) > 300:
 	default:
