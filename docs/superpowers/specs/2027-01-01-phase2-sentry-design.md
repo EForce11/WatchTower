@@ -1,6 +1,6 @@
 # Phase 2 (`wt-sentry`, v0.6.0): Design
 
-**Status:** proposed, waiting for approval. The implementation plan follows after that.
+**Status:** approved on 2027-01-01 with one change: container logs come through journald or a shared folder, not through a group (§3.3). Plan: `docs/superpowers/plans/2027-01-01-phase2-sentry.md`.
 **Date:** 2027-01-01
 **Spec:** `docs/architecture.md` v3.4, §3.3, §4.1, §4.2, §6.3, §7 Phase 2. Where this document changes the spec, §9 below lists the change; the spec is updated in the first pull request of the phase.
 **Input:** `2026-11-27-phase2-sentry-inputs.md` (questions Q1 to Q6).
@@ -24,7 +24,7 @@ Sentry tells Core accurately what happens on a host and what the host is. It rea
 | Question | Options | Decision |
 |---|---|---|
 | Q1: reading journald | (a) run `journalctl`; (b) write a journal file reader; (c) require rsyslog | **(a).** Each distribution's own `journalctl` reads its own format. (b) means maintaining a binary format with several compressions. (c) needs extra setup and keeps the forgery problem of §3.1 |
-| Q3: Docker container logs | (a) journald log driver or shared folder; (b) privileged helper; (c) not in v0.6; (d) a separate group with read access to the log files only, set up at installation | **(d)**, proposed by the operator, with (a) where it is not possible |
+| Q3: Docker container logs | (a) journald log driver or shared folder; (b) privileged helper; (c) not in v0.6; (d) a separate group with read access to the log files only | **(a).** (d) works technically, but Sentry cannot learn the container's **name** that way: the name is only in a file that also holds passwords. A threat inside a container must be named, and it must be possible to isolate that container (§3.4) |
 
 Both were tested on Debian 13 in a throwaway VM (Docker 26.1.5, OpenSSH 10.0); §3.1 and §3.3 give the results.
 
@@ -45,28 +45,37 @@ Sentry runs one child process: `/usr/bin/journalctl` with the fixed arguments `-
 - The tail follows a file across rename, create and copy-truncate, stores inode and offset, and opens with `O_NOFOLLOW|O_NONBLOCK`; only regular files are read.
 - A line is at most 16 KiB. The rest is discarded up to the next newline and counted.
 
-### 3.3 Docker containers
+### 3.3 Container logs
 
-At installation the operator can let Sentry read container logs. A new group `watchtower-docker-logs` then gets access control list (ACL) entries:
+Two ways, neither of which needs more rights for Sentry:
 
-| Path | Group gets |
-|---|---|
-| `/var/lib/docker` | `--x` |
-| `/var/lib/docker/containers` | `r-x`, and the default entry `r-X` for everything created later |
-| existing container directories and `*-json.log*` | `r-x` and `r--` |
+1. **journald log driver (recommended).** One setting for the whole host, `"log-driver": "journald"` in `/etc/docker/daemon.json`, or `logging: {driver: journald}` per service in Compose. It applies to containers that are created afterwards, so existing ones must be recreated. `docker logs` keeps working. Podman normally logs to journald already.
+2. **Shared folder**, for applications that write log files themselves, such as Nginx Proxy Manager. The operator names the path and the container in `sentry.yaml`.
 
-*Tested:* the log stays readable after rotation, for containers created later, after a container restart and after a restart of Docker. `config.v2.json` and `hostconfig.json`, which hold environment variables and thus passwords, stay unreadable. Writing is refused. Not tested: other Docker versions, `userns-remap`, SELinux hosts.
+*Tested:* with the journald driver an entry carries `CONTAINER_NAME`, `CONTAINER_ID` and `IMAGE_NAME`, with `_UID=0` and `_COMM=dockerd`.
 
-What follows from the test:
+Rules:
 
-- After a restart of Docker the group can no longer **list** `containers/`. Sentry therefore takes container IDs from the cgroup tree (`docker-<id>.scope`, or `docker/<id>` with the cgroupfs driver), which needs no rights.
-- Container **names** are only in the unreadable file. Events carry the container ID and the name of its main process, for example `nginx`. With the journald driver they carry the name too.
+- The `CONTAINER_*` fields have no underscore, so any program can write them. Sentry accepts them only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`) or `conmon` with `_UID=0`. From rootless Podman they are accepted with `source_trust=forgeable`.
 - The text of a container log belongs to the container. It can produce `http_activity` events, never `authentication` events of the host.
 - Parsers are chosen by the format of the lines (common and combined access log), not by name.
+- All containers share journald's rate limit for `docker.service` (by default 10,000 entries in 30 s). A noisy container can therefore push out entries of others. journald reports this ("Suppressed … messages"), and Sentry turns it into a reported gap.
+- Sentry never changes the Docker configuration and is never in the `docker` group, which would amount to root.
+- `doctor` counts the running containers from the cgroup tree, and says for how many it sees no log and what to do.
 
-Until v0.7 brings the installer, `scripts/docker-log-access.sh` does this. It supports `--remove` and prints what it changes. Sentry itself never changes permissions. `doctor` reports each container whose log it cannot read, and the next step: run the script, use the journald driver, or share the log folder. Rootless Docker and a different `data-root` are reported as unsupported in v0.6. Podman normally logs to journald, and its containers are seen there.
+### 3.4 Naming and isolating a container
 
-The group reads the logs of **all** containers, and applications sometimes log secrets. Sentry sends parsed fields and no raw lines of containers.
+Every event that comes from a container carries a `Container` entity:
+
+| Field | Source |
+|---|---|
+| `id` | journald field, or the cgroup of the process (`docker-<id>.scope`, `docker/<id>`, `libpod-<id>.scope`) |
+| `name`, `image` | journald fields, or the configuration for a shared folder |
+| `main_process` | `comm` of the first process in the cgroup |
+
+Sentry remembers ID → name, so process, file and network findings in a container get its name once the container has logged through journald. For a container that never did, the name stays empty and the event has its ID, which is unique and sufficient for a response.
+
+**Isolation** is a response and thus belongs to Turret, decided by Core or an administrator. It is a requirement for v0.8, next to `ISOLATE_HOST`: an action `ISOLATE_CONTAINER` with the full container ID as its target (a name can be given to another container later). Turret, which runs as root, resolves the ID itself and does not trust the name that Sentry reports. The reverse action, the time limit and which key may sign it are decided in the v0.8 design. v0.6 makes sure that events carry what this needs.
 
 ## 4. From line to detection
 
@@ -97,7 +106,7 @@ source → parser → WES event → rules → detection
 - **Package managers:** dpkg, rpm (`go-rpmdb` with a pure-Go SQLite; builds with `CGO_ENABLED=0`) and pacman. CI tests dpkg; rpm and pacman are tested with recorded databases and count as "expected to work" (§6.1).
 - **Processes:** Tier C of §3.3.3, polling `/proc` every 2 s.
 - **Metrics:** own parser for `/proc`, which removes `gopsutil` and its dependencies. One sample per minute.
-- **Inventory** (`internal/sentry/inventory`, Q5): distribution, kernel, init system, package manager, listening ports with their user, running services, container runtime and container count. A snapshot is sent at start and every 24 hours, and a change event when a check every 5 minutes finds a difference.
+- **Inventory** (`internal/sentry/inventory`, Q5): distribution, kernel, init system, package manager, listening ports with their user, running services, container runtime, and the running containers (ID, name if known, main process). A snapshot is sent at start and every 24 hours, and a change event when a check every 5 minutes finds a difference.
 - **Services** (Q2): from the cgroup tree and the unit directories, without D-Bus. This needs no new dependency and shows what runs and what is enabled.
 
 ## 6. Connection to Core
@@ -114,7 +123,7 @@ Every queue in the process is bounded. If a source is faster than the parser, it
 ## 7. Contract additions (`proto/`)
 
 - `Event.via`, `Event.device`, and the classes `dns_activity` and `device_inventory` (spec §4.1).
-- New: class `host_inventory` with a message `HostInventory`; message `Container` (ID, name, image, main process); `PACKAGE_STATUS_UNKNOWN`; class `agent_health` for gaps and source errors.
+- New: class `host_inventory` with a message `HostInventory`; message `Container` (ID, name, image, main process) and `Event.container`; `PACKAGE_STATUS_UNKNOWN`; class `agent_health` for gaps and source errors.
 - `StreamEvents` becomes bidirectional. Today Core can acknowledge only when the stream ends, so the spool could not delete what was sent. No release has used this call yet.
 - `HeartbeatRequest` gets the state of each source.
 
@@ -135,12 +144,13 @@ They form a pull request of their own, before the Sentry work:
 |---|---|
 | §1.2, §3.3 | Sentry may run exactly one program, `journalctl`, as §3.1 describes |
 | §3.3.1 | journald becomes the primary source; who wrote an entry decides whether it counts; `auth.log` is a fallback marked as forgeable |
-| §3.3.1, §6.1, §6.3 | Docker logs through the group `watchtower-docker-logs` |
+| §3.3.1, §6.3 | Container logs through the journald driver or a shared folder; when `CONTAINER_*` fields count |
+| §3.4.5, §7 Phase 4 | New requirement `ISOLATE_CONTAINER` for v0.8 |
 | §3.3.2 | pacman; `medium` if there is no package database; second check after the package lock |
 | §3.3.4, §7 | **IOC matching moves from Phase 2 to Phase 3.** The Phase 2 row of the roadmap does not name it, no call delivers a bundle yet, and only Core can sign one |
 | §4.1 | `host_inventory`, `agent_health`, `Container` |
 | §5.1 | The agent key is in `/var/lib/watchtower-sentry/`, not `/etc/watchtower/`: Sentry creates it and must not be able to write next to Turret's keys |
-| §9 | Forgeable `auth.log`; container names; secrets in container logs; spool loss of up to one second |
+| §9 | Forgeable `auth.log`; containers without a journald driver have no name; containers share one journald rate limit; spool loss of up to one second |
 
 **Q4** (Flood Guard events to Core) stays in Phase 3, as §3.4.3 says.
 
@@ -167,7 +177,7 @@ Each step is one pull request with fewer than 100 commits and leaves `master` wo
 | 4 | Trusted proxies, rule engine, first rules | regression corpus of §7 passes; a forged `X-Forwarded-For` is ignored |
 | 5 | Spool, connection, enrollment | spool survives `SIGKILL`, keeps its limit and reports gaps, tested against a fake Core |
 | 6 | FIM, packages, inventory, processes, metrics | a package upgrade in a Debian container gives only `low` |
-| 7 | Binary, `doctor`, Docker log script, docs | VM test on Debian 13, Ubuntu 24.04 and AlmaLinux 9 with real SSH and web attacks; then release v0.6.0 |
+| 7 | Binary, `doctor`, docs | VM test on Debian 13, Ubuntu 24.04 and AlmaLinux 9 with real SSH and web attacks; then release v0.6.0 |
 
 Code that reads attacker data (3, 4, 6) gets a separate review that tries to break it. Target on a quiet host: at most 128 MB of memory for Sentry and `journalctl` together, and 0.2 CPU; measured in step 7.
 
