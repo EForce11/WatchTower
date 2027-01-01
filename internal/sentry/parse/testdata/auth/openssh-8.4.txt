@@ -1,0 +1,37 @@
+# OpenSSH 8.4 (Debian 11). A line of the log, then "= " and what it gives.
+sshd[100]: Connection from 203.0.113.9 port 4711 on 192.0.2.1 port 22 rdomain ""
+= -
+sshd[100]: Invalid user admin from 203.0.113.9 port 4711
+= failure service=sshd method=none user="admin" src=203.0.113.9:4711 invalid_user=true
+sshd[100]: pam_unix(sshd:auth): check pass; user unknown
+= -
+sshd[100]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9
+= -
+sshd[100]: Failed password for invalid user admin from 203.0.113.9 port 4711 ssh2
+= -
+sshd[100]: Failed password for invalid user admin from 203.0.113.9 port 4711 ssh2
+= failure service=sshd method=password user="admin" src=203.0.113.9:4711 invalid_user=true
+sshd[100]: Connection closed by invalid user admin 203.0.113.9 port 4711 [preauth]
+= -
+sshd[101]: Failed password for root from 198.51.100.7 port 50022 ssh2
+= failure service=sshd method=password user="root" src=198.51.100.7:50022
+sshd[101]: error: maximum authentication attempts exceeded for root from 198.51.100.7 port 50022 ssh2 [preauth]
+= -
+sshd[101]: Disconnecting authenticating user root 198.51.100.7 port 50022: Too many authentication failures [preauth]
+= -
+sshd[102]: error: maximum authentication attempts exceeded for invalid user x from 2001:db8::7 port 50023 ssh2 [preauth]
+= failure service=sshd method=none user="x" src=[2001:db8::7]:50023 invalid_user=true
+sshd[103]: Accepted password for alice from 192.0.2.44 port 40000 ssh2
+= success service=sshd method=password user="alice" src=192.0.2.44:40000
+sshd[103]: pam_unix(sshd:session): session opened for user alice(uid=1000) by (uid=0)
+= -
+sshd[103]: Received disconnect from 192.0.2.44 port 40000:11: disconnected by user
+= -
+sshd[103]: Disconnected from user alice 192.0.2.44 port 40000
+= -
+sshd[104]: Accepted publickey for alice from 2001:db8::44 port 40001 ssh2: ED25519 SHA256:AbC+/0123456789abcdefghijklmnopqrstuvwxyzAB
+= success service=sshd method=publickey user="alice" src=[2001:db8::44]:40001
+sshd[105]: Failed publickey for alice from fe80::1%eth0 port 40002 ssh2: RSA SHA256:AbCd
+= failure service=sshd method=publickey user="alice" src=[fe80::1]:40002
+sshd[106]: Accepted keyboard-interactive/pam for alice from ::ffff:192.0.2.44 port 40003 ssh2
+= success service=sshd method=keyboard-interactive user="alice" src=192.0.2.44:40003

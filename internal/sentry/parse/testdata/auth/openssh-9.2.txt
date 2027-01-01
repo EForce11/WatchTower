@@ -1,0 +1,33 @@
+# OpenSSH 9.2 (Debian 12).
+sshd[200]: Invalid user  from 203.0.113.9 port 5000
+= failure service=sshd method=none user="" src=203.0.113.9:5000 invalid_user=true
+sshd[200]: Failed none for invalid user  from 203.0.113.9 port 5000 ssh2
+= -
+sshd[200]: Connection closed by invalid user  203.0.113.9 port 5000 [preauth]
+= -
+# Hosts that allow only keys log nothing but the close.
+sshd[201]: Connection closed by authenticating user root 198.51.100.7 port 5001 [preauth]
+= failure service=sshd method=none user="root" src=198.51.100.7:5001
+sshd[202]: Connection reset by invalid user guest 198.51.100.8 port 5002 [preauth]
+= failure service=sshd method=none user="guest" src=198.51.100.8:5002 invalid_user=true
+sshd[203]: Connection closed by 198.51.100.8 port 5003 [preauth]
+= -
+sshd[204]: User root from 198.51.100.7 not allowed because not listed in AllowUsers
+= -
+sshd[204]: Failed password for invalid user root from 198.51.100.7 port 5004 ssh2
+= failure service=sshd method=password user="root" src=198.51.100.7:5004 invalid_user=true
+# LogLevel VERBOSE: every login of a valid user starts with "none".
+sshd[205]: Failed none for alice from 192.0.2.44 port 5005 ssh2
+= -
+sshd[205]: Failed publickey for alice from 192.0.2.44 port 5005 ssh2: ECDSA SHA256:AbCd
+= failure service=sshd method=publickey user="alice" src=192.0.2.44:5005
+sshd[205]: Postponed publickey for alice from 192.0.2.44 port 5005 ssh2 [preauth]
+= -
+sshd[205]: Accepted publickey for alice from 192.0.2.44 port 5005 ssh2: ED25519-CERT SHA256:AbCd ID alice (serial 1) CA ED25519 SHA256:EfGh
+= success service=sshd method=publickey user="alice" src=192.0.2.44:5005
+sshd[206]: Accepted gssapi-with-mic for alice from 192.0.2.44 port 5006 ssh2: alice@EXAMPLE.COM
+= success service=sshd method=gssapi-with-mic user="alice" src=192.0.2.44:5006
+sshd[207]: error: PAM: Authentication failure for root from 198.51.100.7
+= -
+sshd[208]: Failed password for root from UNKNOWN port 65535 ssh2
+= failure service=sshd method=password user="root" src_host=UNKNOWN

@@ -1,0 +1,12 @@
+login[600]: pam_unix(login:auth): authentication failure; logname=LOGIN uid=0 euid=0 tty=/dev/tty1 ruser= rhost=  user=alice
+= failure service=login method=password user="alice"
+login[600]: FAILED LOGIN (1) on '/dev/tty1' FOR 'alice', Authentication failure
+= -
+login[601]: pam_unix(login:auth): authentication failure; logname=LOGIN uid=0 euid=0 tty=/dev/tty1 ruser= rhost=
+= failure service=login method=password user=""
+login[602]: pam_unix(login:session): session opened for user alice(uid=1000) by LOGIN(uid=0)
+= success service=login method=none user="alice" uid=1000
+login[603]: pam_unix(login:session): session opened for user root by LOGIN(uid=0)
+= success service=login method=none user="root"
+systemd-logind[700]: New session 4 of user alice.
+= -
