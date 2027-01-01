@@ -110,6 +110,32 @@ func TestPositionsLimits(t *testing.T) {
 	openPositions(t, path)
 }
 
+// What was saved can be opened again, although JSON needs more room for some
+// characters.
+func TestPositionsSavedCanBeOpened(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "positions.json")
+	p := openPositions(t, path)
+	for i := range maxSources {
+		name := strconv.Itoa(i) + strings.Repeat("\x01", maxPosition-5)
+		p.Set(name, "1")
+		p.Set(name, strings.Repeat("\x02", maxPosition))
+		p.Set(name, "3")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err := OpenPositions(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); fi.Size() < maxPositions*9/10 || int64(q.size) < fi.Size() {
+		t.Errorf("the file has %d bytes, counted as %d: the limit was not reached", fi.Size(), q.size)
+	}
+	if got := q.Get("0" + strings.Repeat("\x01", maxPosition-5)); got != "3" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestPositionsWriteError(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "gone")
 	p, err := OpenPositions(filepath.Join(dir, "positions.json"))
