@@ -187,3 +187,23 @@ func TestStateDirCheckedAfterItIsCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// chown follows a link, so the advice would change the directory that the other
+// user chose.
+func TestStateDirNoChownOfLink(t *testing.T) {
+	fakeTree(t, map[string]stateEntry{
+		"/":        dirEntry(0, 0o755),
+		"/tmp":     dirEntry(0, 0o777|fs.ModeSticky),
+		"/tmp/l":   {uid: 7, mode: fs.ModeSymlink | 0o777, link: "/opt/a/b"},
+		"/opt":     dirEntry(0, 0o755),
+		"/opt/a":   dirEntry(0, 0o755),
+		"/opt/a/b": dirEntry(0, 0o700),
+	})
+	err := checkStateDir("/tmp/l", 0)
+	if err == nil {
+		t.Fatal("accepted a link of another user")
+	}
+	if msg := err.Error(); strings.Contains(msg, "chown") || !strings.Contains(msg, "/tmp/l belongs to uid 7") || !strings.Contains(msg, otherStateDir) {
+		t.Errorf("error = %q", msg)
+	}
+}
