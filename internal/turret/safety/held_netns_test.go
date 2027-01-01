@@ -128,6 +128,10 @@ func TestMissingResolvedInHeldDirectory(t *testing.T) {
 	if len(p.Missing()) != 0 {
 		t.Errorf("missing = %q", p.Missing())
 	}
+	// Nothing is missing, but the time was spent waiting all the same.
+	if !p.Unanswered() {
+		t.Error("the look that did not end counts as an answer")
+	}
 }
 
 // /etc/resolv.conf is usually a link into the directory of systemd-resolved. Neither
