@@ -723,18 +723,20 @@ func TestBanNotAppliedAfterProtectedRefresh(t *testing.T) {
 	<-blocked
 	var bRes synapsev1.TurretResult
 	wg.Add(2)
-	go func() { // B: ban of the target, issued while the old set is current
-		defer wg.Done()
-		bRes = e.eng.Handle(e.auto("b", synapsev1.Action_ACTION_BAN_TEMP, target, 60)).GetResult()
-	}()
-	time.Sleep(50 * time.Millisecond) // let B reach its protected check
-	go func() {                       // the refresh that adds the target's range
+	// The refresh waits for the engine first, then B does: a check of B outside
+	// the lock would see the old set, and its ban would follow the new one.
+	go func() { // the refresh that adds the target's range
 		defer wg.Done()
 		if err := e.eng.SetProtected(newSet); err != nil {
 			t.Error(err)
 		}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // let the refresh wait
+	go func() {                       // B: ban of the target, issued while the old set is current
+		defer wg.Done()
+		bRes = e.eng.Handle(e.auto("b", synapsev1.Action_ACTION_BAN_TEMP, target, 60)).GetResult()
+	}()
+	time.Sleep(50 * time.Millisecond) // let B wait
 	close(gate)
 	wg.Wait()
 	if r := <-res; r != okRes {
