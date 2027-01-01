@@ -66,10 +66,18 @@ func TestKernelDoesNotAnswer(t *testing.T) {
 	if want := []string{fromAddrs, fromRoutes}; !slices.Equal(p.Missing(), want) {
 		t.Fatalf("missing = %q, want %q", p.Missing(), want)
 	}
+	unanswered := func(want bool) {
+		t.Helper()
+		if got := p.Unanswered(); got != want {
+			t.Fatalf("unanswered = %v, want %v", got, want)
+		}
+	}
+	unanswered(true)
 	expect(t, p, true, "9.9.9.9", "203.0.113.50")
 	write(t, f.dir, "whitelist.txt", "203.0.113.60\n")
 	write(t, f.dir, "resolv.conf", "nameserver 8.8.8.8\n")
-	p = f.next(t, readTimeout/2)                             // no new call while one hangs
+	p = f.next(t, readTimeout/2) // no new call while one hangs
+	unanswered(true)
 	expect(t, p, true, "203.0.113.60", "8.8.8.8", "9.9.9.9") // the last one is held
 	expect(t, p, false, "203.0.113.50")
 	if n := strings.Count(logs.String(), "level=ERROR"); n != 2 {
@@ -86,6 +94,11 @@ func TestKernelDoesNotAnswer(t *testing.T) {
 		p = f.next(t, 3*readTimeout)
 	}
 	expect(t, p, true, "192.168.1.23", "192.168.1.1", "2001:db8:ffff::1")
+	unanswered(false)
+	// A damaged file is an answer.
+	write(t, f.dir, "whitelist.txt", "not-an-address\n")
+	p = f.next(t, 3*readTimeout)
+	unanswered(false)
 
 	// Later: what it said last stays protected, and files still count.
 	release = make(chan struct{})
@@ -96,6 +109,7 @@ func TestKernelDoesNotAnswer(t *testing.T) {
 	if len(p.Missing()) != 0 {
 		t.Fatalf("missing = %q", p.Missing())
 	}
+	unanswered(true) // although nothing is missing
 	expect(t, p, true, "192.168.1.23", "192.168.1.1", "2001:db8:ffff::1", "203.0.113.70")
 }
 
