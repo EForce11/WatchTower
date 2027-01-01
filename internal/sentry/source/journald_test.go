@@ -277,12 +277,12 @@ func TestTrustOfEntry(t *testing.T) {
 	}{
 		{"sshd", []string{"_UID", "0", "_COMM", "sshd-session", "_EXE", "/usr/lib/openssh/sshd-session", "_SYSTEMD_CGROUP", ssh}, TrustSystem, "sshd-session", false},
 		{"sshd in a session", []string{"_UID", "0", "_COMM", "sshd", "_SYSTEMD_CGROUP", "/user.slice/user-1000.slice/session-3.scope"}, TrustSystem, "sshd", false},
-		{"forged by logger", []string{"_UID", "999", "_COMM", "logger", "SYSLOG_IDENTIFIER", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "logger", false},
-		{"no UID", []string{"_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "sshd", false},
-		{"odd UID", []string{"_UID", "00", "_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "sshd", false},
+		{"forged by logger", []string{"_UID", "999", "_COMM", "logger", "SYSLOG_IDENTIFIER", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
+		{"no UID", []string{"_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
+		{"odd UID", []string{"_UID", "00", "_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
 		{"no program", []string{"_UID", "0", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
-		{"no cgroup", []string{"_UID", "0", "_COMM", "sshd"}, TrustForgeable, "sshd", false},
-		{"program file with another name", []string{"_UID", "0", "_COMM", "sshd", "_EXE", "/usr/bin/evil", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "sshd", false},
+		{"no cgroup", []string{"_UID", "0", "_COMM", "sshd"}, TrustForgeable, "", false},
+		{"program file with another name", []string{"_UID", "0", "_COMM", "sshd", "_EXE", "/usr/bin/evil", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
 		{"program file replaced by an upgrade", []string{"_UID", "0", "_COMM", "sshd", "_EXE", "/usr/sbin/sshd (deleted)", "_SYSTEMD_CGROUP", ssh}, TrustSystem, "sshd", false},
 		{"long name", []string{"_UID", "0", "_COMM", "systemd-journal", "_EXE", "/usr/lib/systemd/systemd-journald", "_SYSTEMD_CGROUP", "/system.slice/systemd-journald.service"}, TrustSystem, "systemd-journal", false},
 		{"sudo", []string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/usr/bin/sudo"}, TrustForgeable, "sudo", false},
@@ -290,14 +290,32 @@ func TestTrustOfEntry(t *testing.T) {
 		{"sudo by root", []string{"_UID", "0", "_COMM", "sudo", "_EXE", "/usr/bin/sudo", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "sudo", false},
 		{"sudo is not su", []string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/usr/bin/su"}, TrustForgeable, "", false},
 		{"sudo elsewhere", []string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/home/a/sudo"}, TrustForgeable, "", false},
-		{"sudo without path", []string{"_UID", "1000", "_COMM", "sudo"}, TrustForgeable, "", false},
+		{"sudo without path", []string{"_UID", "1000", "_COMM", "sudo"}, TrustForgeable, "sudo", false},
+		{"su without path", []string{"_UID", "1000", "_COMM", "su"}, TrustForgeable, "su", false},
+		{"sudo-rs", []string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/usr/lib/cargo/bin/sudo"}, TrustForgeable, "sudo", false},
+		{"classic sudo on Ubuntu", []string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/usr/bin/sudo.ws"}, TrustForgeable, "sudo", false},
+		{"su of sudo-rs", []string{"_UID", "1000", "_COMM", "su", "_EXE", "/usr/lib/cargo/bin/su"}, TrustForgeable, "su", false},
+		{"sudo with container fields", with([]string{"_UID", "1000", "_COMM", "sudo", "_EXE", "/usr/bin/sudo"}, container...), TrustForgeable, "", false},
+		// Only what the writer chose is left.
+		{"only identifier sudo", []string{"_UID", "1000", "SYSLOG_IDENTIFIER", "sudo"}, TrustForgeable, "sudo", false},
+		{"only identifier su", []string{"_UID", "1000", "SYSLOG_IDENTIFIER", "su"}, TrustForgeable, "su", false},
+		{"only identifier sshd", []string{"_UID", "0", "SYSLOG_IDENTIFIER", "sshd"}, TrustForgeable, "sshd", false},
+		{"only identifier sshd of a user", []string{"_UID", "1000", "SYSLOG_IDENTIFIER", "sshd"}, TrustForgeable, "", false},
+		{"only identifier sshd, no UID", []string{"SYSLOG_IDENTIFIER", "sshd"}, TrustForgeable, "", false},
+		{"only identifier sshd, container fields", with([]string{"_UID", "0", "SYSLOG_IDENTIFIER", "sshd"}, container...), TrustForgeable, "", false},
+		{"only another identifier", []string{"_UID", "0", "SYSLOG_IDENTIFIER", "cron"}, TrustForgeable, "", false},
+		{"two identifiers", []string{"_UID", "0", "SYSLOG_IDENTIFIER", "sshd\nsshd"}, TrustForgeable, "", false},
+		{"identifier with cgroup", []string{"_UID", "0", "SYSLOG_IDENTIFIER", "sshd", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
+		{"identifier with path", []string{"_UID", "1000", "SYSLOG_IDENTIFIER", "sudo", "_EXE", "/home/a/x"}, TrustForgeable, "", false},
+		{"ordinary program", []string{"_UID", "1000", "_COMM", "logger", "SYSLOG_IDENTIFIER", "x"}, TrustForgeable, "logger", false},
+		{"identifier sudo of another program", []string{"_UID", "1000", "_COMM", "logger", "SYSLOG_IDENTIFIER", "sudo"}, TrustForgeable, "logger", false},
 		{"docker", with(docker, container...), TrustContainer, "dockerd", true},
 		{"docker itself", docker, TrustSystem, "dockerd", false},
 		{"docker in another unit", with([]string{"_UID", "0", "_COMM", "dockerd", "_SYSTEMD_UNIT", "x.service", "_SYSTEMD_CGROUP", "/system.slice/x.service"}, container...), TrustForgeable, "dockerd", false},
 		{"docker without cgroup", with([]string{"_UID", "0", "_COMM", "dockerd", "_SYSTEMD_UNIT", "docker.service"}, container...), TrustForgeable, "dockerd", false},
 		{"docker of a user", with([]string{"_UID", "1000", "_COMM", "dockerd", "_SYSTEMD_UNIT", "docker.service", "_SYSTEMD_CGROUP", "/system.slice/docker.service"}, container...), TrustForgeable, "dockerd", false},
-		{"container fields of root", with([]string{"_UID", "0", "_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, container...), TrustForgeable, "sshd", false},
-		{"short ID alone", []string{"_UID", "0", "_COMM", "sshd", "CONTAINER_ID", "0123", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "sshd", false},
+		{"container fields of root", with([]string{"_UID", "0", "_COMM", "sshd", "_SYSTEMD_CGROUP", ssh}, container...), TrustForgeable, "", false},
+		{"short ID alone", []string{"_UID", "0", "_COMM", "sshd", "CONTAINER_ID", "0123", "_SYSTEMD_CGROUP", ssh}, TrustForgeable, "", false},
 		{"conmon", with([]string{"_UID", "0", "_COMM", "conmon", "_SYSTEMD_CGROUP", "/machine.slice/libpod-conmon-" + id + ".scope"}, container...), TrustContainer, "conmon", true},
 		{"conmon in a service", with([]string{"_UID", "0", "_COMM", "conmon", "_SYSTEMD_CGROUP", "/system.slice/web.service"}, container...), TrustContainer, "conmon", true},
 		{"conmon of another container", with([]string{"_UID", "0", "_COMM", "conmon", "_SYSTEMD_CGROUP", "/machine.slice/libpod-conmon-" + other + ".scope"}, container...), TrustForgeable, "conmon", false},
@@ -340,12 +358,12 @@ func TestRecordOfEntry(t *testing.T) {
 		{"none", "", now}, {"close", us(now - 5), now - 5}, {"an hour", us(now - hour), now - hour},
 		{"old", us(now - hour - 1), now}, {"future", us(now + hour + 1), now}, {"garbage", "-1", now}, {"huge", strings.Repeat("9", 30), now},
 	} {
-		f := fields("__REALTIME_TIMESTAMP", us(now), "MESSAGE", "x", "_PID", "42", "_UID", "0", "_COMM", "sshd")
+		f := fields("__REALTIME_TIMESTAMP", us(now), "MESSAGE", "x", "_PID", "42", "_UID", "0", "_COMM", "cron")
 		if tc.source != "" {
 			f["_SOURCE_REALTIME_TIMESTAMP"] = []byte(tc.source)
 		}
 		r, ok := recordOf(f)
-		if !ok || r.Time.UnixMicro() != tc.want || r.PID != 42 || r.Source != "journald" || r.Program != "sshd" {
+		if !ok || r.Time.UnixMicro() != tc.want || r.PID != 42 || r.Source != "journald" || r.Program != "cron" {
 			t.Errorf("%s: got %+v", tc.name, r)
 		}
 	}

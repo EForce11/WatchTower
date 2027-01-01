@@ -100,3 +100,43 @@ func TestContainerAtHostSocket(t *testing.T) {
 		t.Errorf("container without an ID: %v", c)
 	}
 }
+
+// Entries as journald of Debian 13 wrote them, with invented accounts. A process
+// that ends right after it wrote leaves fields out.
+func TestTrustOfRealEntries(t *testing.T) {
+	const (
+		ssh     = "/system.slice/ssh.service"
+		session = "/user.slice/user-1001.slice/session-9.scope"
+	)
+	for _, tc := range []struct {
+		message string
+		f       []string
+		trust   Trust
+		program string
+	}{
+		{"Connection closed by 203.0.113.9 port 41888 [preauth]",
+			[]string{"_UID", "0", "_COMM", "sshd-session", "_SYSTEMD_UNIT", "ssh.service", "_SYSTEMD_CGROUP", ssh, "SYSLOG_IDENTIFIER", "sshd-session"}, TrustSystem, "sshd-session"},
+		{"Received signal 15; terminating.",
+			[]string{"_UID", "0", "SYSLOG_IDENTIFIER", "sshd"}, TrustForgeable, "sshd"},
+		{"Disconnected from user alice 203.0.113.9 port 55728",
+			[]string{"_UID", "1001", "_COMM", "sshd-session", "_SYSTEMD_UNIT", "session-9.scope", "_SYSTEMD_CGROUP", session, "SYSLOG_IDENTIFIER", "sshd-session"}, TrustForgeable, ""},
+		{"   alice : user NOT in sudoers ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true",
+			[]string{"_UID", "1001", "_COMM", "sudo", "_SYSTEMD_UNIT", "session-12.scope", "_SYSTEMD_CGROUP", session, "SYSLOG_IDENTIFIER", "sudo"}, TrustForgeable, "sudo"},
+		{"   alice : 3 incorrect password attempts ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true",
+			[]string{"_UID", "1001", "SYSLOG_IDENTIFIER", "sudo"}, TrustForgeable, "sudo"},
+		// A container without a cgroup of its own, in the session of its caller.
+		{"Failed password for root from 203.0.113.9 port 1 ssh2",
+			[]string{"_UID", "0", "_COMM", "busybox", "_SYSTEMD_UNIT", "session-8.scope", "_SYSTEMD_CGROUP", session, "SYSLOG_IDENTIFIER", "sshd"}, TrustSystem, "busybox"},
+	} {
+		f := fields(append(tc.f, "MESSAGE", tc.message)...)
+		for name := range f {
+			if !wantedFields[name] {
+				t.Errorf("%s is not read from the journal", name)
+			}
+		}
+		r, ok := recordOf(f)
+		if !ok || r.Trust != tc.trust || r.Program != tc.program || r.Container != nil {
+			t.Errorf("%s: got %d, %q, %v", tc.message, r.Trust, r.Program, r.Container)
+		}
+	}
+}
