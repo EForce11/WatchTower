@@ -45,8 +45,10 @@ type Sources struct {
 	// this file is no error: it is logged to Log, and the resolvers it gave
 	// Previous stay protected.
 	ResolvedConf string
-	Previous     *Protected   // result of the last Discover, if any
-	Log          *slog.Logger // default slog.Default()
+	Previous     *Protected // result of the last Discover, if any
+	// Now is the clock for Hold, by default time.Now. It must be monotonic.
+	Now func() time.Time
+	Log *slog.Logger // default slog.Default()
 }
 
 func (src *Sources) fillDefaults() {
@@ -64,6 +66,9 @@ func (src *Sources) fillDefaults() {
 	}
 	if src.Log == nil {
 		src.Log = slog.Default()
+	}
+	if src.Now == nil {
+		src.Now = time.Now
 	}
 }
 
@@ -142,6 +147,20 @@ func Incomplete(p *Protected, files ...string) *Protected {
 	return &q
 }
 
+// Hold is how long an address of this host, a default gateway or a resolver at least
+// stays protected after the first answer without it. Links go down and come back,
+// and a resolver manager empties its file meanwhile; in that time nobody may ban
+// them. It is also the interval of the regular refresh.
+const Hold = time.Minute
+
+// How many addresses of the kernel that are gone are held at most, the newest ones
+// first. Those that the kernel has now come on top, so these never make room for
+// held ones. Held resolvers only get what the others leave of maxResolved.
+const (
+	maxHeldGateways = 256
+	maxHeldAddrs    = 1024 // a link that goes down can take very many along
+)
+
 // What Discover asks.
 const (
 	fileAddrs = iota // not a file, like the next one
@@ -157,7 +176,7 @@ const (
 var readTimeout = 2 * time.Second
 
 // maxGateways is how many of the default gateways that the kernel has now are
-// protected; those that it had a refresh ago come on top. If there are more, the
+// protected; those that are gone and held come on top. If there are more, the
 // ones known for longest are, and Protected.Missing says that others may be
 // unknown. Link-local ones do not count: they are always protected, and
 // every machine on the link can announce itself as such a router.
@@ -168,13 +187,16 @@ type file struct {
 	call  *bounded.Call
 	known bool           // it has answered once, and the last answer was complete
 	last  []netip.Prefix // what it said then; for the kernel see readKernel
-	found []netip.Prefix // only for the kernel: what its last usable answer had
 	none  bool           // the same: that answer was empty, also without what skip leaves out
-	err   string         // the last trouble that was logged; "" once good again
+	// gone has those of last that the last usable answer did not have, with the time
+	// of the first answer without them, see held.
+	gone map[netip.Prefix]time.Time
+	err  string // the last trouble that was logged; "" once good again
 
-	servers []netip.Addr  // only for resolvedServers: what it returned last
-	look    *bounded.Call // the same: for the proof that the file is missing, while call hangs
-	stub    string        // only for fileResolv: the path for fileStub, or ""
+	servers     []netip.Addr             // only for resolvedServers: what it returned last
+	goneServers map[netip.Addr]time.Time // the same as gone, for servers
+	look        *bounded.Call            // the same: for the proof that the file is missing, while call hangs
+	stub        string                   // only for fileResolv: the path for fileStub, or ""
 }
 
 func newFiles() *[numFiles]file {
@@ -188,14 +210,18 @@ func newFiles() *[numFiles]file {
 
 // read returns what parse makes of the file, or what it was the last time if it
 // does not answer in time, or on a refresh if it cannot be read or parsed. At
-// the start a damaged or unreadable file is an error.
-func (f *file) read(name string, refresh bool, log *slog.Logger, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
+// the start a damaged or unreadable file is an error. Entries that are gone are held
+// as long as there are at most this many in all; 0 holds none.
+func (f *file) read(name string, refresh bool, most int, src *Sources, parse func() ([]netip.Prefix, error)) ([]netip.Prefix, error) {
 	ps, err := bounded.Do(f.call, parse)
 	var stub *stubError
 	isStub := errors.As(err, &stub)
+	log := src.Log
 	switch {
 	case err == nil || isStub:
-		f.known, f.last, f.stub = true, ps, ""
+		kept, gone := held(f.last, ps, f.gone, src.Now(), most-len(ps))
+		ps = slices.Concat(ps, kept)
+		f.known, f.last, f.gone, f.stub = true, ps, gone, ""
 		if isStub {
 			f.stub = stub.path
 		}
@@ -231,12 +257,13 @@ func (f *file) trouble(name string, log *slog.Logger, err error) {
 // If a list changes while the kernel writes it, addresses that were there all the
 // time can be missing, and the kernel does not always say so: for routes it never
 // does. So this asks at least twice and takes all it gets, and an address that was
-// there stays until two usable answers in a row do not have it.
+// there is held, see held: at most this many.
 //
 // At most this many of what the kernel has now are taken, those known for longest
 // first. If there are more the answer does not count as complete. What skip, if any,
 // returns true for is left out.
-func (f *file) readKernel(name string, log *slog.Logger, most int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) []netip.Prefix {
+func (f *file) readKernel(name string, src *Sources, most, hold int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) []netip.Prefix {
+	log := src.Log
 	now, err := f.askTwice(ask)
 	if err != nil {
 		f.trouble(name, log, err)
@@ -246,7 +273,7 @@ func (f *file) readKernel(name string, log *slog.Logger, most int, skip func(net
 	if skip != nil {
 		now = slices.DeleteFunc(now, skip)
 	}
-	f.last, f.found = stay(f.last, f.found, now, most)
+	f.stay(now, most, hold, src.Now())
 	if len(now) > most {
 		f.known = false
 		f.trouble(name, log, fmt.Errorf("too many addresses: %d, only %d are protected", len(now), most))
@@ -278,29 +305,63 @@ func (f *file) askTwice(ask func() ([]netip.Prefix, error)) (all []netip.Prefix,
 	return all, nil
 }
 
-// stay returns the addresses to protect, and which of them are from now: at most
-// this many. last and found are what it returned before. The order is the one in
-// which they became known.
-func stay(last, found, now []netip.Prefix, most int) (next, nextFound []netip.Prefix) {
-	isNow, wasFound := map[netip.Prefix]bool{}, map[netip.Prefix]bool{}
+// stay sets what is protected after the usable answer now: at most this many of now,
+// those known for longest first, and at most hold that are gone. The order is the one
+// in which they became known.
+func (f *file) stay(now []netip.Prefix, most, hold int, at time.Time) {
+	last := slices.DeleteFunc(slices.Clone(f.last), isLinkLocal) // always protected: never held
+	_, f.gone = held(last, now, f.gone, at, hold)
+	isNow := map[netip.Prefix]bool{}
 	for _, p := range now {
 		isNow[p] = true
 	}
-	for _, p := range found {
-		wasFound[p] = true
-	}
-	for _, p := range slices.Concat(last, now) {
-		switch {
-		case isNow[p] && len(nextFound) < most:
-			nextFound = append(nextFound, p)
+	var next []netip.Prefix
+	n := 0
+	for _, p := range slices.Concat(f.last, now) {
+		if _, gone := f.gone[p]; gone {
 			next = append(next, p)
-		case !isNow[p] && wasFound[p]:
+		} else if isNow[p] && n < most {
+			n++
 			next = append(next, p)
 		}
 		delete(isNow, p) // now has those of last again
-		delete(wasFound, p)
 	}
-	return next, nextFound
+	f.last = next
+}
+
+// held returns those of last that now lacks and that stay protected all the same,
+// with the time of the first usable answer without them, which is at if gone has
+// none. An entry is forgotten when that is Hold ago, so at least two answers in a row
+// lacked it. The time does not begin when it was last found: that can be a whole
+// interval before, and then a short outage would be enough. If there are more than
+// most, the ones that were there last stay.
+func held[T comparable](last, now []T, gone map[T]time.Time, at time.Time, most int) (kept []T, since map[T]time.Time) {
+	isNow := map[T]bool{}
+	for _, v := range now {
+		isNow[v] = true
+	}
+	since = map[T]time.Time{}
+	for _, v := range last {
+		if isNow[v] {
+			continue
+		}
+		t, ok := gone[v]
+		if !ok {
+			t = at
+		}
+		if at.Sub(t) < Hold {
+			kept = append(kept, v)
+			since[v] = t
+		}
+	}
+	if most = max(most, 0); len(kept) > most {
+		slices.SortStableFunc(kept, func(a, b T) int { return since[b].Compare(since[a]) })
+		for _, v := range kept[most:] {
+			delete(since, v)
+		}
+		kept = kept[:most]
+	}
+	return kept, since
 }
 
 // Discover collects every self-preservation range for cfg.
@@ -325,17 +386,17 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 	}
 
 	var missing []string
-	kernel := func(i int, name string, most int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) {
-		ps = append(ps, files[i].readKernel(name, src.Log, most, skip, ask)...)
+	kernel := func(i int, name string, most, hold int, skip func(netip.Prefix) bool, ask func() ([]netip.Prefix, error)) {
+		ps = append(ps, files[i].readKernel(name, &src, most, hold, skip, ask)...)
 		if !files[i].known {
 			missing = append(missing, name)
 		}
 	}
-	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, nil, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
-	kernel(fileGateways, "the routes of the kernel", maxGateways, isLinkLocal, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
+	kernel(fileAddrs, "the interface addresses of the kernel", math.MaxInt, maxHeldAddrs, nil, func() ([]netip.Prefix, error) { return hostAddrs(src.InterfaceAddrs) })
+	kernel(fileGateways, "the routes of the kernel", maxGateways, maxHeldGateways, isLinkLocal, func() ([]netip.Prefix, error) { return gateways(src.Gateways) })
 	refresh := src.Previous != nil
-	read := func(i int, name string, parse func(string) ([]netip.Prefix, error)) error {
-		more, err := files[i].read(name, refresh, src.Log, func() ([]netip.Prefix, error) { return parse(name) })
+	read := func(i int, name string, most int, parse func(string) ([]netip.Prefix, error)) error {
+		more, err := files[i].read(name, refresh, most, &src, func() ([]netip.Prefix, error) { return parse(name) })
 		if err == nil && !files[i].known {
 			missing = append(missing, name)
 		}
@@ -343,21 +404,21 @@ func Discover(cfg config.Config, src Sources) (*Protected, error) {
 		return err
 	}
 	if err := errors.Join(
-		read(fileResolv, src.ResolvConf, singles(func(path string) ([]netip.Addr, error) { return resolvers(path, filepath.Dir(src.ResolvedConf)) })),
-		read(fileWhitelist, cfg.WhitelistFile, parseWhitelist),
+		read(fileResolv, src.ResolvConf, maxResolved, singles(func(path string) ([]netip.Addr, error) { return resolvers(path, filepath.Dir(src.ResolvedConf)) })),
+		read(fileWhitelist, cfg.WhitelistFile, 0, parseWhitelist),
 	); err != nil {
 		return nil, err
 	}
-	ps = appendAddrs(ps, resolvedServers(src.ResolvedConf, src.Log, &files[fileResolved], readResolved))
+	ps = appendAddrs(ps, resolvedServers(src.ResolvedConf, &src, &files[fileResolved], readResolved))
 	if !files[fileResolved].known {
 		missing = append(missing, src.ResolvedConf)
 	}
 	if stub := files[fileResolv].stub; stub != "" { // never missing: that would turn off new bans
-		ps = appendAddrs(ps, resolvedServers(stub, src.Log, &files[fileStub], func(path string) ([]netip.Addr, error) {
+		ps = appendAddrs(ps, resolvedServers(stub, &src, &files[fileStub], func(path string) ([]netip.Addr, error) {
 			return readStub(path, src.ResolvedConf)
 		}))
 	} else {
-		files[fileStub].servers = nil
+		ps = appendAddrs(ps, files[fileStub].keepServers(nil, true, src.Now()))
 	}
 
 	host, _, err := net.SplitHostPort(cfg.CoreEndpoint)
@@ -449,8 +510,9 @@ const (
 
 // resolvedServers returns the servers in a file of systemd-resolved. If it is
 // damaged or cut they are the ones known before and then the readable ones, and
-// that is logged once per reason. f.known stays false until the file has answered.
-func resolvedServers(path string, log *slog.Logger, f *file, read func(string) ([]netip.Addr, error)) []netip.Addr {
+// that is logged once per reason. Servers that are gone come last, if there is room.
+// f.known stays false until the file has answered.
+func resolvedServers(path string, src *Sources, f *file, read func(string) ([]netip.Addr, error)) []netip.Addr {
 	type answer struct {
 		servers []netip.Addr
 		trouble error
@@ -468,9 +530,12 @@ func resolvedServers(path string, log *slog.Logger, f *file, read func(string) (
 		err = nil
 		f.known = true
 	}
-	servers := a.servers
-	if err != nil { // a server that is not in it may have been
-		servers = slices.Clone(f.servers)
+	servers, usable := a.servers, err == nil
+	if !usable { // a server that is not in it may have been
+		servers = slices.DeleteFunc(slices.Clone(f.servers), func(a netip.Addr) bool {
+			_, gone := f.goneServers[a]
+			return gone
+		})
 		for _, a := range a.servers {
 			if !slices.Contains(servers, a) {
 				servers = append(servers, a)
@@ -481,16 +546,27 @@ func resolvedServers(path string, log *slog.Logger, f *file, read func(string) (
 		err = errors.Join(err, fmt.Errorf("more than %d servers in %s and from before: ignoring the rest", maxResolved, path))
 		servers = atMost(maxResolved, servers, f.servers)
 	}
-	f.servers = servers
+	servers = f.keepServers(servers, usable, src.Now())
 	trouble := ""
 	if err != nil {
 		trouble = err.Error()
 	}
 	if trouble != "" && trouble != f.err {
-		log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "from", path, "err", err, "known", len(servers))
+		src.Log.Error("reading the resolvers of systemd-resolved failed; the known ones stay protected", "from", path, "err", err, "known", len(servers))
 	}
 	f.err = trouble
 	return servers
+}
+
+// keepServers returns servers and then those from before that are held, at most
+// maxResolved, and remembers them. If the answer was not usable, no time is over.
+func (f *file) keepServers(servers []netip.Addr, usable bool, at time.Time) []netip.Addr {
+	if !usable {
+		at = time.Time{} // before all times in goneServers, so none of them expires
+	}
+	kept, gone := held(f.servers, servers, f.goneServers, at, maxResolved-len(servers))
+	f.servers, f.goneServers = slices.Concat(servers, kept), gone
+	return f.servers
 }
 
 // readStub is readResolved for the file that /etc/resolv.conf leads to. Usually it

@@ -114,7 +114,7 @@ func TestBrokenNetworkSocketNeitherSpinsNorFloodsTheLog(t *testing.T) {
 // new socket causes a refresh, because changes in between are lost.
 func TestNetworkSocketRecovers(t *testing.T) {
 	var opened, changes atomic.Int64
-	stubWatch(t, time.Millisecond, 20*time.Millisecond, func() (*os.File, error) {
+	stubWatch(t, time.Millisecond, 200*time.Millisecond, func() (*os.File, error) {
 		if opened.Add(1) <= 3 {
 			return notASocket()
 		}
@@ -133,17 +133,20 @@ func TestNetworkSocketRecovers(t *testing.T) {
 }
 
 func TestWatchNetworkMergesSignals(t *testing.T) {
-	// The real socket: a goroutine that ends at some time must not read stubs.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	changed := WatchNetwork(ctx, slog.New(slog.DiscardHandler))
-	if cap(changed) != 1 {
-		t.Errorf("capacity %d", cap(changed))
-	}
+	changed, ended := make(chan struct{}, 1), make(chan struct{})
+	go func() { defer close(ended); WatchNetwork(ctx, slog.New(slog.DiscardHandler), changed) }()
 	select {
 	case <-changed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("no signal of the new socket")
+	}
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no end")
 	}
 
 	merged := make(chan struct{}, 1)

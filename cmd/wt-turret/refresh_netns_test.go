@@ -20,6 +20,7 @@ import (
 	"github.com/EForce11/WatchTower/internal/testenv"
 	"github.com/EForce11/WatchTower/internal/turret/nft"
 	"github.com/EForce11/WatchTower/internal/turret/safety"
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
 // newLink adds an interface with the address 10.97.0.2/24 and removes it, with its
@@ -74,16 +75,77 @@ func TestNewGatewayProtectedSoon(t *testing.T) {
 	bin := buildDaemon(t)
 	cfgPath, sock, _ := writeServeConfig(t, t.TempDir())
 	l := newLink(t)
-	stop := startDaemon(t, bin, cfgPath, sock)
+	var logs testenv.LogBuffer
+	stop := startDaemonLog(t, bin, cfgPath, sock, io.MultiWriter(os.Stderr, &logs))
 	time.Sleep(1500 * time.Millisecond) // the refresh of the start is over, mostly
 	if allowed(t, "10.97.0.1") {
 		t.Fatal("protected too early")
 	}
+	added := addGateway(t, l)
+	// The daemon has 2 seconds, and its log says when it was done. This test may take
+	// longer to notice on a slow machine.
+	waitFor(t, 20*time.Second, "the gateway in the allow set", func() bool { return allowed(t, "10.97.0.1") })
+	stop() // while the listener waits
+	for line := range strings.Lines(logs.String()) {
+		if !strings.Contains(line, "protected set updated") || !strings.Contains(line, "10.97.0.1/32") {
+			continue
+		}
+		stamp, _, _ := strings.Cut(strings.TrimPrefix(line, "time="), " ")
+		done, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := done.Sub(added); d > 2*time.Second {
+			t.Errorf("protected after %v", d)
+		}
+		return
+	}
+	t.Error("the update is not in the log")
+}
+
+// addGateway makes 10.97.0.1 the default gateway and returns when it was there.
+func addGateway(t *testing.T, l netlink.Link) time.Time {
+	t.Helper()
 	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Gw: net.IPv4(10, 97, 0, 1)}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 2*time.Second, "the gateway in the allow set", func() bool { return allowed(t, "10.97.0.1") })
-	stop() // while the listener waits
+	return time.Now()
+}
+
+// While a link is down the kernel has no gateway there, and Turret looks often. A
+// ban of the gateway must stay impossible.
+func TestLinkOutageKeepsTheGateway(t *testing.T) {
+	stubMarker(t)
+	removeTableAfter(t)
+	bin := buildDaemon(t)
+	cfgPath, sock, key := writeServeConfig(t, t.TempDir())
+	l := newLink(t)
+	addGateway(t, l)
+	stop := startDaemon(t, bin, cfgPath, sock)
+	if !allowed(t, "10.97.0.1") {
+		t.Fatal("not protected at the start")
+	}
+	if err := netlink.LinkSetDown(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrDel(l, addrOf(2)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 9 { // each causes a refresh, which sees no gateway
+		if err := netlink.AddrAdd(l, addrOf(10+i)); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 15*time.Second, "a refresh during the outage", func() bool { return allowed(t, addrOf(10+i).IP.String()) })
+		if !allowed(t, "10.97.0.1") || !allowed(t, "10.97.0.2") {
+			t.Fatalf("not protected any more after %d refreshes", i+1)
+		}
+	}
+	for _, a := range []string{"10.97.0.1", "10.97.0.2"} {
+		if r := send(t, sock, signedBanWithID(t, key, "ban-"+a, a)); r.GetResult() != synapsev1.TurretResult_TURRET_RESULT_REFUSED_SAFETY {
+			t.Errorf("a ban of %s: %v", a, r)
+		}
+	}
+	stop()
 }
 
 func TestNetworkEventStorm(t *testing.T) {
@@ -92,7 +154,9 @@ func TestNetworkEventStorm(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	began := time.Now()
-	refreshing(t, time.Hour, safety.WatchNetwork(ctx, discardLogger()), w.first(), w.discover, &recorder{}, discardLogger())
+	changed := make(chan struct{}, 1)
+	go safety.WatchNetwork(ctx, discardLogger(), changed)
+	refreshing(t, time.Hour, changed, w.first(), w.discover, &recorder{}, discardLogger())
 	waitFor(t, 10*time.Second, "the first refresh", func() bool { return len(w.calls()) > 0 })
 	goroutines := runtime.NumGoroutine()
 	for i := range 500 { // 1000 changes

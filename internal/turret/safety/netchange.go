@@ -32,15 +32,13 @@ var watchRetryMin, watchRetryMax = time.Second, time.Minute
 
 var openNetwork = systemNetwork // replaced in tests
 
-// WatchNetwork returns a channel that gets a value when addresses, links or routes
-// of the network namespace have changed, and when that may have been missed.
-// Changes that nobody has received yet are merged into one value. It returns at
-// once. Trouble is logged, and there are no values while it lasts. The channel is
-// never closed; all ends with ctx, and nobody needs to wait for that.
-func WatchNetwork(ctx context.Context, log *slog.Logger) <-chan struct{} {
-	changed := make(chan struct{}, 1)
-	go watchNetwork(ctx, log, func() { signal(changed) })
-	return changed
+// WatchNetwork sends a value to changed when addresses, links or routes of the
+// network namespace have changed, and when that may have been missed. It never waits
+// for the receiver: if changed has a capacity of 1, changes that nobody has received
+// yet are merged into one value. Trouble is logged, and there are no values while it
+// lasts. It returns when ctx is done.
+func WatchNetwork(ctx context.Context, log *slog.Logger, changed chan<- struct{}) {
+	watchNetwork(ctx, log, func() { signal(changed) })
 }
 
 // signal never blocks: a value that nobody has received yet stands for this one too.

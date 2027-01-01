@@ -46,7 +46,7 @@ var Version = "dev"
 
 const (
 	usage            = "usage: wt-turret serve --config <file> | panic-flush [--clear-state] [--state-dir DIR] | doctor | version"
-	protectedRefresh = 60 * time.Second
+	protectedRefresh = safety.Hold // an address that is gone is held for as long
 	tableCheck       = 60 * time.Second
 	floodPoll        = time.Second // how often the Flood Guard offenders are listed
 	floodEventsFile  = "flood-events.jsonl"
@@ -84,6 +84,9 @@ var daemonSocket = "/run/watchtower/turret.sock"
 
 // tableExists looks for the Turret firewall table; replaced in tests.
 var tableExists = nft.TableExists
+
+// watchNetwork listens for changes of the network; replaced in tests.
+var watchNetwork = safety.WatchNetwork
 
 var readProc = procfs.ReadFile // replaced in tests
 
@@ -538,11 +541,16 @@ var (
 	// refresh interval.
 	protectedRetryMin = time.Second
 	// changeGap is the least time between a refresh and the next one that a change
-	// of the network causes.
+	// of the network causes. See also slowFactor.
 	changeGap = time.Second
 	// noGatewayRefresh is the interval while there is no default gateway.
 	noGatewayRefresh = 5 * time.Second
 )
+
+// slowFactor is how many times longer than the last refresh Turret waits for the next
+// one, if it is due to a change or to the missing gateway: with very many routes one
+// takes long, and a CPU core must not be busy with that all the time.
+const slowFactor = 10
 
 // refresher is the state of refreshProtected.
 type refresher struct {
@@ -559,16 +567,17 @@ type refresher struct {
 	retry   time.Duration // the delay after the next retry
 	retryAt time.Time     // zero if there is nothing to try again
 	ended   time.Time     // when the last refresh did
+	took    time.Duration // and how long it took
 }
 
 // next returns when the next refresh is due; change says that one is waiting.
 func (r *refresher) next(change bool) time.Time {
-	wait := r.interval
+	wait, least := r.interval, slowFactor*r.took
 	if !r.seen.HasGateway() {
-		wait = min(wait, noGatewayRefresh)
+		wait = min(wait, max(noGatewayRefresh, least))
 	}
 	if change {
-		wait = min(wait, changeGap)
+		wait = min(wait, max(changeGap, least))
 	}
 	at := r.ended.Add(wait)
 	if !r.retryAt.IsZero() && r.retryAt.Before(at) {
@@ -579,7 +588,8 @@ func (r *refresher) next(change bool) time.Time {
 
 func (r *refresher) refresh() {
 	// Other refreshes in between neither count as a retry nor put it off.
-	retrying := !r.retryAt.IsZero() && !time.Now().Before(r.retryAt)
+	began := time.Now()
+	retrying := !r.retryAt.IsZero() && !began.Before(r.retryAt)
 	var notApplied error
 	if next, err := r.discover(); err != nil {
 		r.log.Error("protected set refresh failed; keeping previous set", "err", err)
@@ -589,6 +599,7 @@ func (r *refresher) refresh() {
 		notApplied = r.install(next, retrying)
 	}
 	r.ended = time.Now()
+	r.took = r.ended.Sub(began)
 	r.planRetry(retrying)
 	if notApplied != nil {
 		r.log.Error("applying protected set failed; retrying", "err", notApplied, "in", r.retryAt.Sub(r.ended))
@@ -841,6 +852,21 @@ func withLastWords(logs *logqueue.Queue, jobs []func(context.Context)) []func(co
 	return out
 }
 
+// notAwaited returns a job that ends with ctx, also if the given one hangs then.
+func notAwaited(job func(context.Context)) func(context.Context) {
+	return func(ctx context.Context) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			job(ctx)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+}
+
 // closeTimeout is how long the shutdown waits for the background jobs and the
 // engine after the server has ended. Writing the largest ban sets on a slow
 // machine takes less. Together with the time that the server waits it is far
@@ -955,15 +981,20 @@ func runDaemon(cfg *config.Config, gid int, marker *panicflag.Flag, log *slog.Lo
 		return err
 	}
 
+	changed := make(chan struct{}, 1)
 	jobs := []func(context.Context){func(ctx context.Context) {
-		refreshProtected(ctx.Done(), protectedRefresh, safety.WatchNetwork(ctx, log), prot, discover, eng, log)
+		watchNetwork(ctx, log, changed)
+	}, func(ctx context.Context) {
+		refreshProtected(ctx.Done(), protectedRefresh, changed, prot, discover, eng, log)
 	}, func(ctx context.Context) {
 		checkTable(ctx.Done(), tableCheck, eng.CheckTable)
 	}}
 	if w := newFloodWatcher(cfg, &caps, eng, log); w != nil {
 		jobs = append(jobs, func(ctx context.Context) { w.Run(ctx, floodPoll) })
 	}
-	stopJobs := runInBackground(ctx, withLastWords(logs, jobs)...)
+	jobs = withLastWords(logs, jobs)
+	jobs[0] = notAwaited(jobs[0]) // it uses nothing that is closed at the end
+	stopJobs := runInBackground(ctx, jobs...)
 
 	log.Info("wt-turret serving", "socket", cfg.SocketPath, "version", Version, "flood_mode", cfg.FloodGuard.Mode)
 	serveErr := srv.Serve(ctx)
