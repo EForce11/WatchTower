@@ -138,8 +138,6 @@ func TestDoctorDaemonCheckHangs(t *testing.T) {
 	stubTimeout(t, &clearTimeout, 200*time.Millisecond)
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
 	isolateDoctor(t)
-	isolateDoctor(t)
-	isolateDoctor(t)
 	hang, done := make(chan struct{}), make(chan struct{})
 	oldProc := readProc
 	t.Cleanup(func() {

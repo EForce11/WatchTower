@@ -403,6 +403,11 @@ func moveAside(src, name string) (to string, err error) {
 // removeLinked removes src, which has the name to as well. If that fails, to is
 // removed again, but only while src is still the same file: otherwise to is the
 // only name of the ban state, which is then moved, or an old copy worth keeping.
+//
+// There is a known race with a daemon that still runs, which renameat2 does not
+// have: if it renames a new src into place between the link and the removal, that
+// new file is removed. to keeps the state from before, and the daemon writes src
+// again at its next change. panic-flush warns that it runs.
 func removeLinked(src, to string) error {
 	err := removeFile(src)
 	if err == nil {
