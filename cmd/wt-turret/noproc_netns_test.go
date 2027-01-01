@@ -124,7 +124,6 @@ func TestAbsentFilesWithoutPrivateProcfs(t *testing.T) {
 	if !withOwnProc(t) {
 		return
 	}
-	run := runtimeTmpfs(t)
 	old := panicMarker
 	panicMarker = panicflag.DefaultPath
 	t.Cleanup(func() { panicMarker = old })
@@ -149,6 +148,7 @@ func TestAbsentFilesWithoutPrivateProcfs(t *testing.T) {
 	}
 
 	t.Run("locked before the start", func(t *testing.T) {
+		run := runtimeTmpfs(t) // heldlock holds only directories of this subtest
 		dir := t.TempDir()
 		cfgPath, sock, key := writeServeConfig(t, dir)
 		// A whitelist that does not answer makes the daemon refresh again soon.
@@ -194,6 +194,7 @@ func TestAbsentFilesWithoutPrivateProcfs(t *testing.T) {
 	})
 
 	t.Run("locked while it runs", func(t *testing.T) {
+		run := runtimeTmpfs(t)
 		dir := t.TempDir()
 		cfgPath, sock, key := writeServeConfig(t, dir)
 		pid, begin, ended := startStopped(t, bin, cfgPath)

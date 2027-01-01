@@ -134,33 +134,37 @@ func TestMissingResolvedInHeldDirectory(t *testing.T) {
 // that account nor, where the directory is missing, any other user must be able to
 // turn off new bans with a file there that does not answer.
 func TestResolvConfLinksIntoHeldDirectory(t *testing.T) {
-	run := onMount(t, "tmpfs")
-	if run == "" {
+	if onMount(t, "tmpfs") == "" {
 		return
 	}
-	disk := t.TempDir()
-	if err := unix.Mount("ramfs", disk, "ramfs", 0, ""); err != nil { // /tmp can be a tmpfs
-		t.Fatal(err)
-	}
-	defer func() { _ = unix.Unmount(disk, unix.MNT_DETACH) }()
-	for name, prepare := range map[string]func(dir string) (held string, err error){
-		"no directory": func(dir string) (string, error) { return filepath.Dir(dir), nil },
-		"no file":      func(dir string) (string, error) { return dir, os.Mkdir(dir, 0o700) },
-		"link to a held directory": func(dir string) (string, error) {
+	for name, prepare := range map[string]func(dir, disk string) (held string, err error){
+		"no directory": func(dir, _ string) (string, error) { return filepath.Dir(dir), nil },
+		"no file":      func(dir, _ string) (string, error) { return dir, os.Mkdir(dir, 0o700) },
+		"link to a held directory": func(dir, disk string) (string, error) {
 			return disk, errors.Join(os.Mkdir(dir, 0o700), os.Symlink(filepath.Join(disk, "none"), filepath.Join(dir, "stub-resolv.conf")))
 		},
-		"not of systemd-resolved": func(dir string) (string, error) { return filepath.Dir(dir), nil },
-		"over two links":          func(dir string) (string, error) { return filepath.Dir(dir), nil },
-		"over a linked directory": func(dir string) (string, error) { return filepath.Dir(dir), nil },
+		"not of systemd-resolved": func(dir, _ string) (string, error) { return filepath.Dir(dir), nil },
+		"over two links":          func(dir, _ string) (string, error) { return filepath.Dir(dir), nil },
+		"over a linked directory": func(dir, _ string) (string, error) { return filepath.Dir(dir), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
+			// heldlock holds only what is below a directory of this subtest.
+			run, disk := t.TempDir(), t.TempDir()
+			if err := errors.Join(unix.Mount("tmpfs", run, "tmpfs", 0, ""),
+				unix.Mount("ramfs", disk, "ramfs", 0, "")); err != nil { // /tmp can be a tmpfs
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = unix.Unmount(run, unix.MNT_DETACH)
+				_ = unix.Unmount(disk, unix.MNT_DETACH)
+			})
 			f := newFixture(t)
 			systemd, err := os.MkdirTemp(run, "")
 			if err != nil {
 				t.Fatal(err)
 			}
 			dir := filepath.Join(systemd, "resolve")
-			held, err := prepare(dir)
+			held, err := prepare(dir, disk)
 			f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
 			target := filepath.Join(dir, "stub-resolv.conf")
 			switch name {

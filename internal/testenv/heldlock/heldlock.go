@@ -130,26 +130,33 @@ func Dir(t *testing.T, path string) (release func()) {
 	return release
 }
 
-// mayHold refuses everything that the machine shares: a held lock there would stop
-// other programs too. What is left are the directories of a test, and a /proc that
-// belongs to a PID namespace of its own.
-func mayHold(target string) error {
+// mayHold returns target without symbolic links, which is what may be held then.
+// It refuses everything that the machine shares, because a held lock there would
+// stop other programs too. What is left is what is below a t.TempDir() of the
+// calling test itself, not of a test above it, and a /proc that belongs to a PID
+// namespace of its own.
+func mayHold(t *testing.T, target string) (string, error) {
+	t.Helper()
 	path, err := filepath.EvalSymlinks(target)
 	if err != nil {
-		return err
+		return "", err
 	}
-	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	// The directory that t.TempDir creates its directories in.
+	own, err := filepath.EvalSymlinks(filepath.Dir(t.TempDir()))
 	if err != nil {
-		return err
+		return "", err
 	}
-	if strings.HasPrefix(path, tmp+"/Test") { // from t.TempDir
-		return nil
+	if strings.HasPrefix(path, own+"/") {
+		return path, nil
 	}
 	if (path == "/proc" || strings.HasPrefix(path, "/proc/")) && OwnProc() {
-		return nil
+		return path, nil
 	}
-	return fmt.Errorf("%s does not belong to a test", path)
+	return "", fmt.Errorf("%s does not belong to this test", path)
 }
+
+// holderProgram is the test binary again; replaced in tests.
+var holderProgram = "/proc/self/exe"
 
 // OwnProc reports whether /proc shows another PID namespace than the initial one,
 // whose number is fixed (PROC_PID_INIT_INO in the kernel). If it cannot tell, it
@@ -161,45 +168,70 @@ func OwnProc() bool {
 
 func start(t *testing.T, kind, target string) (isLocked func() bool, release func()) {
 	t.Helper()
-	if err := mayHold(target); err != nil {
+	isLocked, release, err := tryStart(t, kind, target)
+	switch {
+	case errors.Is(err, errNoFUSE):
+		testenv.Skip(t, err.Error())
+	case err != nil:
 		t.Fatal("heldlock: ", err)
 	}
-	dev, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	t.Cleanup(release)
+	return isLocked, release
+}
+
+var errNoFUSE = errors.New("no FUSE")
+
+func tryStart(t *testing.T, kind, target string) (isLocked func() bool, release func(), err error) {
+	t.Helper()
+	target, err = mayHold(t, target)
 	if err != nil {
-		testenv.Skip(t, "no FUSE: "+err.Error())
+		return nil, nil, err
 	}
 	ctl := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ctl, mountPoint), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	end := make(chan struct{})
-	go serve(dev, end, func() { _ = os.WriteFile(filepath.Join(ctl, locked), nil, 0o600) })
-	forHolder, err := unix.FcntlInt(uintptr(dev), unix.F_DUPFD_CLOEXEC, 3)
+	dev, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, fmt.Errorf("%w: %v", errNoFUSE, err)
 	}
+	forHolder := -1
+	err = os.WriteFile(filepath.Join(ctl, mountPoint), nil, 0o600)
+	if err == nil {
+		forHolder, err = unix.FcntlInt(uintptr(dev), unix.F_DUPFD_CLOEXEC, 3)
+	}
+	if err != nil {
+		_ = unix.Close(dev)
+		return nil, nil, err
+	}
+	end, served := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(served)
+		serve(dev, end, func() { _ = os.WriteFile(filepath.Join(ctl, locked), nil, 0o600) })
+	}()
 	shared := os.NewFile(uintptr(forHolder), "fuse")
-	holder := exec.Command("/proc/self/exe")
+	holder := exec.Command(holderProgram)
 	holder.Env = append(os.Environ(), holderEnv+"="+kind+":"+ctl+":"+target)
 	holder.ExtraFiles = []*os.File{shared}
 	holder.Stderr = os.Stderr
 	holder.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-	if err := errors.Join(holder.Start(), shared.Close()); err != nil {
-		t.Fatal(err)
-	}
+	err = errors.Join(holder.Start(), shared.Close())
 	release = sync.OnceFunc(func() {
 		close(end)
-		_ = holder.Process.Kill() // it may not have got to the lock
-		_ = holder.Wait()
+		if holder.Process != nil {
+			_ = holder.Process.Kill() // it may not have got to the lock
+			_ = holder.Wait()
+		}
+		<-served // dev is closed
 	})
-	t.Cleanup(release)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
 	return func() bool {
 		if kind == kindFile {
 			return exists(filepath.Join(ctl, locked))
 		}
 		tid, err := os.ReadFile(filepath.Join(ctl, writer))
 		return err == nil && waits(holder.Process.Pid, string(tid))
-	}, release
+	}, release, nil
 }
 
 // waits reports whether a thread is in state D.
