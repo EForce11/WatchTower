@@ -900,7 +900,7 @@ message Event {
   Severity severity   = 5;   // INFO, LOW, MEDIUM, HIGH, CRITICAL
   Endpoint src        = 6;   // ip, port
   Endpoint dst        = 7;
-  User     user       = 8;   // name, uid
+  User     user       = 8;   // name, uid (only if it is known: 0 is root)
   Process  process    = 9;   // pid, ppid, exe, cmdline (truncated), uid, start_time, parent_exe
   File     file       = 10;  // path, sha256, owner, mode, package_status
   Http     http       = 11;  // method, path (without the query, which is never sent), status, user_agent (truncated)
@@ -1452,6 +1452,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 **Out of scope / known limitations:**
 - **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
 - **Losses in log files that Sentry cannot see:** lines written to a rotated file after it was given up (§3.3.1); a rotated file that was removed or renamed away from the name of the log before it was read; a file refilled so that the bytes before the saved offset are the same. A file in the log directory whose name begins with that of the log and that is newer is taken for a rotated one.
+- **Some failed logins have no address:** sshd cuts a line at 500 bytes, and a client can send a certificate, name or principal that reads like an address. If the address in a line is not certain, and no earlier line of the connection gave it, the event has none, so such an attempt cannot lead to a ban by itself (§3.3.1).
 - **`sudo` and `su` entries can be forged** by a user with a namespace of their own. They are marked `forgeable` and carry no address. The same mark applies to container fields from rootless Podman.
 - **Containers without a journald log driver have no name** unless the configuration names them for a shared folder: other events about them carry only the ID, and Sentry sees their logs only through such a folder (§3.3.1).
 - **Events from a shared log folder may name a container without its ID.** They cannot be used as a target of `ISOLATE_CONTAINER` directly; the way from the name to an ID is decided in the v0.8 design (§3.4.5).
