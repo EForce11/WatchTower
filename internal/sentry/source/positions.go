@@ -16,8 +16,8 @@ import (
 
 const (
 	maxSources    = 1024
-	maxPosition   = 4 << 10 // bytes of a source name or a position
-	maxPositions  = 16 << 20
+	maxPosition   = 4 << 10  // bytes of a source name or a position
+	maxPositions  = 16 << 20 // bytes of the file
 	writeInterval = time.Second
 )
 
@@ -30,6 +30,7 @@ type Positions struct {
 
 	mu     sync.Mutex // protects the fields below; never held during a write
 	m      map[string]string
+	size   int // at least the bytes of m in the file
 	dirty  bool
 	timer  *time.Timer // the next write, if one is due
 	closed bool
@@ -45,9 +46,13 @@ type Positions struct {
 func OpenPositions(path string) (*Positions, error) {
 	m, err := readPositions(path)
 	if err != nil {
-		return &Positions{path: path, damaged: true}, fmt.Errorf("read positions: %w", err)
+		return &Positions{path: path, damaged: true, size: 2}, fmt.Errorf("read positions: %w", err)
 	}
-	return &Positions{path: path, m: m}, nil
+	p := &Positions{path: path, m: m, size: 2}
+	for source, pos := range m {
+		p.size += encodedSize(source, pos)
+	}
+	return p, nil
 }
 
 func readPositions(path string) (map[string]string, error) {
@@ -81,6 +86,14 @@ func readPositions(path string) (map[string]string, error) {
 	return m, nil
 }
 
+// encodedSize is how much an entry takes in the file. JSON writes a control
+// character as six bytes.
+func encodedSize(source, pos string) int {
+	a, _ := json.Marshal(source) // a string cannot fail
+	b, _ := json.Marshal(pos)
+	return len(a) + len(b) + 2 // colon and comma
+}
+
 func storable(s string) bool { return len(s) <= maxPosition && utf8.ValidString(s) }
 
 // Damaged reports whether the file was there but could not be used. A source
@@ -99,17 +112,22 @@ func (p *Positions) Get(source string) string {
 func (p *Positions) Set(source, pos string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, known := p.m[source]; !storable(source) || !storable(pos) || (!known && len(p.m) >= maxSources) {
+	old, known := p.m[source]
+	size := p.size + encodedSize(source, pos)
+	if known {
+		size -= encodedSize(source, old)
+	}
+	if !storable(source) || !storable(pos) || size > maxPositions || (!known && len(p.m) >= maxSources) {
 		if !p.full {
 			p.full = true
-			slog.Error("position not saved: too many sources or too long", "source", source, "sources", len(p.m), "bytes", len(pos))
+			slog.Error("position not saved: too many sources or too long", "source", cleanText([]byte(source), maxName), "sources", len(p.m), "bytes", len(pos))
 		}
 		return
 	}
 	if p.m == nil {
 		p.m = make(map[string]string)
 	}
-	p.m[source] = pos
+	p.m[source], p.size = pos, size
 	p.dirty = true
 	p.schedule()
 }
