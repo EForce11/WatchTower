@@ -33,15 +33,17 @@ func trustOf(f map[string][]byte) (trust Trust, program string, container *synap
 		}
 		return TrustForgeable, "", container
 	}
-	program = programOf(f)
 	if f["CONTAINER_NAME"] != nil || f["CONTAINER_ID"] != nil || f["CONTAINER_ID_FULL"] != nil {
 		trust, container = trustOfRuntime(f, w)
+		if program = cleanText(f["_COMM"], maxName); program == "sudo" || program == "su" || isLoginProgram(program) {
+			program = "" // never an event of the host
+		}
 		return trust, program, container
 	}
 	if string(f["_UID"]) == "0" && w.onHost() && isSystemProgram(f) {
-		return TrustSystem, program, nil
+		return TrustSystem, cleanText(f["_COMM"], maxName), nil
 	}
-	return TrustForgeable, program, nil
+	return TrustForgeable, forgeableProgram(f), nil
 }
 
 // isSystemProgram is false for sudo and su: they run for the user who called
@@ -51,19 +53,42 @@ func isSystemProgram(f map[string][]byte) bool {
 	return comm != "" && comm != "sudo" && comm != "su" && exeMatches(f)
 }
 
-// programOf returns _COMM. Any program can call itself sudo or su, so those
-// count only with their path.
-func programOf(f map[string][]byte) string {
-	exe := string(f["_EXE"])
-	switch string(f["_COMM"]) {
-	case "sudo":
-		if exe != "/usr/bin/sudo" {
-			return ""
+// The files of sudo and su. Ubuntu since 25.10 has sudo-rs in /usr/lib/cargo/bin
+// and the classic sudo as sudo.ws, behind links.
+var (
+	sudoFiles = []string{"/usr/bin/sudo", "/usr/bin/sudo.ws", "/usr/bin/sudo-rs", "/usr/lib/cargo/bin/sudo"}
+	suFiles   = []string{"/usr/bin/su", "/bin/su", "/usr/bin/su-rs", "/usr/lib/cargo/bin/su"}
+)
+
+// isLoginProgram reports whether name is a program whose entries become
+// authentication events with an address or a session.
+func isLoginProgram(name string) bool {
+	switch name {
+	case "sshd", "sshd-session", "sshd-auth", "login", "systemd-logind":
+		return true
+	}
+	return false
+}
+
+// forgeableProgram returns the program of an entry that is not trusted. sudo, su
+// and the login programs are named only if that is plausible, so a parser can
+// rely on it. If a process ends right after it wrote, journald can miss _EXE, or
+// even _COMM and the cgroup; then the identifier that the writer chose is all
+// there is.
+func forgeableProgram(f map[string][]byte) string {
+	comm, exe, identifier := string(f["_COMM"]), string(f["_EXE"]), string(f["SYSLOG_IDENTIFIER"])
+	if comm == "" && exe == "" && len(f["_SYSTEMD_CGROUP"]) == 0 {
+		if identifier == "sudo" || identifier == "su" || (isLoginProgram(identifier) && string(f["_UID"]) == "0") {
+			return identifier
 		}
-	case "su":
-		if exe != "/usr/bin/su" && exe != "/bin/su" {
-			return ""
-		}
+		return ""
+	}
+	switch {
+	case comm == "sudo" && (exe == "" || slices.Contains(sudoFiles, exe)),
+		comm == "su" && (exe == "" || slices.Contains(suFiles, exe)):
+		return comm
+	case comm == "sudo", comm == "su", isLoginProgram(comm), isLoginProgram(identifier):
+		return ""
 	}
 	return cleanText(f["_COMM"], maxName)
 }

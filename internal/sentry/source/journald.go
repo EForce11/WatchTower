@@ -536,7 +536,7 @@ func (j *Journald) skipDamage(p *position, out Sink) {
 var wantedFields = map[string]bool{
 	"__CURSOR": true, "__REALTIME_TIMESTAMP": true, "_SOURCE_REALTIME_TIMESTAMP": true, "MESSAGE": true,
 	"_UID": true, "_COMM": true, "_EXE": true, "_SYSTEMD_UNIT": true, "_PID": true,
-	"_SYSTEMD_CGROUP": true, "_TRANSPORT": true,
+	"_SYSTEMD_CGROUP": true, "_TRANSPORT": true, "SYSLOG_IDENTIFIER": true,
 	"CONTAINER_NAME": true, "CONTAINER_ID": true, "CONTAINER_ID_FULL": true, "IMAGE_NAME": true,
 }
 
