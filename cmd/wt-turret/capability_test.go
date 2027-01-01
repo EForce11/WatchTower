@@ -635,3 +635,33 @@ func TestDoctorSocketFlag(t *testing.T) {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
+
+// A path that was asked for and has no daemon must not look like all is well.
+func TestDoctorSocketWithoutDaemon(t *testing.T) {
+	stubProber(t, fullProber())
+	isolateDoctor(t)
+	tableExists = func() (bool, error) { return false, nil }
+	other := filepath.Join(filepath.Dir(daemonSocket), "other.sock")
+	const nobody = "! no wt-turret listens on "
+	code, stdout, stderr := runCmd(t, "doctor", "--socket", other)
+	if code != 0 || stdout != fullChecks+nobody+other+"\n" || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	l, err := net.Listen("unix", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	// As a person types it.
+	untidy := filepath.Dir(other) + "//./other.sock"
+	code, stdout, stderr = runCmd(t, "doctor", "--socket", untidy)
+	if code != 0 || !strings.HasPrefix(stdout, fullChecks+"! wt-turret is running, but") || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// It is said also where the kernel does not let doctor look at the firewall.
+	stubProber(t, capability.Prober{NFT: func() error { return errors.New("boom") }, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	code, stdout, _ = runCmd(t, "doctor", "--socket", other+".none")
+	if code != 2 || !strings.Contains(stdout, nobody+other+".none\n") {
+		t.Fatalf("code=%d stdout=%q", code, stdout)
+	}
+}
