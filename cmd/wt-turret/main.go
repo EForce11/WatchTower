@@ -195,6 +195,9 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doctor: unexpected argument %q\n%s\n", fs.Arg(0), usage)
 		return 2
 	}
+	*socket = filepath.Clean(*socket)
+	asked := false // for this socket
+	fs.Visit(func(f *flag.Flag) { asked = asked || f.Name == "socket" })
 	caps, err := checkCapabilities(bounded.NewShared("check what the kernel can do", startTimeout))
 	if err != nil {
 		fmt.Fprintf(stdout, "✖ %v\n", err)
@@ -207,7 +210,7 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "✖ %s: %s\n", c.Name, c.Reason)
 		}
 	}
-	failed := caps.NFTables.OK() && !reportDaemon(*socket, stdout)
+	failed := (caps.NFTables.OK() || asked) && !reportDaemon(*socket, asked, caps.NFTables.OK(), stdout)
 	if !reportStateDir(stdout) {
 		failed = true
 	}
@@ -225,14 +228,19 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 }
 
 // reportDaemon tells doctor why a daemon that listens on socket enforces nothing,
-// if that is so. It returns false if the table or the marker cannot be read.
-func reportDaemon(socket string, stdout io.Writer) (ok bool) {
+// if that is so, and if asked for that socket, that none listens. look says that
+// the firewall can be looked at. It returns false if the table or the marker
+// cannot be read.
+func reportDaemon(socket string, asked, look bool, stdout io.Writer) (ok bool) {
 	running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (bool, error) { return daemonRunning(socket) })
 	if err != nil {
 		fmt.Fprintf(stdout, "! whether a running wt-turret enforces is unknown: %v\n", err)
 		return true
 	}
-	if !running {
+	if !running && asked {
+		fmt.Fprintf(stdout, "! no wt-turret listens on %s\n", socket)
+	}
+	if !running || !look {
 		return true
 	}
 	note, err := bounded.Do(bounded.NewShared("look at its firewall table and the panic-flush marker", clearTimeout), disabledNote)
@@ -280,7 +288,7 @@ func daemonRunning(socket string) (bool, error) {
 	}
 	const listening = "00010000" // the flag __SO_ACCEPTCON
 	for line := range strings.Lines(string(b)) {
-		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && f[7] == socket {
+		if f := strings.Fields(line); len(f) == 8 && f[3] == listening && filepath.Clean(f[7]) == socket {
 			return true, nil
 		}
 	}
