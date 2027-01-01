@@ -7,8 +7,8 @@ The table below shows which versions of WatchTower XDR currently receive securit
 | Version | Supported |
 |---------|-----------|
 | `master` (latest) | ✅ Active |
-| `v0.2.x` | ✅ Active |
-| `< v0.2.0` | ❌ End of Life |
+| `v0.5.x` | ✅ Active |
+| `< v0.5.0` | ❌ End of Life |
 
 ---
 

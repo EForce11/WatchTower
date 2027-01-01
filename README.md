@@ -67,7 +67,7 @@ For full architecture details, see [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
-### ✅ Done (unreleased, Phase 1.5: Core-only decisions and Flood Guard)
+### ✅ Done (v0.5.0, Phase 1.5: Core-only decisions and Flood Guard)
 - Turret acts only on signed commands; the unsigned local path is gone
 - Kernel **Flood Guard**: per-source meters for new TCP connections, packets outside established connections, and concurrent connections. The default mode is `audit`: offenders are logged and written to `flood-events.jsonl`, and nothing is dropped
 - Bans and rate limits also cover forwarded traffic, such as containers; the Flood Guard also covers published container ports
@@ -98,7 +98,6 @@ The prototype's log watcher and pattern matcher are migrated to the new design i
 ### 🔲 Planned
 | Phase | Focus | Target |
 |-------|-------|--------|
-| 1.5 | Core decides every response; kernel Flood Guard; container traffic covered (implemented, not released) | v0.5.0 |
 | 2 | `wt-sentry`: normalized events, journald, Sigma engine, FIM, event spool | v0.6.0 |
 | 3 | `wt-core` + simple installation: correlation, scoring, **fleet immunity** (**first usable release**) | v0.7.0 |
 | 4 | `wt-cli`, human-in-the-loop approvals, Tailscale/WireGuard setup, backup | v0.8.0 |
@@ -303,7 +302,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines, branch namin
 - [x] v0.2.0 prototype: gRPC communication, heartbeat, log watcher
 - [x] Phase 0: Contracts (protobuf schemas, SQL migrations, rule layout) (v0.3.0)
 - [x] Phase 1: `wt-turret` safety-first enforcement (v0.4.0)
-- [ ] Phase 1.5: Core-only decisions and kernel Flood Guard (v0.5.0)
+- [x] Phase 1.5: Core-only decisions and kernel Flood Guard (v0.5.0)
 - [ ] Phase 2: `wt-sentry` normalized telemetry and local detection (v0.6.0)
 - [ ] Phase 3: `wt-core` correlation, fleet immunity and installation (v0.7.0)
 - [ ] Phase 4: `wt-cli`, approvals, remote access and backup (v0.8.0)
