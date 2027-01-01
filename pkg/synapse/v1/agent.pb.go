@@ -147,6 +147,8 @@ type HeartbeatRequest struct {
 	// Version of the IOC set the agent holds.
 	IocVersion    uint64        `protobuf:"varint,5,opt,name=ioc_version,json=iocVersion,proto3" json:"ioc_version,omitempty"`
 	CollectorTier CollectorTier `protobuf:"varint,6,opt,name=collector_tier,json=collectorTier,proto3,enum=watchtower.synapse.v1.CollectorTier" json:"collector_tier,omitempty"`
+	// State of each source the agent reads.
+	Sources       []*SourceState `protobuf:"bytes,7,rep,name=sources,proto3" json:"sources,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -223,6 +225,75 @@ func (x *HeartbeatRequest) GetCollectorTier() CollectorTier {
 	return CollectorTier_COLLECTOR_TIER_UNSPECIFIED
 }
 
+func (x *HeartbeatRequest) GetSources() []*SourceState {
+	if x != nil {
+		return x.Sources
+	}
+	return nil
+}
+
+// SourceState says whether a source of the agent works.
+type SourceState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Ok    bool                   `protobuf:"varint,2,opt,name=ok,proto3" json:"ok,omitempty"`
+	// Why it does not work; empty if ok.
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SourceState) Reset() {
+	*x = SourceState{}
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SourceState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SourceState) ProtoMessage() {}
+
+func (x *SourceState) ProtoReflect() protoreflect.Message {
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SourceState.ProtoReflect.Descriptor instead.
+func (*SourceState) Descriptor() ([]byte, []int) {
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SourceState) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SourceState) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *SourceState) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type HeartbeatResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Status        AgentStatus            `protobuf:"varint,1,opt,name=status,proto3,enum=watchtower.synapse.v1.AgentStatus" json:"status,omitempty"`
@@ -233,7 +304,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[1]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -245,7 +316,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[1]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -258,7 +329,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{1}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *HeartbeatResponse) GetStatus() AgentStatus {
@@ -289,7 +360,7 @@ type EnrollAgentRequest struct {
 
 func (x *EnrollAgentRequest) Reset() {
 	*x = EnrollAgentRequest{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[2]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -301,7 +372,7 @@ func (x *EnrollAgentRequest) String() string {
 func (*EnrollAgentRequest) ProtoMessage() {}
 
 func (x *EnrollAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[2]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -314,7 +385,7 @@ func (x *EnrollAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollAgentRequest.ProtoReflect.Descriptor instead.
 func (*EnrollAgentRequest) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{2}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *EnrollAgentRequest) GetToken() string {
@@ -358,7 +429,7 @@ type EnrollAgentResponse struct {
 
 func (x *EnrollAgentResponse) Reset() {
 	*x = EnrollAgentResponse{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[3]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -370,7 +441,7 @@ func (x *EnrollAgentResponse) String() string {
 func (*EnrollAgentResponse) ProtoMessage() {}
 
 func (x *EnrollAgentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[3]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -383,7 +454,7 @@ func (x *EnrollAgentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollAgentResponse.ProtoReflect.Descriptor instead.
 func (*EnrollAgentResponse) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{3}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *EnrollAgentResponse) GetAgentId() string {
@@ -416,7 +487,7 @@ type StreamEventsRequest struct {
 
 func (x *StreamEventsRequest) Reset() {
 	*x = StreamEventsRequest{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[4]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -428,7 +499,7 @@ func (x *StreamEventsRequest) String() string {
 func (*StreamEventsRequest) ProtoMessage() {}
 
 func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[4]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -441,7 +512,7 @@ func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsRequest.ProtoReflect.Descriptor instead.
 func (*StreamEventsRequest) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{4}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *StreamEventsRequest) GetBatch() *EventBatch {
@@ -461,7 +532,7 @@ type StreamEventsResponse struct {
 
 func (x *StreamEventsResponse) Reset() {
 	*x = StreamEventsResponse{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[5]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -473,7 +544,7 @@ func (x *StreamEventsResponse) String() string {
 func (*StreamEventsResponse) ProtoMessage() {}
 
 func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[5]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -486,7 +557,7 @@ func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsResponse.ProtoReflect.Descriptor instead.
 func (*StreamEventsResponse) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{5}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *StreamEventsResponse) GetLastBatchSeq() uint64 {
@@ -505,7 +576,7 @@ type CommandStreamRequest struct {
 
 func (x *CommandStreamRequest) Reset() {
 	*x = CommandStreamRequest{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[6]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -517,7 +588,7 @@ func (x *CommandStreamRequest) String() string {
 func (*CommandStreamRequest) ProtoMessage() {}
 
 func (x *CommandStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[6]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -530,7 +601,7 @@ func (x *CommandStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandStreamRequest.ProtoReflect.Descriptor instead.
 func (*CommandStreamRequest) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{6}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CommandStreamRequest) GetAgentId() string {
@@ -549,7 +620,7 @@ type CommandStreamResponse struct {
 
 func (x *CommandStreamResponse) Reset() {
 	*x = CommandStreamResponse{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[7]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -561,7 +632,7 @@ func (x *CommandStreamResponse) String() string {
 func (*CommandStreamResponse) ProtoMessage() {}
 
 func (x *CommandStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[7]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -574,7 +645,7 @@ func (x *CommandStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandStreamResponse.ProtoReflect.Descriptor instead.
 func (*CommandStreamResponse) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{7}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CommandStreamResponse) GetCommand() *SignedCommand {
@@ -595,7 +666,7 @@ type ReportCommandResultRequest struct {
 
 func (x *ReportCommandResultRequest) Reset() {
 	*x = ReportCommandResultRequest{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[8]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -607,7 +678,7 @@ func (x *ReportCommandResultRequest) String() string {
 func (*ReportCommandResultRequest) ProtoMessage() {}
 
 func (x *ReportCommandResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[8]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -620,7 +691,7 @@ func (x *ReportCommandResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCommandResultRequest.ProtoReflect.Descriptor instead.
 func (*ReportCommandResultRequest) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{8}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReportCommandResultRequest) GetCommandId() string {
@@ -652,7 +723,7 @@ type ReportCommandResultResponse struct {
 
 func (x *ReportCommandResultResponse) Reset() {
 	*x = ReportCommandResultResponse{}
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[9]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -664,7 +735,7 @@ func (x *ReportCommandResultResponse) String() string {
 func (*ReportCommandResultResponse) ProtoMessage() {}
 
 func (x *ReportCommandResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[9]
+	mi := &file_watchtower_synapse_v1_agent_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -677,14 +748,14 @@ func (x *ReportCommandResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCommandResultResponse.ProtoReflect.Descriptor instead.
 func (*ReportCommandResultResponse) Descriptor() ([]byte, []int) {
-	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{9}
+	return file_watchtower_synapse_v1_agent_proto_rawDescGZIP(), []int{10}
 }
 
 var File_watchtower_synapse_v1_agent_proto protoreflect.FileDescriptor
 
 const file_watchtower_synapse_v1_agent_proto_rawDesc = "" +
 	"\n" +
-	"!watchtower/synapse/v1/agent.proto\x12\x15watchtower.synapse.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#watchtower/synapse/v1/command.proto\x1a!watchtower/synapse/v1/event.proto\x1a\x1fwatchtower/synapse/v1/ipc.proto\"\x9d\x02\n" +
+	"!watchtower/synapse/v1/agent.proto\x12\x15watchtower.synapse.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#watchtower/synapse/v1/command.proto\x1a!watchtower/synapse/v1/event.proto\x1a\x1fwatchtower/synapse/v1/ipc.proto\"\xdb\x02\n" +
 	"\x10HeartbeatRequest\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x128\n" +
 	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12#\n" +
@@ -692,7 +763,12 @@ const file_watchtower_synapse_v1_agent_proto_rawDesc = "" +
 	"\frule_version\x18\x04 \x01(\x04R\vruleVersion\x12\x1f\n" +
 	"\vioc_version\x18\x05 \x01(\x04R\n" +
 	"iocVersion\x12K\n" +
-	"\x0ecollector_tier\x18\x06 \x01(\x0e2$.watchtower.synapse.v1.CollectorTierR\rcollectorTier\"\x8c\x01\n" +
+	"\x0ecollector_tier\x18\x06 \x01(\x0e2$.watchtower.synapse.v1.CollectorTierR\rcollectorTier\x12<\n" +
+	"\asources\x18\a \x03(\v2\".watchtower.synapse.v1.SourceStateR\asources\"I\n" +
+	"\vSourceState\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x0e\n" +
+	"\x02ok\x18\x02 \x01(\bR\x02ok\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x8c\x01\n" +
 	"\x11HeartbeatResponse\x12:\n" +
 	"\x06status\x18\x01 \x01(\x0e2\".watchtower.synapse.v1.AgentStatusR\x06status\x12;\n" +
 	"\vserver_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
@@ -731,11 +807,11 @@ const file_watchtower_synapse_v1_agent_proto_rawDesc = "" +
 	"\x1aCOLLECTOR_TIER_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10COLLECTOR_TIER_A\x10\x01\x12\x14\n" +
 	"\x10COLLECTOR_TIER_B\x10\x02\x12\x14\n" +
-	"\x10COLLECTOR_TIER_C\x10\x032\xab\x04\n" +
+	"\x10COLLECTOR_TIER_C\x10\x032\xad\x04\n" +
 	"\fAgentService\x12^\n" +
 	"\tHeartbeat\x12'.watchtower.synapse.v1.HeartbeatRequest\x1a(.watchtower.synapse.v1.HeartbeatResponse\x12d\n" +
-	"\vEnrollAgent\x12).watchtower.synapse.v1.EnrollAgentRequest\x1a*.watchtower.synapse.v1.EnrollAgentResponse\x12i\n" +
-	"\fStreamEvents\x12*.watchtower.synapse.v1.StreamEventsRequest\x1a+.watchtower.synapse.v1.StreamEventsResponse(\x01\x12l\n" +
+	"\vEnrollAgent\x12).watchtower.synapse.v1.EnrollAgentRequest\x1a*.watchtower.synapse.v1.EnrollAgentResponse\x12k\n" +
+	"\fStreamEvents\x12*.watchtower.synapse.v1.StreamEventsRequest\x1a+.watchtower.synapse.v1.StreamEventsResponse(\x010\x01\x12l\n" +
 	"\rCommandStream\x12+.watchtower.synapse.v1.CommandStreamRequest\x1a,.watchtower.synapse.v1.CommandStreamResponse0\x01\x12|\n" +
 	"\x13ReportCommandResult\x121.watchtower.synapse.v1.ReportCommandResultRequest\x1a2.watchtower.synapse.v1.ReportCommandResultResponseB9Z7github.com/EForce11/WatchTower/pkg/synapse/v1;synapsev1b\x06proto3"
 
@@ -752,48 +828,50 @@ func file_watchtower_synapse_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_watchtower_synapse_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_watchtower_synapse_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_watchtower_synapse_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_watchtower_synapse_v1_agent_proto_goTypes = []any{
 	(AgentStatus)(0),                    // 0: watchtower.synapse.v1.AgentStatus
 	(CollectorTier)(0),                  // 1: watchtower.synapse.v1.CollectorTier
 	(*HeartbeatRequest)(nil),            // 2: watchtower.synapse.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),           // 3: watchtower.synapse.v1.HeartbeatResponse
-	(*EnrollAgentRequest)(nil),          // 4: watchtower.synapse.v1.EnrollAgentRequest
-	(*EnrollAgentResponse)(nil),         // 5: watchtower.synapse.v1.EnrollAgentResponse
-	(*StreamEventsRequest)(nil),         // 6: watchtower.synapse.v1.StreamEventsRequest
-	(*StreamEventsResponse)(nil),        // 7: watchtower.synapse.v1.StreamEventsResponse
-	(*CommandStreamRequest)(nil),        // 8: watchtower.synapse.v1.CommandStreamRequest
-	(*CommandStreamResponse)(nil),       // 9: watchtower.synapse.v1.CommandStreamResponse
-	(*ReportCommandResultRequest)(nil),  // 10: watchtower.synapse.v1.ReportCommandResultRequest
-	(*ReportCommandResultResponse)(nil), // 11: watchtower.synapse.v1.ReportCommandResultResponse
-	(*timestamppb.Timestamp)(nil),       // 12: google.protobuf.Timestamp
-	(*EventBatch)(nil),                  // 13: watchtower.synapse.v1.EventBatch
-	(*SignedCommand)(nil),               // 14: watchtower.synapse.v1.SignedCommand
-	(TurretResult)(0),                   // 15: watchtower.synapse.v1.TurretResult
+	(*SourceState)(nil),                 // 3: watchtower.synapse.v1.SourceState
+	(*HeartbeatResponse)(nil),           // 4: watchtower.synapse.v1.HeartbeatResponse
+	(*EnrollAgentRequest)(nil),          // 5: watchtower.synapse.v1.EnrollAgentRequest
+	(*EnrollAgentResponse)(nil),         // 6: watchtower.synapse.v1.EnrollAgentResponse
+	(*StreamEventsRequest)(nil),         // 7: watchtower.synapse.v1.StreamEventsRequest
+	(*StreamEventsResponse)(nil),        // 8: watchtower.synapse.v1.StreamEventsResponse
+	(*CommandStreamRequest)(nil),        // 9: watchtower.synapse.v1.CommandStreamRequest
+	(*CommandStreamResponse)(nil),       // 10: watchtower.synapse.v1.CommandStreamResponse
+	(*ReportCommandResultRequest)(nil),  // 11: watchtower.synapse.v1.ReportCommandResultRequest
+	(*ReportCommandResultResponse)(nil), // 12: watchtower.synapse.v1.ReportCommandResultResponse
+	(*timestamppb.Timestamp)(nil),       // 13: google.protobuf.Timestamp
+	(*EventBatch)(nil),                  // 14: watchtower.synapse.v1.EventBatch
+	(*SignedCommand)(nil),               // 15: watchtower.synapse.v1.SignedCommand
+	(TurretResult)(0),                   // 16: watchtower.synapse.v1.TurretResult
 }
 var file_watchtower_synapse_v1_agent_proto_depIdxs = []int32{
-	12, // 0: watchtower.synapse.v1.HeartbeatRequest.timestamp:type_name -> google.protobuf.Timestamp
+	13, // 0: watchtower.synapse.v1.HeartbeatRequest.timestamp:type_name -> google.protobuf.Timestamp
 	1,  // 1: watchtower.synapse.v1.HeartbeatRequest.collector_tier:type_name -> watchtower.synapse.v1.CollectorTier
-	0,  // 2: watchtower.synapse.v1.HeartbeatResponse.status:type_name -> watchtower.synapse.v1.AgentStatus
-	12, // 3: watchtower.synapse.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
-	13, // 4: watchtower.synapse.v1.StreamEventsRequest.batch:type_name -> watchtower.synapse.v1.EventBatch
-	14, // 5: watchtower.synapse.v1.CommandStreamResponse.command:type_name -> watchtower.synapse.v1.SignedCommand
-	15, // 6: watchtower.synapse.v1.ReportCommandResultRequest.result:type_name -> watchtower.synapse.v1.TurretResult
-	2,  // 7: watchtower.synapse.v1.AgentService.Heartbeat:input_type -> watchtower.synapse.v1.HeartbeatRequest
-	4,  // 8: watchtower.synapse.v1.AgentService.EnrollAgent:input_type -> watchtower.synapse.v1.EnrollAgentRequest
-	6,  // 9: watchtower.synapse.v1.AgentService.StreamEvents:input_type -> watchtower.synapse.v1.StreamEventsRequest
-	8,  // 10: watchtower.synapse.v1.AgentService.CommandStream:input_type -> watchtower.synapse.v1.CommandStreamRequest
-	10, // 11: watchtower.synapse.v1.AgentService.ReportCommandResult:input_type -> watchtower.synapse.v1.ReportCommandResultRequest
-	3,  // 12: watchtower.synapse.v1.AgentService.Heartbeat:output_type -> watchtower.synapse.v1.HeartbeatResponse
-	5,  // 13: watchtower.synapse.v1.AgentService.EnrollAgent:output_type -> watchtower.synapse.v1.EnrollAgentResponse
-	7,  // 14: watchtower.synapse.v1.AgentService.StreamEvents:output_type -> watchtower.synapse.v1.StreamEventsResponse
-	9,  // 15: watchtower.synapse.v1.AgentService.CommandStream:output_type -> watchtower.synapse.v1.CommandStreamResponse
-	11, // 16: watchtower.synapse.v1.AgentService.ReportCommandResult:output_type -> watchtower.synapse.v1.ReportCommandResultResponse
-	12, // [12:17] is the sub-list for method output_type
-	7,  // [7:12] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	3,  // 2: watchtower.synapse.v1.HeartbeatRequest.sources:type_name -> watchtower.synapse.v1.SourceState
+	0,  // 3: watchtower.synapse.v1.HeartbeatResponse.status:type_name -> watchtower.synapse.v1.AgentStatus
+	13, // 4: watchtower.synapse.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	14, // 5: watchtower.synapse.v1.StreamEventsRequest.batch:type_name -> watchtower.synapse.v1.EventBatch
+	15, // 6: watchtower.synapse.v1.CommandStreamResponse.command:type_name -> watchtower.synapse.v1.SignedCommand
+	16, // 7: watchtower.synapse.v1.ReportCommandResultRequest.result:type_name -> watchtower.synapse.v1.TurretResult
+	2,  // 8: watchtower.synapse.v1.AgentService.Heartbeat:input_type -> watchtower.synapse.v1.HeartbeatRequest
+	5,  // 9: watchtower.synapse.v1.AgentService.EnrollAgent:input_type -> watchtower.synapse.v1.EnrollAgentRequest
+	7,  // 10: watchtower.synapse.v1.AgentService.StreamEvents:input_type -> watchtower.synapse.v1.StreamEventsRequest
+	9,  // 11: watchtower.synapse.v1.AgentService.CommandStream:input_type -> watchtower.synapse.v1.CommandStreamRequest
+	11, // 12: watchtower.synapse.v1.AgentService.ReportCommandResult:input_type -> watchtower.synapse.v1.ReportCommandResultRequest
+	4,  // 13: watchtower.synapse.v1.AgentService.Heartbeat:output_type -> watchtower.synapse.v1.HeartbeatResponse
+	6,  // 14: watchtower.synapse.v1.AgentService.EnrollAgent:output_type -> watchtower.synapse.v1.EnrollAgentResponse
+	8,  // 15: watchtower.synapse.v1.AgentService.StreamEvents:output_type -> watchtower.synapse.v1.StreamEventsResponse
+	10, // 16: watchtower.synapse.v1.AgentService.CommandStream:output_type -> watchtower.synapse.v1.CommandStreamResponse
+	12, // 17: watchtower.synapse.v1.AgentService.ReportCommandResult:output_type -> watchtower.synapse.v1.ReportCommandResultResponse
+	13, // [13:18] is the sub-list for method output_type
+	8,  // [8:13] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_watchtower_synapse_v1_agent_proto_init() }
@@ -810,7 +888,7 @@ func file_watchtower_synapse_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_watchtower_synapse_v1_agent_proto_rawDesc), len(file_watchtower_synapse_v1_agent_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

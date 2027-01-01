@@ -17,6 +17,11 @@ enum EventClass {
   EVENT_CLASS_FILE_ACTIVITY = 5;
   EVENT_CLASS_METRIC_SAMPLE = 6;
   EVENT_CLASS_DETECTION_FINDING = 7;
+  EVENT_CLASS_DNS_ACTIVITY = 8;
+  EVENT_CLASS_DEVICE_INVENTORY = 9;
+  EVENT_CLASS_HOST_INVENTORY = 10;
+  // Gaps and source errors that the agent reports about itself.
+  EVENT_CLASS_AGENT_HEALTH = 11;
 }
 
 // Severity of an event or finding.
@@ -42,6 +47,8 @@ enum PackageStatus {
   PACKAGE_STATUS_CONSISTENT = 1;
   PACKAGE_STATUS_MODIFIED = 2;
   PACKAGE_STATUS_UNOWNED = 3;
+  // No package database could be read.
+  PACKAGE_STATUS_UNKNOWN = 4;
 }
 
 // Event is the common envelope for every WES event.
@@ -68,6 +75,16 @@ message Event {
   map<string, string> attrs = 13;
   // Sanitized raw log excerpt, at most 512 bytes. Optional.
   string raw_excerpt = 14;
+  // Trusted proxy the client came through.
+  Endpoint via = 15;
+  // Agentless device.
+  Device device = 16;
+  // Container the event comes from.
+  Container container = 17;
+  // Set for host_inventory events.
+  HostInventory host = 18;
+  // Set for agent_health events.
+  Health health = 19;
 }
 
 // Endpoint is a network endpoint.
@@ -120,6 +137,66 @@ message Auth {
   AuthOutcome outcome = 1;
   string method = 2;
   string service = 3;
+}
+
+// Container identifies a container on the host.
+message Container {
+  // Full container ID: 64 lowercase hex characters, or empty if unknown.
+  string id = 1;
+  string name = 2;
+  string image = 3;
+  // comm of the first process in the container's cgroup.
+  string main_process = 4;
+}
+
+// Device is a device without an agent.
+message Device {
+  string id = 1;
+  string mac = 2;
+  string vendor = 3;
+  string name = 4;
+  repeated string addresses = 5;
+}
+
+// HostInventory says what a host is and what runs on it.
+message HostInventory {
+  string os_id = 1;
+  string os_version = 2;
+  string kernel = 3;
+  string init_system = 4;
+  string package_manager = 5;
+  repeated Listener listeners = 6;
+  repeated Service services = 7;
+  repeated Container containers = 8;
+  string container_runtime = 9;
+  // True for a full snapshot, false if only what changed is listed.
+  bool snapshot = 10;
+}
+
+// Listener is a listening port and the user that owns it.
+message Listener {
+  string proto = 1;
+  string ip = 2;
+  uint32 port = 3;
+  uint32 uid = 4;
+}
+
+// Service is a service of the init system.
+message Service {
+  string name = 1;
+  bool running = 2;
+  bool enabled = 3;
+}
+
+// Health reports a gap or an error of a source.
+message Health {
+  string source = 1;
+  string reason = 2;
+  google.protobuf.Timestamp from = 3;
+  google.protobuf.Timestamp to = 4;
+  // Number of lost entries.
+  uint64 lost = 5;
+  EventClass lost_class = 6;
 }
 
 // EventBatch is a sequenced group of events sent by an agent.

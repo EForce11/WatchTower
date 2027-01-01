@@ -3,6 +3,7 @@ package synapsev1
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Event size limits, enforced identically by every producer and the Core ingest.
@@ -12,6 +13,9 @@ const (
 	MaxAttrKeyBytes    = 64
 	MaxAttrValueBytes  = 256
 	MaxRawExcerptBytes = 512
+	// MaxInventoryEntries applies to each list of a HostInventory.
+	MaxInventoryEntries = 1000
+	containerIDLen      = 64
 )
 
 var (
@@ -20,6 +24,8 @@ var (
 	ErrAttrKeyTooLong    = errors.New("attr key too long")
 	ErrAttrValueTooLong  = errors.New("attr value too long")
 	ErrRawExcerptTooLong = errors.New("raw_excerpt too long")
+	ErrInventoryTooLong  = errors.New("inventory list too long")
+	ErrContainerID       = errors.New("invalid container id")
 )
 
 // ValidateEvent checks required fields and size limits. Returned errors wrap
@@ -53,6 +59,43 @@ func ValidateEvent(e *Event) error {
 	}
 	if n := len(e.GetRawExcerpt()); n > MaxRawExcerptBytes {
 		return fmt.Errorf("%w: %d bytes > %d", ErrRawExcerptTooLong, n, MaxRawExcerptBytes)
+	}
+	if err := validateContainer(e.GetContainer()); err != nil {
+		return err
+	}
+	return validateInventory(e.GetHost())
+}
+
+func validateInventory(h *HostInventory) error {
+	for _, l := range []struct {
+		name string
+		n    int
+	}{
+		{"listeners", len(h.GetListeners())},
+		{"services", len(h.GetServices())},
+		{"containers", len(h.GetContainers())},
+	} {
+		if l.n > MaxInventoryEntries {
+			return fmt.Errorf("%w: %d %s > %d", ErrInventoryTooLong, l.n, l.name, MaxInventoryEntries)
+		}
+	}
+	for _, c := range h.GetContainers() {
+		if err := validateContainer(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateContainer accepts an empty ID: a container known only by its name,
+// as with a shared log folder.
+func validateContainer(c *Container) error {
+	id := c.GetId()
+	if id == "" {
+		return nil
+	}
+	if len(id) != containerIDLen || strings.Trim(id, "0123456789abcdef") != "" {
+		return fmt.Errorf("%w: want %d lowercase hex characters", ErrContainerID, containerIDLen)
 	}
 	return nil
 }

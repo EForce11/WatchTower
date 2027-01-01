@@ -36,8 +36,9 @@ type AgentServiceClient interface {
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 	// EnrollAgent exchanges an enrollment token and CSR for a certificate.
 	EnrollAgent(ctx context.Context, in *EnrollAgentRequest, opts ...grpc.CallOption) (*EnrollAgentResponse, error)
-	// StreamEvents uploads event batches; Core acknowledges the last batch.
-	StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[StreamEventsRequest, StreamEventsResponse], error)
+	// StreamEvents uploads event batches; Core acknowledges them while the
+	// stream is open.
+	StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse], error)
 	// CommandStream delivers signed commands to the agent.
 	CommandStream(ctx context.Context, in *CommandStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CommandStreamResponse], error)
 	// ReportCommandResult reports Turret's outcome for a command.
@@ -72,7 +73,7 @@ func (c *agentServiceClient) EnrollAgent(ctx context.Context, in *EnrollAgentReq
 	return out, nil
 }
 
-func (c *agentServiceClient) StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[StreamEventsRequest, StreamEventsResponse], error) {
+func (c *agentServiceClient) StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[0], AgentService_StreamEvents_FullMethodName, cOpts...)
 	if err != nil {
@@ -83,7 +84,7 @@ func (c *agentServiceClient) StreamEvents(ctx context.Context, opts ...grpc.Call
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type AgentService_StreamEventsClient = grpc.ClientStreamingClient[StreamEventsRequest, StreamEventsResponse]
+type AgentService_StreamEventsClient = grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse]
 
 func (c *agentServiceClient) CommandStream(ctx context.Context, in *CommandStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CommandStreamResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -122,8 +123,9 @@ type AgentServiceServer interface {
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
 	// EnrollAgent exchanges an enrollment token and CSR for a certificate.
 	EnrollAgent(context.Context, *EnrollAgentRequest) (*EnrollAgentResponse, error)
-	// StreamEvents uploads event batches; Core acknowledges the last batch.
-	StreamEvents(grpc.ClientStreamingServer[StreamEventsRequest, StreamEventsResponse]) error
+	// StreamEvents uploads event batches; Core acknowledges them while the
+	// stream is open.
+	StreamEvents(grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]) error
 	// CommandStream delivers signed commands to the agent.
 	CommandStream(*CommandStreamRequest, grpc.ServerStreamingServer[CommandStreamResponse]) error
 	// ReportCommandResult reports Turret's outcome for a command.
@@ -144,7 +146,7 @@ func (UnimplementedAgentServiceServer) Heartbeat(context.Context, *HeartbeatRequ
 func (UnimplementedAgentServiceServer) EnrollAgent(context.Context, *EnrollAgentRequest) (*EnrollAgentResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method EnrollAgent not implemented")
 }
-func (UnimplementedAgentServiceServer) StreamEvents(grpc.ClientStreamingServer[StreamEventsRequest, StreamEventsResponse]) error {
+func (UnimplementedAgentServiceServer) StreamEvents(grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method StreamEvents not implemented")
 }
 func (UnimplementedAgentServiceServer) CommandStream(*CommandStreamRequest, grpc.ServerStreamingServer[CommandStreamResponse]) error {
@@ -215,7 +217,7 @@ func _AgentService_StreamEvents_Handler(srv interface{}, stream grpc.ServerStrea
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type AgentService_StreamEventsServer = grpc.ClientStreamingServer[StreamEventsRequest, StreamEventsResponse]
+type AgentService_StreamEventsServer = grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]
 
 func _AgentService_CommandStream_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(CommandStreamRequest)
@@ -270,6 +272,7 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "StreamEvents",
 			Handler:       _AgentService_StreamEvents_Handler,
+			ServerStreams: true,
 			ClientStreams: true,
 		},
 		{
