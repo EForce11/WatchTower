@@ -137,13 +137,7 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 		began := j.now()
 		follow := !p.olderBoot()
 		args := p.start(began, follow)
-		quiet := j.quiet
-		switch {
-		case !follow: // it prints without a pause until it ends
-			quiet = olderBootPause * j.quiet
-		case !p.pending: // it may have nothing to say
-			quiet = 0
-		}
+		quiet := j.longestPause(p, follow)
 		var sinkErr error
 		e, err := j.read(ctx, args, quiet, func(f map[string][]byte) error {
 			sinkErr = j.entry(ctx, f, p, out)
@@ -179,6 +173,17 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 			return err
 		}
 	}
+}
+
+// longestPause returns how long journalctl may print nothing. 0: any time.
+func (j *Journald) longestPause(p *position, follow bool) time.Duration {
+	switch {
+	case !follow: // it prints without a pause until it ends
+		return olderBootPause * j.quiet
+	case !p.pending: // it may have nothing to say
+		return 0
+	}
+	return j.quiet
 }
 
 func (j *Journald) setDefaults() {
