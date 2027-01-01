@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] — 2027-01-01
+
 Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 **Upgrading:** a `turret.yaml` that still has `reflex_budget` or `prefix_limiter` no longer loads, and `wt-turret serve` exits with an error that names the key. Delete both keys with everything under them. The new `flood_guard` block is optional; see `configs/turret.yaml`.
@@ -188,7 +190,8 @@ Phase 0 (Contracts) of the v3.2 architecture.
 
 ---
 
-[Unreleased]: https://github.com/EForce11/WatchTower/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/EForce11/WatchTower/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/EForce11/WatchTower/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/EForce11/WatchTower/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/EForce11/WatchTower/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/EForce11/WatchTower/compare/v0.2.0-alpha...v0.2.0
