@@ -186,6 +186,8 @@ After building, first check what the host supports. This needs no configuration 
 sudo ./wt-turret doctor    # exit code 0: full, 1: degraded, 2: cannot enforce
 ```
 
+`serve` starts only if the state directory (`/var/lib/watchtower/turret`) and the directory above it belong to root and nobody else can write to them; `doctor` shows what to correct.
+
 There is no package or service unit yet. These steps set it up by hand. Run them in the directory where you built it.
 
 **1. Key pairs**, on another machine. The private keys do not belong on the protected host: whoever has one can sign commands, for example bans. Core will manage the automation key later. The admin key is for permanent bans and `KILL_PROCESS`; you can add it later. Turret reads the keys only at its start, so restart it after you add or remove one.

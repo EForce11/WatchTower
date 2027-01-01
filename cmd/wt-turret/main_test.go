@@ -128,7 +128,7 @@ func TestPanicFlushWithoutMarkerStillFlushes(t *testing.T) {
 
 func TestPanicFlushWarnsAboutLiveDaemon(t *testing.T) {
 	stubFlush(t, func() error { return nil })
-	dir := t.TempDir()
+	dir := testenv.KeyDir(t) // see checkStateDir
 	lock, err := acquireLock(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestStateLockIsExclusive(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "state") // created 0700 on demand
+	dir := filepath.Join(testenv.KeyDir(t), "state") // created 0700 on demand
 	first, err := acquireLock(dir)
 	if err != nil {
 		t.Fatal(err)

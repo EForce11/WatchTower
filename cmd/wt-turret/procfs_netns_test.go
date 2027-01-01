@@ -140,6 +140,12 @@ func TestDaemonWithoutPrivateProcfs(t *testing.T) {
 	}
 	stubMarker(t)
 	removeTableAfter(t)
+	// doctor checks the default state directory. In a user namespace the real
+	// /var/lib does not seem to belong to root.
+	if err := unix.Mount("tmpfs", "/var/lib", "tmpfs", 0, "mode=755,size=1m"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount("/var/lib", unix.MNT_DETACH) })
 	full := buildDaemon(t)
 	bin := without(t, "sys_admin", full)
 	for b, want := range map[string]string{
