@@ -32,7 +32,7 @@ What sets it apart from per-host tools like Fail2Ban:
 - **Deterministic authority:** a rule-based policy engine decides every action. AI is optional and advisory only.
 - **Bounded risk:** every automated action has a TTL. Destructive actions (kill process, isolate host, permanent ban) need an administrator's signature that Core cannot produce. The one exception: Core can have a program killed that runs from a temp directory and is on its signed malware list.
 
-> **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not. On its own, Turret detects nothing except floods, and by default it only records those, so WatchTower does not protect a host yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.4). See the [Roadmap](#roadmap).
+> **Status:** Pre-alpha, single maintainer. The contracts and the enforcement daemon (`wt-turret`) are done; detection, Core and the console are not. On its own, Turret detects nothing except floods, and by default it only records those, so WatchTower does not protect a host yet. The design is in [docs/architecture.md](docs/architecture.md) (v3.5). See the [Roadmap](#roadmap).
 
 ---
 
@@ -282,7 +282,7 @@ WatchTower/
 ├── configs/             # Example configuration files
 ├── test/
 │   └── integration/     # End-to-end integration tests
-└── docs/                # Architecture (v3.4), CI guide and archived revisions
+└── docs/                # Architecture (v3.5), CI guide and archived revisions
 ```
 
 The target layout and the plan for each existing package are in [§8 of the architecture document](docs/architecture.md#8-migration-from-the-current-codebase).

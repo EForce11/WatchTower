@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Contracts for the sensor: the event classes `dns_activity`, `device_inventory`, `host_inventory` and `agent_health`; `Event.via`, `device`, `container`, `host` and `health`; `PACKAGE_STATUS_UNKNOWN`; the state of each source in the heartbeat
+- `ValidateEvent` refuses an inventory with more than 1000 listeners, services or containers, and a container ID that is not empty and not 64 lowercase hex characters
+- WES field mapping for containers, `via.ip`, HTTP method, user agent and query, and `source_trust`. The query exists only inside Sentry and is never sent
+
+### Changed
+- **Breaking (gRPC):** `StreamEvents` is bidirectional, so that Core can acknowledge while the stream is open. No release has used this call
+- Architecture v3.5: journald is the primary log source, and `auth.log` a fallback that is marked as forgeable; container logs come through journald or a shared folder; `ISOLATE_CONTAINER` is a requirement for v0.8.0; IOC matching moves from Phase 2 to Phase 3; the agent key is in `/var/lib/watchtower-sentry/`; new known limitations
+
 ## [0.5.0] — 2027-01-01
 
 Phase 1.5 (Core-only decisions and the kernel Flood Guard).
