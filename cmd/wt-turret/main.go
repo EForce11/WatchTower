@@ -202,34 +202,8 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "✖ %s: %s\n", c.Name, c.Reason)
 		}
 	}
-	failed := false // something that doctor must be able to read, or serve needs
-	if caps.NFTables.OK() {
-		running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (bool, error) { return daemonRunning(*socket) })
-		switch {
-		case err != nil:
-			fmt.Fprintf(stdout, "! whether a running wt-turret enforces is unknown: %v\n", err)
-		case running:
-			note, err := bounded.Do(bounded.NewShared("look at its firewall table and the panic-flush marker", clearTimeout), disabledNote)
-			switch {
-			case err != nil && note != "":
-				fmt.Fprintf(stdout, "✖ wt-turret is running, but %s\n", note)
-				failed = true
-			case err != nil:
-				fmt.Fprintf(stdout, "✖ whether a running wt-turret enforces is unknown: %v\n", err)
-				failed = true
-			case note != "":
-				fmt.Fprintf(stdout, "! wt-turret is running, but %s\n", note)
-			}
-		}
-	}
-	_, err = bounded.Do(bounded.NewShared("check the state directory", clearTimeout), func() (struct{}, error) {
-		return struct{}{}, checkStateDir(doctorStateDir, stateOwner)
-	})
-	switch {
-	case errors.Is(err, os.ErrPermission) || errors.Is(err, bounded.ErrNoAnswer):
-		fmt.Fprintf(stdout, "! whether the state directory %s is safe cannot be told: %v\n", doctorStateDir, err)
-	case err != nil: // serve refuses to start
-		fmt.Fprintf(stdout, "✖ state directory: %v\n", err)
+	failed := caps.NFTables.OK() && !reportDaemon(*socket, stdout)
+	if !reportStateDir(stdout) {
 		failed = true
 	}
 	switch caps.Level() {
@@ -243,6 +217,45 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 	default:
 		return 2
 	}
+}
+
+// reportDaemon tells doctor why a daemon that listens on socket enforces nothing,
+// if that is so. It returns false if the table or the marker cannot be read.
+func reportDaemon(socket string, stdout io.Writer) (ok bool) {
+	running, err := bounded.Do(bounded.NewShared("look for a running wt-turret", clearTimeout), func() (bool, error) { return daemonRunning(socket) })
+	if err != nil {
+		fmt.Fprintf(stdout, "! whether a running wt-turret enforces is unknown: %v\n", err)
+		return true
+	}
+	if !running {
+		return true
+	}
+	note, err := bounded.Do(bounded.NewShared("look at its firewall table and the panic-flush marker", clearTimeout), disabledNote)
+	switch {
+	case err != nil && note != "":
+		fmt.Fprintf(stdout, "✖ wt-turret is running, but %s\n", note)
+	case err != nil:
+		fmt.Fprintf(stdout, "✖ whether a running wt-turret enforces is unknown: %v\n", err)
+	case note != "":
+		fmt.Fprintf(stdout, "! wt-turret is running, but %s\n", note)
+	}
+	return err == nil
+}
+
+// reportStateDir tells doctor what keeps serve from using the state directory. It
+// returns false if serve would refuse to start because of it.
+func reportStateDir(stdout io.Writer) (ok bool) {
+	_, err := bounded.Do(bounded.NewShared("check the state directory", clearTimeout), func() (struct{}, error) {
+		return struct{}{}, checkStateDir(doctorStateDir, stateOwner)
+	})
+	switch {
+	case errors.Is(err, os.ErrPermission) || errors.Is(err, bounded.ErrNoAnswer):
+		fmt.Fprintf(stdout, "! whether the state directory %s is safe cannot be told: %v\n", doctorStateDir, err)
+	case err != nil:
+		fmt.Fprintf(stdout, "✖ state directory: %v\n", err)
+		return false
+	}
+	return true
 }
 
 // checkCapabilities runs the checks. The first use of nf_tables after a boot can
@@ -463,12 +476,12 @@ func acquireLock(stateDir string) (*os.File, error) {
 // nearest one above it that does is checked. It changes nothing.
 func checkStateDir(dir string, owner uint32) error {
 	dir = filepath.Clean(dir)
-	real, err := filepath.EvalSymlinks(dir)
-	check := []string{real, filepath.Dir(real)}
+	used, err := filepath.EvalSymlinks(dir)
+	check := []string{used, filepath.Dir(used)}
 	for p := dir; errors.Is(err, os.ErrNotExist) && p != filepath.Dir(p); {
 		p = filepath.Dir(p)
-		real, err = filepath.EvalSymlinks(p)
-		check = []string{real}
+		used, err = filepath.EvalSymlinks(p)
+		check = []string{used}
 	}
 	if err != nil {
 		return err

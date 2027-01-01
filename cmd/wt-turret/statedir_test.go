@@ -14,31 +14,35 @@ import (
 // The tests are not root, and their directories belong to them.
 func init() { stateOwner = uint32(os.Getuid()) } //nolint:gosec // a uid fits
 
+func chmod(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mkdir creates a directory with this mode, whatever the umask is.
+func mkdir(t *testing.T, path string, mode os.FileMode) string {
+	t.Helper()
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	chmod(t, path, mode)
+	return path
+}
+
+type stateDirCase struct {
+	// prepare returns the state directory and the one that is at fault, or ""
+	prepare func(t *testing.T, base string) (state, fault string)
+	owner   uint32
+	want    []string // in the error, besides the directory at fault
+}
+
 // Whoever owns the state directory or the one above it, or can write there, can
 // lift bans and make old commands valid again.
 func TestStateDirOwner(t *testing.T) {
 	uid := uint32(os.Getuid()) //nolint:gosec // a uid fits
-	chmod := func(t *testing.T, path string, mode os.FileMode) {
-		t.Helper()
-		if err := os.Chmod(path, mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mkdir := func(t *testing.T, path string, mode os.FileMode) string {
-		t.Helper()
-		if err := os.Mkdir(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		chmod(t, path, mode)
-		return path
-	}
-	type tc struct {
-		// prepare returns the state directory and the one that is at fault, or ""
-		prepare func(t *testing.T, base string) (state, fault string)
-		owner   uint32
-		want    []string // in the error, besides the directory at fault
-	}
-	for name, c := range map[string]tc{
+	for name, c := range map[string]stateDirCase{
 		"good": {func(t *testing.T, base string) (string, string) {
 			return mkdir(t, filepath.Join(base, "state"), 0o755), ""
 		}, uid, nil},
@@ -87,45 +91,48 @@ func TestStateDirOwner(t *testing.T) {
 			return filepath.Join(base, "state"), open
 		}, uid, []string{"chmod go-w "}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			old := stateOwner
-			stateOwner = c.owner
-			t.Cleanup(func() { stateOwner = old })
-			base := testenv.KeyDir(t)
-			state, fault := c.prepare(t, base)
-			before, beforeErr := os.Stat(state)
-			f, err := acquireLock(state)
-			if err == nil {
-				_ = f.Close()
-			}
-			if fault == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("not refused")
-			}
-			for _, want := range append([]string{fault}, c.want...) {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error without %q: %v", want, err)
-				}
-			}
-			// Nothing was created or changed.
-			after, afterErr := os.Stat(state)
-			switch {
-			case errors.Is(beforeErr, fs.ErrNotExist):
-				if !errors.Is(afterErr, fs.ErrNotExist) {
-					t.Errorf("created: %v", afterErr)
-				}
-			case afterErr != nil || after.Mode() != before.Mode():
-				t.Errorf("changed: %v %v", after, afterErr)
-			}
-			if _, err := os.Lstat(filepath.Join(state, "turret.lock")); err == nil {
-				t.Error("a lock file was created")
-			}
-		})
+		t.Run(name, func(t *testing.T) { checkStateDirCase(t, c) })
+	}
+}
+
+// checkStateDirCase takes the lock as serve does.
+func checkStateDirCase(t *testing.T, c stateDirCase) {
+	old := stateOwner
+	stateOwner = c.owner
+	t.Cleanup(func() { stateOwner = old })
+	base := testenv.KeyDir(t)
+	state, fault := c.prepare(t, base)
+	before, beforeErr := os.Stat(state)
+	f, err := acquireLock(state)
+	if err == nil {
+		_ = f.Close()
+	}
+	if fault == "" {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatal("not refused")
+	}
+	for _, want := range append([]string{fault}, c.want...) {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error without %q: %v", want, err)
+		}
+	}
+	// Nothing was created or changed.
+	after, afterErr := os.Stat(state)
+	switch {
+	case errors.Is(beforeErr, fs.ErrNotExist):
+		if !errors.Is(afterErr, fs.ErrNotExist) {
+			t.Errorf("created: %v", afterErr)
+		}
+	case afterErr != nil || after.Mode() != before.Mode():
+		t.Errorf("changed: %v %v", after, afterErr)
+	}
+	if _, err := os.Lstat(filepath.Join(state, "turret.lock")); err == nil {
+		t.Error("a lock file was created")
 	}
 }
 

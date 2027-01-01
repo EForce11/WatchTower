@@ -55,31 +55,33 @@ func TestMayHoldOnlyTempDir(t *testing.T) {
 		}
 	})
 
-	t.Run("failed start", func(t *testing.T) {
-		old := holderProgram
-		holderProgram = filepath.Join(t.TempDir(), "none")
-		t.Cleanup(func() { holderProgram = old })
-		dir := t.TempDir()
-		files := func() int {
-			t.Helper()
-			fds, err := os.ReadDir("/proc/self/fd")
-			if err != nil {
-				t.Fatal(err)
-			}
-			return len(fds)
+	t.Run("failed start", failedStartLeavesNothing)
+}
+
+func failedStartLeavesNothing(t *testing.T) {
+	old := holderProgram
+	holderProgram = filepath.Join(t.TempDir(), "none")
+	t.Cleanup(func() { holderProgram = old })
+	dir := t.TempDir()
+	files := func() int {
+		t.Helper()
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
 		}
-		goroutines, open := runtime.NumGoroutine(), files()
-		_, _, err := tryStart(t, kindDir, dir)
-		if errors.Is(err, errNoFUSE) {
-			testenv.Skip(t, err.Error())
+		return len(fds)
+	}
+	goroutines, open := runtime.NumGoroutine(), files()
+	_, _, err := tryStart(t, kindDir, dir)
+	if errors.Is(err, errNoFUSE) {
+		testenv.Skip(t, err.Error())
+	}
+	if err == nil {
+		t.Fatal("started without a program")
+	}
+	for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > goroutines || files() > open; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d goroutines, before %d; %d open files, before %d", runtime.NumGoroutine(), goroutines, files(), open)
 		}
-		if err == nil {
-			t.Fatal("started without a program")
-		}
-		for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > goroutines || files() > open; time.Sleep(time.Millisecond) {
-			if time.Now().After(end) {
-				t.Fatalf("%d goroutines, before %d; %d open files, before %d", runtime.NumGoroutine(), goroutines, files(), open)
-			}
-		}
-	})
+	}
 }
