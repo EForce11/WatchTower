@@ -124,6 +124,7 @@ func TestCapabilityChecksHang(t *testing.T) {
 		})
 	})
 	t.Run("doctor", func(t *testing.T) {
+		isolateDoctor(t)
 		within(t, 10*time.Second, func() {
 			if code, stdout, _ := runCmd(t, "doctor"); code != 2 || !strings.Contains(stdout, "no answer from the kernel") {
 				t.Errorf("code=%d stdout=%q", code, stdout)
@@ -136,6 +137,8 @@ func TestCapabilityChecksHang(t *testing.T) {
 func TestDoctorDaemonCheckHangs(t *testing.T) {
 	stubTimeout(t, &clearTimeout, 200*time.Millisecond)
 	stubProber(t, capability.Prober{NFT: pass, Flood: pass, Pidfd: pass, Isolation: pass, Procfs: pass, KillRights: pass})
+	isolateDoctor(t)
+	isolateDoctor(t)
 	hang, done := make(chan struct{}), make(chan struct{})
 	oldProc := readProc
 	t.Cleanup(func() {
