@@ -536,6 +536,8 @@ func resolvedServers(path string, src *Sources, f *file, read func(string) ([]ne
 		a.servers, a.trouble = read(path)
 		return a, nil
 	})
+	// Also if the look below proves the file absent: the time was spent waiting.
+	f.silent = errors.Is(err, bounded.ErrNoAnswer)
 	if err == nil {
 		err = a.trouble
 		f.known = true
@@ -545,7 +547,6 @@ func resolvedServers(path string, src *Sources, f *file, read func(string) ([]ne
 		err = nil
 		f.known = true
 	}
-	f.silent = errors.Is(err, bounded.ErrNoAnswer)
 	servers, usable := a.servers, err == nil
 	if !usable { // a server that is not in it may have been
 		servers = slices.DeleteFunc(slices.Clone(f.servers), func(a netip.Addr) bool {
