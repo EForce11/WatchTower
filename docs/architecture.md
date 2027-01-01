@@ -1,7 +1,7 @@
-# 🏛️ WatchTower XDR — System Design Document v3.4
+# 🏛️ WatchTower XDR — System Design Document v3.5
 
 **Project Status:** Pre-Alpha, Single-Maintainer, Active Development ⚠️ | Code: Pre-Release (`v0.5.0`, Phase 1.5 complete)
-**Last Updated:** 2026-12-25
+**Last Updated:** 2027-01-01
 **Architect & Developer:** Emir Furkan Ulu
 **Vision:** "Simple setup, bounded and reversible self-inflicted risk, explainable detection and response for everything you run at home and in the cloud, powered by deterministic rules — with AI as an optional, advisory analyst."
 
@@ -13,7 +13,20 @@ Previous revisions live in [`docs/archive/`](archive/).
 
 ## 🔍 Version History
 
-### v3.3 → v3.4 (Homelab, IoT and Small Cloud) ⭐ CURRENT
+### v3.4 → v3.5 (The Sensor) ⭐ CURRENT
+
+The trust model is unchanged. v3.5 fixes how `wt-sentry` reads a host, as designed for Phase 2 ([design](superpowers/specs/2027-01-01-phase2-sentry-design.md)).
+
+1. **journald first** (§3.3.1). Sentry runs one program, `journalctl`. Who wrote an entry, as journald records it, decides whether it counts. `auth.log` is a fallback that is marked as forgeable.
+2. **Container logs** (§3.3.1, §6.3). They come through Docker's journald log driver or a shared folder. Sentry is never in the `docker` group.
+3. **Container isolation** (§3.4.5). `ISOLATE_CONTAINER` is a new requirement for v0.8.0.
+4. **File integrity** (§3.3.2). pacman is added, a host without a package database reports `medium`, and a mismatch is checked again after a package installation.
+5. **IOC matching** (§3.3.4, §7) moves from Phase 2 to Phase 3.
+6. **Contracts** (§4.1). The classes `host_inventory` and `agent_health`, the `Container` entity, and `StreamEvents` in both directions.
+7. **Agent key** (§5.1). It is in Sentry's own directory, `/var/lib/watchtower-sentry/`.
+8. **Known limitations** (§9) of the sensor are listed.
+
+### v3.3 → v3.4 (Homelab, IoT and Small Cloud)
 
 The trust model of v3.3 is unchanged. v3.4 widens what WatchTower can protect and makes installation part of the design.
 
@@ -132,7 +145,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 1. **Pure Go, static binaries.** `CGO_ENABLED=0` for every shipped binary. (eBPF programs are compiled to BPF bytecode at build time with `bpf2go` and embedded; the loader is pure Go `cilium/ebpf`. This needs `clang` on the build machine only. Likewise, the Web Console is built with Node.js in CI/release and embedded as static files; no Node.js runs in production.)
 2. **Single data store.** PostgreSQL 14+ with TimescaleDB on Core. No Redis, no message brokers.
 3. **Bounded self-inflicted risk.** Every automated action is reversible and has a TTL, except `KILL_TEMP_MALWARE`, which Turret checks itself (§3.4.1). Self-preservation rules (§3.4.1) cannot be overridden by any command, signed or not. A single command removes every WatchTower firewall rule (`wt-turret panic-flush`).
-4. **No agent modifies system files.** Sentry is read-only. Turret writes only its own files: its state directory, and in `/run/watchtower` its socket and the `panic-flush` marker. The only other file it changes is a verified malware binary inside a temp directory, by `chmod 0600` (§3.4.1), done through an open file and never by path.
+4. **No agent modifies system files.** Sentry is read-only: it changes only files in its own directory, `/var/lib/watchtower-sentry`, and runs no program except `/usr/bin/journalctl` (§3.3.1). Turret writes only its own files: its state directory, and in `/run/watchtower` its socket and the `panic-flush` marker. The only other file it changes is a verified malware binary inside a temp directory, by `chmod 0600` (§3.4.1), done through an open file and never by path.
 5. **Deterministic authority.** Only the deterministic Policy Engine decides what may happen. The LLM (if enabled) explains and recommends from an allow-list; its "confidence" never gates an action.
 6. **Least privilege per process.** The component that parses attacker-controlled input (Sentry) has the least privilege. The component with privilege (Turret) has no network listener and parses only signed or locally-authenticated messages.
 
@@ -164,10 +177,10 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ PROTECTED HOST  (peripheral nervous system)                               │
 │                                                                           │
-│  ┌──────────────────────────────────────┐   user: watchtower (+adm)       │
-│  │ wt-sentry  (Sensory Nerves)          │   optional caps: CAP_BPF,       │
-│  │  • LogWatcher (auth, web, journald)  │                  CAP_PERFMON    │
-│  │  • Process telemetry (Tier A/B/C)    │                                 │
+│  ┌──────────────────────────────────────┐   user: watchtower              │
+│  │ wt-sentry  (Sensory Nerves)          │   groups: adm, systemd-journal  │
+│  │  • LogWatcher (journald, web, auth)  │   optional caps: CAP_BPF,       │
+│  │  • Process telemetry (Tier A/B/C)    │                  CAP_PERFMON    │
 │  │  • Read-only FIM + package verify    │                                 │
 │  │  • /proc metrics, IOC matcher        │                                 │
 │  │  • Local rules + sliding windows     │                                 │
@@ -222,7 +235,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 | Source → Destination | Transport | Authentication | Purpose |
 |---|---|---|---|
 | `wt-sentry` → `wt-turret` | Unix socket | File mode `0660` + `SO_PEERCRED` UID check | Forwarding opaque `SignedCommand` bytes (Sentry cannot originate actions) |
-| `wt-sentry` → `wt-core` | gRPC :50051 | mTLS (agent cert from CSR enrollment) | Event batches, heartbeat (incl. collector tier), `CommandStream`, IOC/rule bundle sync |
+| `wt-sentry` → `wt-core` | gRPC :50051 | mTLS (agent cert from CSR enrollment) | Event batches (`StreamEvents`, both directions: Core acknowledges while the stream is open), heartbeat (incl. collector tier and source states), `CommandStream`, IOC/rule bundle sync |
 | `wt-core` → `wt-frontal` | gRPC 127.0.0.1:50052 | Loopback + shared secret (mTLS optional) | `IncidentContext` → `Assessment` |
 | `wt-frontal` → LLM | HTTPS | API key | Schema-constrained inference |
 | `wt-core` → ntfy / webhook | HTTPS | Access token | Notifications with deep links |
@@ -313,8 +326,9 @@ New installations start in `audit`. After 7 days, WatchTower summarises what enf
 Policy rules, applied in order:
 1. **Immunity:** targets in the fleet whitelist, any self-preservation range, a trusted proxy (§3.3.7) or the dynamic protected set (§3.1.7) are rejected regardless of tier.
 2. **Tier gate:** an action is permitted only if its tier ≤ the incident's tier.
-3. **AI is advisory:** a Frontal recommendation is accepted only if it is in the permitted set for the current tier. It can never raise the tier.
-4. **Destructive actions** create a `pending_approvals` row and a notification. Core cannot sign them (§5.2). `KILL_TEMP_MALWARE` is not one of them.
+3. **Forgeable sources:** events with `attrs.source_trust=forgeable` (§3.3.1) never lead to an automated ban on their own.
+4. **AI is advisory:** a Frontal recommendation is accepted only if it is in the permitted set for the current tier. It can never raise the tier.
+5. **Destructive actions** create a `pending_approvals` row and a notification. Core cannot sign them (§5.2). `KILL_TEMP_MALWARE` is not one of them.
 
 #### 3.1.4 Fleet Immunity (`internal/core/fleet`)
 
@@ -329,13 +343,13 @@ The core XDR value proposition for small fleets:
 #### 3.1.5 Midbrain — CTI (`internal/core/midbrain`, after v1.0)
 
 - Polls abuse.ch Feodo Tracker, ThreatFox and MalwareBazaar (recent hashes) on a schedule; normalizes into `ioc_indicators`.
-- Builds a compact **IOC bundle** (SHA-256 set + IP/CIDR set + version) and **signs it with the Core Automation Key**. Sentry uses it for matching; Turret uses it to independently verify `KILL_TEMP_MALWARE` (§3.4.1).
+- Builds a compact **IOC bundle** (SHA-256 set + IP/CIDR set + version) and **signs it with the Core Automation Key**. Sentry uses it for matching (from Phase 3); Turret uses it to independently verify `KILL_TEMP_MALWARE` (§3.4.1).
 - **Until the feeds exist (after v1.0)**, the bundle contains only indicators the operator adds, so IOC matching and `KILL_TEMP_MALWARE` have little to work with in v1.
 - Expired indicators are pruned; each bundle has a monotonic version reported in heartbeats.
 
 #### 3.1.6 Agent Liveness
 
-Heartbeat every 30 s with agent version, rule/IOC bundle versions, collector tier and self-health. Missing heartbeats: `STALE` after 2 min, `DEAD` after 10 min → high-severity detection on that host. Stopping or killing Sentry is itself a signal.
+Heartbeat every 30 s with agent version, rule/IOC bundle versions, collector tier, the state of each source and self-health. Missing heartbeats: `STALE` after 2 min, `DEAD` after 10 min → high-severity detection on that host. Stopping or killing Sentry is itself a signal.
 
 #### 3.1.7 Not Banning Your Own Home
 
@@ -380,23 +394,66 @@ The set is applied by the policy engine, so a command signed with the Administra
 
 ### 3.3 `wt-sentry` (Sensory Nerves)
 
-**Privileges:** user `watchtower`, group `adm` (log reading). Never root. Optional ambient `CAP_BPF` + `CAP_PERFMON` for Tier A process telemetry, opt-in, documented as a privilege increase.
-**Resource target:** 64–128 MB RAM, ≤ 0.2 CPU at idle.
+**Privileges:** user `watchtower`, groups `adm` (log files) and `systemd-journal` (journal). Never root, never in the `docker` group, which would amount to root. It starts one program, `/usr/bin/journalctl` (§3.3.1), and changes no file outside `/var/lib/watchtower-sentry/`. Optional ambient `CAP_BPF` + `CAP_PERFMON` for Tier A process telemetry, opt-in, documented as a privilege increase.
+**Resource target:** at most 128 MB RAM for Sentry and `journalctl` together, ≤ 0.2 CPU on a quiet host.
 
-#### 3.3.1 LogWatcher (`internal/sentry/logwatcher`)
+#### 3.3.1 LogWatcher (`internal/sentry/source`, `internal/sentry/parse`)
 
-- Tails `/var/log/auth.log` / `/var/log/secure`, nginx/Apache access logs and (optionally) journald via its export format; handles rotation (`IN_MOVE_SELF`, `IN_CREATE`) and truncation.
-- Parses into WES events (`Authentication`, `HTTP Activity`) **before** rule evaluation, so rules match fields rather than raw lines.
-- Agent-side rules with Sigma correlation (`event_count` over a `timespan`) turn noisy single events into detections (e.g. 5 failed SSH logins in 60 s → `ssh_brute_force`). Detections go to Core; Sentry never triggers an action itself.
+**journald is the primary source.** Sentry runs `/usr/bin/journalctl` with the fixed arguments `--output=export --follow --no-pager --quiet` and a start position: the stored cursor, or `--lines=0` at the first start. It uses no shell and an empty environment except `LC_ALL=C`. The only argument that comes from data is the cursor, which is checked against a strict pattern first. If the program ends, Sentry starts it again at the last cursor with a growing delay (1 s to 60 s).
+
+**Who wrote an entry decides what it can mean.** journald sets the fields that start with `_` from kernel data, and a program cannot choose them.
+
+| Entry | Becomes |
+|---|---|
+| `_UID=0` and `_COMM` is `sshd`, `sshd-session`, `sshd-auth`, `login` or `systemd-logind` | `authentication` event |
+| `_EXE` is `/usr/bin/sudo`, `/usr/bin/su` or `/bin/su` (journald records these with the calling user) | `authentication` event with `source_trust=forgeable`, because a user can imitate the path in a namespace of their own. It has no source address, so it cannot lead to a ban |
+| Carries `CONTAINER_ID` (forwarded by the container runtime) | Never an event of the host |
+
+**Files.**
+- `auth.log` and `secure` are read only if journald is not available. Their events carry `attrs.source_trust=forgeable`, because any local user can write such a line. `doctor` warns, and Core must not ban on them alone.
+- Web server logs: the default paths of nginx, Apache and Caddy, plus paths from the configuration.
+- The tail follows rename, create and copy-truncate, stores inode and offset, and opens with `O_NOFOLLOW|O_NONBLOCK`. Only regular files are read. A line is at most 16 KiB; the rest is discarded and counted.
+
+**Container logs** reach Sentry in one of two ways, neither of which needs more rights:
+
+1. **journald log driver (recommended).** `"log-driver": "journald"` in `/etc/docker/daemon.json`, or per service in Compose. It applies to containers created afterwards. `docker logs` keeps working. Podman normally logs to journald already.
+2. **Shared folder**, for applications that write log files themselves, such as Nginx Proxy Manager. The operator names the path and the container in `sentry.yaml`.
+
+- The `CONTAINER_*` fields have no underscore, so any program can write them. They count only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`) or from `conmon` with `_UID=0`. From rootless Podman they are accepted with `source_trust=forgeable`.
+- The text of a container log belongs to the container. It can produce `http_activity` events, never `authentication` events of the host.
+- Parsers are chosen by the format of the lines, not by the name of the container.
+- Sentry never changes the Docker configuration.
+
+**Naming a container.** Every event from a container carries a `Container` entity:
+
+| Field | Source |
+|---|---|
+| `id` | `CONTAINER_ID_FULL` (64 characters) from journald, or the cgroup of the process (`docker-<id>.scope`, `docker/<id>`, `libpod-<id>.scope`) |
+| `name`, `image` | journald fields, or the configuration for a shared folder |
+| `main_process` | `comm` of the first process in the cgroup |
+
+Sentry remembers ID → name, so process, file and network findings get the name once the container has logged through journald. For a container that never did, the name stays empty and the ID identifies it.
+
+**Events and detections.** Lines are parsed into WES events (`authentication`, `http_activity`) **before** rule evaluation, so rules match fields rather than raw lines. Parsers are pure functions with a fuzz test each; the sshd parser reads the address from the **end** of the line, because the attacker chooses the user name. Agent-side rules with Sigma correlation (`event_count` over a `timespan`) turn noisy single events into detections (e.g. 5 failed SSH logins in 60 s → `ssh_brute_force`). Detections go to Core; Sentry never triggers an action itself.
 
 #### 3.3.2 Read-only FIM + Package Verification (`internal/sentry/fim`)
 
-- `fsnotify` watches on an explicit path list (`/etc/passwd`, `/etc/shadow` metadata, `/etc/sudoers*`, `/etc/ssh/`, `/etc/cron*`, `/usr/bin`, `/usr/sbin`, `/tmp`, `/var/tmp`, `/dev/shm`, systemd unit dirs). Symlinked paths (`/bin` → `/usr/bin` on usr-merged systems) are deduplicated after `EvalSymlinks`. No full-disk scanning.
+- `fsnotify` watches on an explicit path list (`/etc/passwd`, `/etc/shadow` metadata, `/etc/sudoers*`, `/etc/ssh/`, `/etc/cron*`, `/usr/bin`, `/usr/sbin`, `/tmp`, `/var/tmp`, `/dev/shm`, systemd unit dirs). Symlinked paths (`/bin` → `/usr/bin` on usr-merged systems) are deduplicated after `EvalSymlinks`. No full-disk scanning. Events for one file within 2 s are merged; SHA-256 is computed up to 64 MB. If the kernel loses events or the watch limit is reached, Sentry reports it and compares the watched directories again.
 - **Package verification** for changes under system directories:
-  - Debian/Ubuntu: compare against `/var/lib/dpkg/info/*.md5sums` (MD5 is used only as a consistency check, not as a security primitive).
-  - RHEL/Fedora: read file digests from the rpm database with a pure-Go reader (e.g. `knqyf263/go-rpmdb`).
-  - Matches the package manifest → `low` (`package_consistent_change`). Mismatch or not owned by any package → `high`/`critical`.
-- The package-manager lock state is recorded as **context only**; it never lowers severity.
+  - Debian/Ubuntu (dpkg): compare against `/var/lib/dpkg/info/*.md5sums` (MD5 is used only as a consistency check, not as a security primitive).
+  - RHEL/Fedora (rpm): read file digests from the rpm database with a pure-Go reader (e.g. `knqyf263/go-rpmdb`).
+  - Arch (pacman): read the recorded digests from the local package database.
+  - CI tests dpkg; rpm and pacman are tested with recorded databases.
+
+  | Result | Severity |
+  |---|---|
+  | Same as the package manifest | `low` (`package_consistent_change`) |
+  | Different from the manifest, binary or unit file | `high` |
+  | Owned by no package, in a system binary directory | `high` |
+  | Changed package configuration file under `/etc` | `medium` |
+  | No readable package database | `medium`, `package_status = UNKNOWN` |
+
+- While packages are being installed, files change before the manifest does. A mismatch is therefore checked again after the package lock is free, at most 10 minutes later. The event says that it waited; only the result of the check sets the severity. The lock alone never lowers it.
 - Sentry never moves, deletes, `chattr`s or rewrites any file.
 
 #### 3.3.3 Process Telemetry — Tiered Collectors (`internal/sentry/proc`)
@@ -409,12 +466,14 @@ The set is applied by the policy engine, so a command signed with the Administra
 
 Tier C arrives in Phase 2, Tier B in Phase 7 and Tier A after v1.0. The active tier is reported in every heartbeat and shown in the Web Console, so operators know their real visibility. Rules that need Tier A/B data declare it (`requires: process_exec`) and are reported as inactive on Tier C agents rather than silently never firing.
 
-#### 3.3.4 Metrics & IOC Matching (`internal/sentry/metrics`, `internal/sentry/ioc`)
+#### 3.3.4 Metrics, Inventory & IOC Matching (`internal/sentry/metrics`, `internal/sentry/inventory`, `internal/sentry/ioc`)
 
 - Parses `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `/proc/net/tcp{,6}` directly; never spawns `ps`/`netstat`.
-- Verifies the Core signature on IOC bundles before loading them.
-- SHA-256 of new executables in watched temp directories (size-capped, default 64 MB) is checked against the IOC set. Any match → `critical` detection to Core with the process entity. Core decides; a `KILL_TEMP_MALWARE` comes back as a signed command, and Turret re-verifies it. Sentry takes no local action.
-- Outbound connections to IOC IPs → `high` detection; with Tier A attribution the process entity is included.
+- **Host inventory:** distribution, kernel, init system, package manager, listening ports with their user, services (from the cgroup tree and the unit directories, without D-Bus), container runtime and running containers. A snapshot is sent at start and every 24 hours, and a change when a check every 5 minutes finds a difference.
+- **IOC matching (Phase 3**, because only Core can sign a bundle and Phase 3 delivers it):
+  - Verifies the Core signature on IOC bundles before loading them.
+  - SHA-256 of new executables in watched temp directories (size-capped, default 64 MB) is checked against the IOC set. Any match → `critical` detection to Core with the process entity. Core decides; a `KILL_TEMP_MALWARE` comes back as a signed command, and Turret re-verifies it. Sentry takes no local action.
+  - Outbound connections to IOC IPs → `high` detection; with Tier A attribution the process entity is included.
 
 #### 3.3.5 Amygdala — Decoys (after v1.0)
 
@@ -422,7 +481,7 @@ Canary files (fake `.env`, fake SSH private key, fake cloud credentials) watched
 
 #### 3.3.6 Event Spool (`internal/sentry/spool`)
 
-While Core is unreachable, Sentry writes events to a bounded spool on disk (default 256 MB) and sends them in order after reconnecting. When the spool is full, the oldest events of the lowest severity are dropped first. Sentry counts what it dropped and reports the gap (time range, class, count), so missing data is never mistaken for a quiet period. Events keep their original time, and Core does not start an automated response from events older than the incident window.
+While Core is unreachable, Sentry writes events to a bounded spool on disk (default 256 MB) and sends them in order after reconnecting. When the spool is full, the oldest events of the lowest severity are dropped first. Sentry counts what it dropped and reports the gap (time range, class, count), so missing data is never mistaken for a quiet period. The spool is synced to disk once a second. Events keep their original time, and Core does not start an automated response from events older than the incident window.
 
 #### 3.3.7 Services Behind a Proxy
 
@@ -639,9 +698,11 @@ The one automatic local response. It exists because waiting for Core during a fl
 - `KILL_TEMP_MALWARE` additionally sets the binary to `0600` (no execute) for forensics; it is not deleted. It does so only if the file has a single hard link and its path was still there just before the signal. Where `fs.protected_hardlinks` is off, users can link a system program into `/tmp`, and the mode belongs to the file, not to the link. In that case the process is killed, the mode stays, and the answer says why.
 - **`APPLIED` means that the process got `SIGKILL`**, after which it runs none of its code, whatever happens to the mode of the file. An attacker can make the `chmod` hang by keeping the inode of the file locked. Turret waits for it for at most 2 seconds, and then the answer says that the mode may still change: the `chmod` stays in the kernel and takes effect when the lock is released, or never if Turret ends before that and the kernel is Linux 6.16 or newer, where `SIGKILL` ends the wait. While 4 of them hang, no other is tried. Then, and when the `chmod` fails, the answer says that the mode was not changed. The answers are logged as well.
 
-#### 3.4.5 Host Isolation (`ISOLATE_HOST`)
+#### 3.4.5 Isolation (`ISOLATE_HOST`, `ISOLATE_CONTAINER`)
 
 Adds an `isolate` chain to the same table: drop all input/output except the self-preservation set, the tunnel interface (if used) and the Core endpoint. Isolation persists across Turret restarts (state file) until `RELEASE_HOST`, which also requires the admin key. Because isolation is the most outage-prone action, it is admin-signed only and has its own network-namespace CI test.
+
+**`ISOLATE_CONTAINER`** is a requirement for v0.8.0. Its target is the full container ID, because a name can be given to another container later. Turret resolves the ID itself and does not trust the name that Sentry reports. The reverse action, the time limit and which key may sign it are decided in the v0.8 design. Events carry the ID from v0.6.0 on (§3.3.1).
 
 ---
 
@@ -801,12 +862,14 @@ OCSF-inspired: class names and core field names follow OCSF where practical, wit
 
 | WES class | OCSF analogue (class_uid) | Produced by |
 |---|---|---|
-| `authentication` | Authentication (3002) | LogWatcher (sshd, sudo, su, PAM) |
-| `http_activity` | HTTP Activity (4002) | LogWatcher (nginx/Apache) |
+| `authentication` | Authentication (3002) | LogWatcher (sshd, sudo, su, login, systemd-logind) |
+| `http_activity` | HTTP Activity (4002) | LogWatcher (nginx, Apache, Caddy; hosts and containers) |
 | `process_activity` | Process Activity (1007) | Process collectors (Tier A/B/C) |
 | `network_activity` | Network Activity (4001) | Tier A connect events, `/proc/net/tcp` |
 | `file_activity` | File System Activity (1001) | FIM |
 | `metric_sample` | (WatchTower-specific) | Metrics collector |
+| `host_inventory` | (WatchTower-specific) | Host inventory (§3.3.4) |
+| `agent_health` | (WatchTower-specific) | Sentry: gaps and source errors |
 | `dns_activity` | DNS Activity (4003) | Pi-hole / AdGuard Home integration |
 | `device_inventory` | Device Inventory Info (5001) | Network sensor, DHCP logs, Home Assistant |
 | `detection_finding` | Detection Finding (2004) | Rule engines (agent and core) |
@@ -831,16 +894,19 @@ message Event {
   string   raw_excerpt = 14; // sanitized, ≤ 512 bytes, optional
   Endpoint via        = 15;  // trusted proxy the client came through (§3.3.7)
   Device   device     = 16;  // agentless device (§3.7): id, mac, vendor, name, addresses
+  Container     container = 17;  // id, name, image, main_process (§3.3.1)
+  HostInventory host      = 18;  // OS, listeners, services, containers; ≤ 1000 entries per list
+  Health        health    = 19;  // source, reason, time range, number and class of lost entries
 }
 ```
 
-`via`, `device` and the two device-related classes are added in Phase 2, before events are stored in volume, even though their producers arrive later. All additions are backward compatible.
+`via`, `device`, the two device-related classes (`dns_activity`, `device_inventory`), `host_inventory`, `agent_health`, `Container` and `package_status = UNKNOWN` are added in Phase 2, before events are stored in volume, even though some of their producers arrive later. The additions to messages are backward compatible. `StreamEvents` became bidirectional, so that Core can acknowledge while the stream is open; no release had used it. The heartbeat carries the state of each source.
 
 ### 4.2 Detection-as-Code
 
 - Rules live in `rules/` in the repository, one YAML file per rule, using the **Sigma** format (detection blocks) plus **Sigma correlation rules** (`event_count`, `value_count`, `temporal`) for thresholds and sequences.
 - WatchTower supports a documented subset of Sigma modifiers (`contains`, `startswith`, `endswith`, `re`, `cidr`, `all`). Unsupported features fail the rule at load time, never silently.
-- Field names in rules map to WES fields through a single mapping file (`rules/wes-mapping.yaml`).
+- Field names in rules map to WES fields through a single mapping file (`rules/wes-mapping.yaml`). `http.query` is the exception: it exists only inside Sentry, where rules match it in memory; it is not part of an event and is never sent.
 - Each rule carries WatchTower extensions under `custom`: `scope: agent | core`, `requires: [process_exec]`, optional `response: {action: BAN_TEMP, ttl: 900s}`. This is only a *recommendation* carried in the detection; Core's policy engine decides whether, and how, to act.
 - **Every rule ships with test events**: positive samples that must match and negative samples (the false-positive regression corpus) that must not. `make test-rules` runs them in CI.
 - Core distributes agent rule bundles signed with the Core Automation Key (after v1.0); in v1, agent rules are embedded in the Sentry binary.
@@ -1123,7 +1189,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO wt_grafana;
 | Enrollment CA | Core, `/etc/watchtower/pki/ca.key` (`0600 wt-core`) | Agent and admin client certificates | Attacker can enroll rogue agents (inject fake telemetry) |
 | Core Automation Key (Ed25519) | Core, `/etc/watchtower/pki/automation.key` | T1/T2 commands, IOC bundles, rule bundles | Attacker can issue bans (≤ 7 d) on any agent, lift temporary bans, and kill programs that run from `/tmp`, `/var/tmp` or `/dev/shm`, because this key also signs the IOC bundle that `KILL_TEMP_MALWARE` is checked against; **cannot** kill other processes, isolate hosts or ban permanently; self-preservation still applies |
 | Administrator Approval Key(s) | Admin workstation (`~/.config/watchtower/admin.key`, passphrase-encrypted) or a passkey (Web Console, Phase 5) | T3 commands, `RELEASE_HOST`, `UNBAN` of permanent bans | Full response authority — protect accordingly |
-| Agent key | Agent, `/etc/watchtower/agent.key` (`0600 watchtower`) | mTLS client auth | Impersonate that one agent |
+| Agent key | Agent, `/var/lib/watchtower-sentry/agent.key` (`0600 watchtower`). Sentry creates it, so it is not in `/etc/watchtower/`, where Sentry must not be able to write next to Turret's keys | mTLS client auth | Impersonate that one agent |
 
 Turret holds only public keys: `/etc/watchtower/automation.pub` and `/etc/watchtower/admin_keys.d/*.pub`, written by the installer (root-owned, `0644`). Whoever can change one can sign commands. So Turret does not start if a key, its directory or `admin_keys.d` does not belong to root or can be written by others (group included), and names the file and the command that corrects it. It checks the file that a symbolic link leads to, but not the directory of that file. Adding an admin key to a host is a root operation on that host, not something Core can push.
 
@@ -1260,8 +1326,10 @@ Setup and `doctor` (`wt-cli`, `wt-sentry`, `wt-turret`) test every connection an
 | Cloud and firewall | Timeout (likely a security group or firewall rule), connection refused (nothing is listening), blocked outbound traffic |
 | Tailscale | Not logged in, expired key, device waiting for approval, peer online but blocked by an ACL, HTTPS certificates not enabled |
 | WireGuard | No handshake (blocked UDP port, wrong endpoint or key), handshake but no traffic (`AllowedIPs`, routing), large packets lost (MTU), CGNAT |
-| Host | Unreadable log sources, missing capabilities (§3.4.6), wrong clock |
+| Host | Unreadable log sources, a fallback to the forgeable `auth.log`, containers whose log Sentry does not see, missing capabilities (§3.4.6), wrong clock |
 | Integrations | Invalid or over-privileged token, unreachable API |
+
+**Container logs.** `wt-sentry doctor` counts the running containers from the cgroup tree, says for how many it sees no log, and what to do: set the journald log driver (for the host or per Compose service, then recreate the containers) or name a shared log folder in `sentry.yaml` (§3.3.1).
 
 Every result is ✔ or ✖ with a reason and a next step. Exit codes: `0` ok, `1` degraded, `2` cannot run.
 
@@ -1322,9 +1390,9 @@ Ordering principle: **ship something usable on a single server first** (v0.7.0, 
 | **0** | v0.3.0 | Contracts | `pkg/synapse` (`event.proto`, `command.proto`, `agent.proto`, `ipc.proto`), `deployments/sql/` migrations with roles, `rules/` layout + `wes-mapping.yaml`, Makefile targets | `buf lint` / `buf generate` run cleanly; `CGO_ENABLED=0 go build ./...`; migrations apply on a fresh TimescaleDB in CI |
 | **1** | v0.4.0 ✅ | `wt-turret` safety first | Safety layer, origin table, reflex budget (removed in 1.5), signature + replay verification, nftables table, `panic-flush`, verified kill | `go test -race ./internal/turret/...` 100% pass, including netns tests: self-ban refusal, path traversal refusal, forged/replayed/expired command refusal, `panic-flush` restores connectivity |
 | **1.5** | v0.5.0 ✅ | Core decides, Flood Guard | Reflex path removed (proto, engine, safety, config); Flood Guard meters + offenders sets with `off`/`audit`/`enforce` (default `audit`); per-source `RATE_LIMIT`; `forward` chain for container traffic; capability checks, degraded modes and `wt-turret doctor`; offender events (log + bounded JSONL) | netns: a SYN/packet/connection flood from one peer is recorded but not dropped in `audit`, dropped in `enforce` while a second peer and protected addresses are unaffected; entries expire after `block_for`; per-source `RATE_LIMIT` throttles one peer without the other; a ban blocks a peer reaching a forwarded (DNAT) service; `doctor` reports observe-only when nf_tables is unavailable |
-| **2** | v0.6.0 | `wt-sentry` | LogWatcher → WES with `journald` as a first-class source, trusted proxies (§3.3.7), Sigma subset engine + correlation, FIM + package verification, host inventory, `/proc` metrics, Tier C process collector, event spool, enrollment client, `wt-sentry doctor` (sensor only: no local actions). Contract additions for devices, DNS and `via` (§4.1) | Rule regression corpus (WordPress `.php`, `;` query strings, single SSH typo) passes; FIM ignores package-consistent upgrades in a Debian container test; a forged `X-Forwarded-For` from an untrusted peer is ignored; the spool survives a restart, respects its limit and reports dropped events |
-| **3** | v0.7.0 | `wt-core` + installation: **first usable release** | CSR enrollment, ingest, core rules, entity correlator, scoring/tiers, **Fleet Immunity**, Policy Engine with per-group enforcement, dynamic protected set (§3.1.7), Automation Key signing, audit chain, notifications (ntfy, webhook), Docker Compose stack, signed `.deb` packages, systemd units, a minimal `wt-cli` (setup, `token-create`, `doctor`, enforcement, lists), `deployments/demo/` with attack simulator (§3.6.4) | E2E on the demo stack (3 agents): brute force on agent 1 → fleet ban on agents 2–3 within 10 s, and nothing on an agent in `audit`; whitelisted IP, trusted proxy and home address never banned; Core cannot produce a valid T3 command; fresh install to first detection < 15 min on a supported platform; the stack runs within 4 GB RAM on arm64 |
-| **4** | v0.8.0 | `wt-cli`, approvals, remote access, backup | Full Connect API and CLI, admin keys, approvals, audit anchoring, `tunnel setup` (Tailscale, WireGuard), connection diagnosis (§6.3), backup and restore, automation key replacement | Approval E2E: `KILL_PROCESS` executes only with admin signature; tampered payload refused; restore on a clean machine reconnects the agents and verifies the audit chain; `doctor` names each injected fault (blocked UDP, wrong `AllowedIPs`, closed port) |
+| **2** | v0.6.0 | `wt-sentry` | LogWatcher → WES with journald as the primary source, container logs (journald driver or shared folder), trusted proxies (§3.3.7), Sigma subset engine + correlation, FIM + package verification, host inventory, `/proc` metrics, Tier C process collector, event spool, enrollment client, `wt-sentry doctor` (sensor only: no local actions, no IOC matching). Contract additions of §4.1 | A forged `logger` line gives no event; rule regression corpus (WordPress `.php`, `;` query strings, single SSH typo) passes; FIM ignores package-consistent upgrades in a Debian container test; a forged `X-Forwarded-For` from an untrusted peer is ignored; the spool survives a restart, respects its limit and reports dropped events |
+| **3** | v0.7.0 | `wt-core` + installation: **first usable release** | CSR enrollment, ingest, core rules, entity correlator, scoring/tiers, **Fleet Immunity**, Policy Engine with per-group enforcement, dynamic protected set (§3.1.7), Automation Key signing, IOC bundle delivery and matching in Sentry (§3.3.4), audit chain, notifications (ntfy, webhook), Docker Compose stack, signed `.deb` packages, systemd units, a minimal `wt-cli` (setup, `token-create`, `doctor`, enforcement, lists), `deployments/demo/` with attack simulator (§3.6.4) | E2E on the demo stack (3 agents): brute force on agent 1 → fleet ban on agents 2–3 within 10 s, and nothing on an agent in `audit`; whitelisted IP, trusted proxy and home address never banned; Core cannot produce a valid T3 command; fresh install to first detection < 15 min on a supported platform; the stack runs within 4 GB RAM on arm64 |
+| **4** | v0.8.0 | `wt-cli`, approvals, remote access, backup | Full Connect API and CLI, admin keys, approvals, audit anchoring, `tunnel setup` (Tailscale, WireGuard), connection diagnosis (§6.3), backup and restore, automation key replacement, `ISOLATE_CONTAINER` (§3.4.5: target is the full container ID, Turret resolves it itself; signing and time limit are decided in the v0.8 design) | Approval E2E: `KILL_PROCESS` executes only with admin signature; tampered payload refused; restore on a clean machine reconnects the agents and verifies the audit chain; `doctor` names each injected fault (blocked UDP, wrong `AllowedIPs`, closed port) |
 | **5** | v0.9.0 | **Web Console** (Visual Cortex) | Svelte SPA embedded in `wt-core`: Overview, Incidents, Fleet with "Add host", Response with the audit-mode summary, Approvals, Detections, Audit; certificate modes of §3.6.3; passkey and password + TOTP login; passkey approvals (WebAuthn verification in Turret); live feed; `make ui`, `make demo` | Playwright E2E on the demo stack with a virtual authenticator: login, approve a `KILL_PROCESS`, reject a tampered payload; without a trusted certificate the console cannot approve; XSS corpus (`<script>`, `javascript:` URLs, ANSI codes in log lines) renders as inert text; zero CSP violations; README screenshots and demo GIF regenerated from the demo stack |
 | **6** | v0.10.0 | **Agentless devices** (§3.7) | Network sensor role, device inventory and Devices screen, Pi-hole and AdGuard Home integration, router syslog, Home Assistant integration, device response, DNS privacy controls | Demo stack with a simulated device: a new device is reported; the DNS block is applied, expires and is removed; the fallback to host bans works when the DNS API fails; protected targets are refused; the sensor sends nothing outside the approved subnet; an administrator HA token is refused |
 | **7** | v0.11.0 | Process telemetry depth | Tier B collector (auditd) | Short-lived process (`sh -c 'curl …'`) detected on Tier B; tier reported in heartbeat |
@@ -1341,9 +1409,9 @@ The current repository (`v0.2.0`, ~2.3k lines of Go) is small enough to restruct
 |---|---|---|
 | `pkg/protocol/agent.proto` (+ generated) | Replace | `proto/watchtower/synapse/v1/*.proto` → `pkg/synapse/v1` (new WES and command contracts) |
 | `internal/config` | Keep, extend | `internal/config` (per-binary sections) |
-| `internal/sentry/logwatcher.go` (+ tests) | Keep, refactor | `internal/sentry/logwatcher` — output WES events instead of matched lines |
-| `internal/sentry/patterns.go` (+ tests) | Convert | `rules/*.yml` (Sigma); existing test cases become rule samples |
-| `internal/sentry/metrics.go` (+ tests) | Keep | `internal/sentry/metrics` |
+| `internal/sentry/logwatcher.go` (+ tests) | Rewrite | `internal/sentry/source` and `internal/sentry/parse`: WES events instead of matched lines |
+| `internal/sentry/patterns.go` (+ tests) | Replace | `rules/*.yml` (Sigma); useful test cases become rule samples |
+| `internal/sentry/metrics.go` (+ tests) | Rewrite, without `gopsutil` | `internal/sentry/metrics` |
 | `cmd/wt-interceptor` | Delete | — (WAF dropped from scope) |
 | `cmd/wt-core`, `cmd/wt-sentry`, `cmd/wt-cli` | Keep | same |
 | — | Add | `cmd/wt-turret`, `cmd/wt-frontal` (Phase 9) |
@@ -1367,6 +1435,11 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - Compromise of Core: bounded to reversible network actions, misleading dashboards, and killing programs that run from a temp directory. For the last one it signs both the command and the IOC bundle with the hash, so the check of the hash does not stop it; the check of the path does, and protected programs stay protected. All other destructive actions need the admin signature.
 
 **Out of scope / known limitations:**
+- **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
+- **`sudo` and `su` entries can be forged** by a user with a namespace of their own. They are marked `forgeable` and carry no address. The same mark applies to container fields from rootless Podman.
+- **Containers without a journald log driver have no name** unless the configuration names them for a shared folder: other events about them carry only the ID, and Sentry sees their logs only through such a folder (§3.3.1).
+- **Containers share one journald rate limit** (that of `docker.service`, by default 10,000 entries in 30 s). A noisy container can push out entries of others. journald reports it, and Sentry reports the gap.
+- **The spool can lose up to one second** at a power failure, because it is synced once a second (§3.3.6).
 - **Root on a protected host** can stop Sentry and Turret, edit their config and remove the nftables table for good. WatchTower turns this into a signal (heartbeat loss, FIM on `/etc/watchtower`, `DEAD` agent alert) but cannot prevent it.
 - **Clock jumps:** a backward wall-clock jump past a command's `expires_at` can revive already-pruned replay ids, so an old signed command could be accepted again if it is still within its (clock-relative) validity window.
 - **Clock set back while Turret is stopped:** the kernel still counts down the old timeouts and can end a ban early. The next start puts it back from `bans.json`. While Turret runs this does not happen, unless rewriting the set fails (§3.4.2).
