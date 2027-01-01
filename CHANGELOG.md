@@ -17,7 +17,7 @@ Phase 1.5 (Core-only decisions and the kernel Flood Guard).
 
 **Upgrading:** `wt-turret serve` no longer starts if others than root can write to a public key, to its directory or to `admin_keys.d`. A file with mode `0664`, which a `umask` of `002` gives, is enough for that. A firewall table that is there goes on enforcing. The error names the file; make sure that the key is yours, then correct it: `chown root` and `chmod go-w`, for example `sudo chmod go-w /etc/watchtower/automation.pub`.
 
-**Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know.
+**Downgrading to v0.4.0:** remove the `flood_guard` block from `turret.yaml` first, because v0.4.0 does not start with a key it does not know. It does not start with `wireguard_cidr: ""` either: remove that line or enter a range. Without the line, v0.4.0 uses `10.8.0.0/24`.
 
 ### Added
 - Flood Guard: kernel meters per source address for new TCP connections, packets outside established connections, and concurrent connections. Modes are `off`, `audit` (default: offenders are recorded, nothing is dropped) and `enforce` (offenders are dropped until `block_for` after the flood ends). Protected addresses are never metered. The connection meter does not count a source while it is listed, and it counts at most 250 new connections per second over all sources, so neither one source with very many connections nor many sources together can keep a CPU core busy. During a flood of new connections it can therefore miss sources; the other two meters are not affected

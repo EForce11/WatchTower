@@ -233,7 +233,7 @@ sudo jq -r 'select(.kind == "offender_started") | "\(.source) \(.meter)"' \
   /var/lib/watchtower/turret/flood-events.jsonl | sort | uniq -c | sort -rn
 ```
 
-Without `jq`, `sudo grep offender_started /var/lib/watchtower/turret/flood-events.jsonl` shows the same events, one JSON object per line. Older events are in `flood-events.jsonl.1`. Look for addresses you know: a reverse proxy, a monitoring or backup host, or an address shared by many users. Containers appear only if they flood the host itself or a published port: the connections they open to other machines are not metered. Add trusted addresses to `whitelist_file` (Turret then never bans them either), or raise the thresholds under `flood_guard`. Then change `mode` in the existing `flood_guard` block (a second block keeps the config from loading) and restart Turret. Bans survive the restart:
+Without `jq`, `sudo grep offender_started /var/lib/watchtower/turret/flood-events.jsonl` shows the same events, one JSON object per line. Older events are in `flood-events.jsonl.1`. Each file holds 10 MiB, so after a flood from very many addresses the oldest events are gone. Look for addresses you know: a reverse proxy, a monitoring or backup host, or an address shared by many users. Containers appear only if they flood the host itself or a published port: the connections they open to other machines are not metered. Add trusted addresses to `whitelist_file` (Turret then never bans them either), or raise the thresholds under `flood_guard`. Then change `mode` in the existing `flood_guard` block (a second block keeps the config from loading) and restart Turret. Bans survive the restart:
 
 ```yaml
 flood_guard:
