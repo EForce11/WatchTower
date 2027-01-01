@@ -58,7 +58,10 @@ journalctl does not say when something is missing, so Sentry checks it:
 
 - `auth.log` and `secure` are read only if journald is not available. Their events carry `attrs.source_trust=forgeable`, `doctor` warns about it, and Core must not ban on them alone (input for v0.7).
 - Web server logs: autodetected default paths of nginx, Apache and Caddy, plus paths from the configuration (for example the log folder of Nginx Proxy Manager).
-- The tail follows a file across rename, create and copy-truncate, stores inode and offset, and opens with `O_NOFOLLOW|O_NONBLOCK`; only regular files are read.
+- The tail follows a file across rename, create and copy-truncate, stores inode, offset and a short hash of the bytes before it, and opens with `O_NOFOLLOW|O_NONBLOCK`; only regular files are read. In the path of a container log no part may be a symbolic link.
+- After a rename, the old file is still read until the next rotation, for 1 hour at most. Uncompressed rotated files in between are read too; a compressed one that was not read is a gap.
+- More than 1 GiB behind the end of a file is skipped, and a rotated file that is not finished after 10 minutes is given up; both are gaps.
+- Not seen: lines written to a file after it was given up; a rotated file that was removed or renamed away from the name of the log before it was read; a file refilled so that the bytes before the offset are the same.
 - A line is at most 16 KiB. The rest is discarded up to the next newline and counted.
 
 ### 3.3 Container logs

@@ -426,7 +426,8 @@ journalctl does not say when something is missing, so Sentry checks it:
 **Files.**
 - `auth.log` and `secure` are read only if journald is not available. Their events carry `attrs.source_trust=forgeable`, because any local user can write such a line. `doctor` warns, and Core must not ban on them alone.
 - Web server logs: the default paths of nginx, Apache and Caddy, plus paths from the configuration.
-- The tail follows rename, create and copy-truncate, stores inode and offset, and opens with `O_NOFOLLOW|O_NONBLOCK`. Only regular files are read. A line is at most 16 KiB; the rest is discarded and counted.
+- The tail follows rename, create and copy-truncate, stores inode, offset and a short hash of the bytes before it, and opens with `O_NOFOLLOW|O_NONBLOCK`. Only regular files are read. A line is at most 16 KiB; the rest is discarded and counted. In the path of a container log no part may be a symbolic link.
+- After a rename, the old file is still read until the next rotation, for 1 hour at most. Uncompressed rotated files in between are read too; a compressed one that was not read is a gap. More than 1 GiB behind the end of a file is skipped, and a rotated file that is not finished after 10 minutes is given up; both are gaps.
 
 **Container logs** reach Sentry in one of two ways, neither of which needs more rights:
 
@@ -1450,6 +1451,7 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 
 **Out of scope / known limitations:**
 - **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
+- **Losses in log files that Sentry cannot see:** lines written to a rotated file after it was given up (§3.3.1); a rotated file that was removed or renamed away from the name of the log before it was read; a file refilled so that the bytes before the saved offset are the same. A file in the log directory whose name begins with that of the log and that is newer is taken for a rotated one.
 - **`sudo` and `su` entries can be forged** by a user with a namespace of their own. They are marked `forgeable` and carry no address. The same mark applies to container fields from rootless Podman.
 - **Containers without a journald log driver have no name** unless the configuration names them for a shared folder: other events about them carry only the ID, and Sentry sees their logs only through such a folder (§3.3.1).
 - **Events from a shared log folder may name a container without its ID.** They cannot be used as a target of `ISOLATE_CONTAINER` directly; the way from the name to an ID is decided in the v0.8 design (§3.4.5).
