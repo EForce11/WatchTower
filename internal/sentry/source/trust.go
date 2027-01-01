@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -134,40 +135,55 @@ var (
 	containerPart = regexp.MustCompile(`^(docker-.*\.scope|docker|libpod.*|(crio|cri-containerd)-.*|kubepods.*|lxc.*|machine-.*|machine\.slice)$`)
 	conmonScope   = regexp.MustCompile(`^libpod-conmon-([0-9a-f]{64})\.scope$`)
 	userManager   = regexp.MustCompile(`^user@\d+\.service$`)
+	innerSystem   = regexp.MustCompile(`^payload$|\.(service|scope|slice)$`)
 	sessionScope  = regexp.MustCompile(`^session-[^/]+\.scope$`)
 )
 
 // writerOf reads the cgroup path of a process (_SYSTEMD_CGROUP). Everything
 // below the cgroup of a container belongs to the container, whatever it is
-// called.
+// called. An ID is taken only from outside user@N.service: below it the cgroups
+// belong to the user, who can give them any name.
 func writerOf(cgroup string) writer {
 	if !strings.HasPrefix(cgroup, "/") {
 		return writer{}
 	}
 	parts := strings.Split(cgroup[1:], "/")
+	ofUser := slices.ContainsFunc(parts, userManager.MatchString)
 	// Podman puts conmon next to the container, below the same slice.
 	if m := conmonScope.FindStringSubmatch(parts[len(parts)-1]); m != nil && conmonParents(parts[:len(parts)-1]) {
+		if ofUser {
+			return writer{kind: inConmon}
+		}
 		return writer{kind: inConmon, id: m[1]}
 	}
 	if anyContainer(parts) {
-		if m := anyID.FindStringSubmatch(cgroup); m != nil {
+		if m := anyID.FindStringSubmatch(cgroup); m != nil && !ofUser {
 			return writer{kind: inContainer, id: m[1]}
 		}
 		return writer{kind: inContainer}
 	}
+	return writer{kind: hostKind(parts)}
+}
+
+// hostKind returns the kind of a path that belongs to no container.
+func hostKind(parts []string) writerKind {
 	i := 0
 	for i < len(parts)-1 && strings.HasSuffix(parts[i], ".slice") {
 		i++
 	}
-	switch first := parts[i]; {
-	case cgroup == "/init.scope":
-		return writer{kind: inInit}
-	case parts[0] == "system.slice" && strings.HasSuffix(first, ".service"):
-		return writer{kind: inService}
-	case parts[0] == "user.slice" && sessionScope.MatchString(first):
-		return writer{kind: inSession}
+	// A service can contain a system of its own, as systemd-nspawn does.
+	if slices.ContainsFunc(parts[i+1:], innerSystem.MatchString) {
+		return elsewhere
 	}
-	return writer{}
+	switch first := parts[i]; {
+	case first == "init.scope" && len(parts) == 1:
+		return inInit
+	case parts[0] == "system.slice" && strings.HasSuffix(first, ".service"):
+		return inService
+	case parts[0] == "user.slice" && sessionScope.MatchString(first):
+		return inSession
+	}
+	return elsewhere
 }
 
 // conmonParents reports whether a scope of conmon can be there: below slices,
