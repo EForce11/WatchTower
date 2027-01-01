@@ -61,6 +61,7 @@ func gw(last ...int) (out []string) {
 func TestAddressesMissingInOneList(t *testing.T) {
 	f := newFixture(t)
 	f.logTo()
+	advance := f.clock()
 
 	// At the start nothing is known, so it reads until there is nothing new.
 	f.reads(gw(1), gw(2), gw(1, 3), gw(2), gw(9))
@@ -80,11 +81,14 @@ func TestAddressesMissingInOneList(t *testing.T) {
 	f.reads(gw(1), gw(1, 2))
 	f.next(t, readTimeout)
 	f.next(t, readTimeout)
+	advance(Hold)
 	p = f.next(t, readTimeout)
 	both(t, p, true, 1, 2)
 	both(t, p, false, 3, 4, 5)
 
-	// Missing in one refresh is not enough. No answer does not count.
+	// Missing in one refresh is not enough, however long that is ago. No answer does
+	// not count.
+	advance(Hold)
 	f.reads(gw(1))
 	both(t, f.next(t, readTimeout), true, 1, 2)
 	f.reads(nil)
@@ -95,6 +99,7 @@ func TestAddressesMissingInOneList(t *testing.T) {
 	both(t, f.next(t, readTimeout), true, 1, 2)
 	f.reads(gw(1))
 	both(t, f.next(t, readTimeout), true, 1, 2) // it was there in between
+	advance(Hold)
 	p = f.next(t, readTimeout)
 	both(t, p, true, 1)
 	both(t, p, false, 2)
@@ -103,6 +108,7 @@ func TestAddressesMissingInOneList(t *testing.T) {
 func TestKeptGatewaysDoNotCount(t *testing.T) {
 	f := newFixture(t)
 	f.logTo()
+	advance := f.clock()
 	some := func(net int) (out []string) {
 		for i := range maxGateways {
 			out = append(out, fmt.Sprintf("198.18.%d.%d", net, i))
@@ -122,6 +128,7 @@ func TestKeptGatewaysDoNotCount(t *testing.T) {
 	// Too many: the ones known for longest come first, also if they were missing.
 	f.reads(append(some(3), append(some(2), stable)...))
 	for range 3 {
+		advance(Hold)
 		p = f.next(t, readTimeout)
 		if !slices.Contains(p.Missing(), fromRoutes) {
 			t.Fatalf("missing = %q", p.Missing())

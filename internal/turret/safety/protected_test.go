@@ -210,6 +210,7 @@ func TestDiscoverResolversBehindSystemdResolved(t *testing.T) {
 		}
 	}
 
+	began := time.Now()
 	protects(discover(), false, upstream...) // the file does not exist
 	if logs.Len() != 0 {
 		t.Fatalf("a missing file was logged: %s", logs.String())
@@ -238,8 +239,11 @@ func TestDiscoverResolversBehindSystemdResolved(t *testing.T) {
 		t.Fatalf("log = %s", logs.String())
 	}
 
-	// A good file replaces everything before it.
+	// A good file replaces everything before it, after a while.
 	f.src.ResolvedConf = write(t, f.dir, "resolved.conf", "nameserver 8.8.8.8\n")
+	f.src.Now = func() time.Time { return began }
+	protects(discover(), true, append(upstream, "1.1.1.1/32", "8.8.8.8/32")...)
+	f.src.Now = func() time.Time { return began.Add(Hold) }
 	p := discover()
 	protects(p, true, "8.8.8.8/32")
 	protects(p, false, append(upstream, "1.1.1.1/32")...)
@@ -406,6 +410,7 @@ func TestDamagedFileKeepsKnownResolvers(t *testing.T) {
 func TestZeroedResolverFiles(t *testing.T) {
 	f := newFixture(t)
 	f.logTo()
+	advance := f.clock()
 	zeros := strings.Repeat("\x00", 64)
 	resolved := filepath.Join(f.dir, "resolved.conf")
 	f.src.ResolvedConf = resolved
@@ -419,6 +424,8 @@ func TestZeroedResolverFiles(t *testing.T) {
 	}
 	write(t, f.dir, "resolv.conf", "")
 	write(t, f.dir, "resolved.conf", "search example.org\n")
+	f.next(t, readTimeout)
+	advance(Hold)
 	expect(t, f.next(t, readTimeout), false, "9.9.9.9", "9.9.9.10")
 }
 
@@ -427,6 +434,7 @@ func TestDamagedFileAfterStart(t *testing.T) {
 		t.Run(which, func(t *testing.T) {
 			f := newFixture(t)
 			logs := f.logTo()
+			advance := f.clock()
 			f.next(t, readTimeout)
 
 			// Network and the other file change while this file is damaged.
@@ -482,6 +490,8 @@ func TestDamagedFileAfterStart(t *testing.T) {
 				f.src.ResolvConf = savedPath
 				write(t, f.dir, "resolv.conf", "nameserver "+newOwn+"\n")
 			}
+			f.next(t, readTimeout)
+			advance(Hold) // for a resolver
 			for range 2 {
 				p := f.next(t, readTimeout)
 				if len(p.Missing()) != 0 {
@@ -770,6 +780,7 @@ func TestLinkedResolvConf(t *testing.T) {
 func TestStubWithRealServers(t *testing.T) {
 	f := newFixture(t)
 	logs := f.logTo()
+	advance := f.clock()
 	dir := filepath.Join(f.dir, "resolve")
 	f.src.ResolvConf = filepath.Join(f.dir, "etc-resolv.conf")
 	f.src.ResolvedConf = filepath.Join(dir, "resolv.conf")
@@ -794,6 +805,8 @@ func TestStubWithRealServers(t *testing.T) {
 	next(1, true) // keeps what it said last
 	next(1, true)
 	write(t, dir, "stub-resolv.conf", "nameserver 127.0.0.53\n")
+	next(1, true)
+	advance(Hold)
 	next(1, false)
 
 	// Without the stub listener it is a link to the other file, which is no trouble.
@@ -812,11 +825,13 @@ func TestStubWithRealServers(t *testing.T) {
 	p := f.next(t, 5*time.Second)
 	expect(t, p, false, "203.0.113.77")
 
-	// A file of its own again: nothing of the old one stays.
+	// A file of its own again: nothing of the old one stays for long.
 	write(t, dir, "resolv.conf", "")
 	if err := errors.Join(os.Remove(f.src.ResolvConf), os.WriteFile(f.src.ResolvConf, []byte("nameserver 8.8.8.8\n"), 0o600)); err != nil {
 		t.Fatal(err)
 	}
+	f.next(t, 5*time.Second)
+	advance(Hold)
 	p = f.next(t, 5*time.Second)
 	expect(t, p, true, "8.8.8.8")
 	expect(t, p, false, "203.0.113.9")

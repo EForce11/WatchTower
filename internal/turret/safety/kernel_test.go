@@ -69,9 +69,9 @@ func TestKernelDoesNotAnswer(t *testing.T) {
 	expect(t, p, true, "9.9.9.9", "203.0.113.50")
 	write(t, f.dir, "whitelist.txt", "203.0.113.60\n")
 	write(t, f.dir, "resolv.conf", "nameserver 8.8.8.8\n")
-	p = f.next(t, readTimeout/2) // no new call while one hangs
-	expect(t, p, true, "203.0.113.60", "8.8.8.8")
-	expect(t, p, false, "203.0.113.50", "9.9.9.9")
+	p = f.next(t, readTimeout/2)                             // no new call while one hangs
+	expect(t, p, true, "203.0.113.60", "8.8.8.8", "9.9.9.9") // the last one is held
+	expect(t, p, false, "203.0.113.50")
 	if n := strings.Count(logs.String(), "level=ERROR"); n != 2 {
 		t.Fatalf("logged %d times, want once for each:\n%s", n, logs.String())
 	}
@@ -175,6 +175,7 @@ func TestTroubleLogsNewReason(t *testing.T) {
 func TestManyGateways(t *testing.T) {
 	f := newFixture(t)
 	logs := f.logTo()
+	advance := f.clock()
 	var list []netip.Addr
 	f.src.Gateways = func() ([]netip.Addr, error) { return slices.Clone(list), nil }
 	add := func(n int, format string) {
@@ -193,7 +194,8 @@ func TestManyGateways(t *testing.T) {
 	list = nil
 	add(maxGateways, "198.18.%d.%d")
 	list = append(list, known) // the last one, and .98 is gone
-	f.next(t, readTimeout)     // which counts only the second time
+	f.next(t, readTimeout)     // which counts only the second time, and after a while
+	advance(Hold)
 	for range 3 {
 		p := f.next(t, readTimeout)
 		if !slices.Equal(p.Missing(), []string{fromRoutes}) {

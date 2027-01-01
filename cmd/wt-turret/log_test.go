@@ -98,6 +98,14 @@ func TestLogChild(t *testing.T) {
 			go func() { panic("boom") }()
 			select {}
 		}
+	case "listener": // the entry is still in the queue then
+		watchNetwork = func(_ context.Context, log *slog.Logger, _ chan<- struct{}) {
+			for range 1000 {
+				log.Error("listener")
+			}
+			log.Error("the last entry")
+			panic("boom")
+		}
 	case "config":
 		cfgPath = "/nonexistent/boom.yaml"
 	case "failure":
@@ -120,7 +128,7 @@ func readFile(t *testing.T, path string) []byte {
 // Whatever ends serve, the reason gets out if somebody reads it, and the exit code
 // is the same if nobody does.
 func TestLastWords(t *testing.T) {
-	for how, code := range map[string]int{"panic": 2, "crash": 2, "config": 2, "failure": 1} {
+	for how, code := range map[string]int{"panic": 2, "crash": 2, "listener": 2, "config": 2, "failure": 1} {
 		t.Run(how, func(t *testing.T) {
 			start := func(stderr *os.File) *exec.Cmd {
 				cmd := exec.Command("/proc/self/exe", "-test.run=^TestLogChild$")
@@ -157,6 +165,9 @@ func TestLastWords(t *testing.T) {
 			ends(cmd)
 			if !strings.Contains(log.String(), "boom") {
 				t.Fatalf("log = %q", log.String())
+			}
+			if how == "listener" && !strings.Contains(log.String(), "the last entry") {
+				t.Fatal("the last entry is lost")
 			}
 
 			_, full := fullPipe(t)
