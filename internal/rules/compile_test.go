@@ -265,18 +265,18 @@ func TestFieldsOf(t *testing.T) {
 		Process:   &synapsev1.Process{Exe: "/bin/x", Cmdline: "x -y"},
 		File:      &synapsev1.File{Path: "/etc/passwd"},
 		Http:      &synapsev1.Http{Method: "GET", Path: "/sent", Status: 404, UserAgent: "curl"},
-		Auth:      &synapsev1.Auth{Outcome: synapsev1.AuthOutcome_AUTH_OUTCOME_FAILURE, Service: "sshd"},
+		Auth:      &synapsev1.Auth{Outcome: synapsev1.AuthOutcome_AUTH_OUTCOME_FAILURE, Service: "sshd", Method: "none"},
 		Container: &synapsev1.Container{Id: "4f2a", Name: "web", Image: "nginx"},
-		Attrs:     map[string]string{"source_trust": "container", "empty": ""},
+		Attrs:     map[string]string{"source_trust": "container", "attempts": "3", "empty": ""},
 	}
 	got := FieldsOf(ev, "/whole", "a=b")
 	want := Fields{
 		"class": "http_activity", "src.ip": "203.0.113.7", "via.ip": "192.0.2.1", "user.name": "alice",
 		"process.exe": "/bin/x", "process.cmdline": "x -y", "file.path": "/etc/passwd",
 		"http.method": "GET", "http.path": "/whole", "http.query": "a=b", "http.status": "404",
-		"http.user_agent": "curl", "auth.outcome": "failure", "auth.service": "sshd",
+		"http.user_agent": "curl", "auth.outcome": "failure", "auth.service": "sshd", "auth.method": "none",
 		"container.id": "4f2a", "container.name": "web", "container.image": "nginx",
-		"attrs.source_trust": "container",
+		"attrs.source_trust": "container", "attrs.attempts": "3",
 	}
 	for k, v := range want {
 		if got[k] != v {
