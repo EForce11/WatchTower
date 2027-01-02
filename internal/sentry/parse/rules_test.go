@@ -302,6 +302,11 @@ func TestAuthPAMModules(t *testing.T) {
 	if got := describe(e); got != `failure service=sudo method=password user="a" uid=1000` {
 		t.Errorf("pam_sss: %s", got)
 	}
+	// The uid is that of the caller. Without a name it is nobody's.
+	e = NewAuth().Parse(record("sudo", 1, "pam_unix(sudo:auth): authentication failure; logname= uid=1000 euid=0 tty= ruser= rhost="))
+	if got := describe(e); strings.Contains(got, "uid=") {
+		t.Errorf("no name: %s", got)
+	}
 }
 
 func TestAuthFields(t *testing.T) {

@@ -557,7 +557,7 @@ func parseSudo(text string) (attempt, bool) {
 	if l, uid, ok := parsePAM(text, "sudo"); ok {
 		// The uid is that of the caller, who need not be asked for their own
 		// password (rootpw, targetpw).
-		if l.user == l.caller {
+		if l.user != "" && l.user == l.caller {
 			l.uid = uid
 		}
 		return l, true
