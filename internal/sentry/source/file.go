@@ -41,9 +41,10 @@ const (
 // while it was read is older, whatever the numbers say; after a restart the
 // times of change tell whether numbers grow or fall with time.
 //
-// The saved position is "inode:offset:hash", with the first 8 hex characters
-// of the SHA-256 of the last up to 64 bytes before the offset. A second one,
-// under Path+"#old", belongs to the old file.
+// The saved position is "inode:offset:hash:birth", with the first 8 hex
+// characters of the SHA-256 of the last up to 64 bytes before the offset, and
+// the time at which the file was made. A second one, under Path+"#old", belongs
+// to the old file.
 //
 // More than 1 GiB behind the end, reading goes on 1 MiB before it, and a
 // rotated file that is not finished after 10 minutes of reading is given up;
