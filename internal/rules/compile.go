@@ -231,7 +231,12 @@ func (e *Engine) eval(now, at time.Time, id string, f Fields) (findings []Findin
 
 // finding returns a finding without what depends on the kind of the rule.
 func (r *activeRule) finding(f Fields) Finding {
-	return Finding{RuleID: r.ID, Title: r.Title, Level: levels[r.Level], Trust: f[trustPath], Response: r.response}
+	fd := Finding{RuleID: r.ID, Title: r.Title, Level: levels[r.Level], Trust: f[trustPath]}
+	if r.response != nil {
+		own := *r.response // whoever changes a finding does not change the rule
+		fd.Response = &own
+	}
+	return fd
 }
 
 // Evicted returns how many groups were removed before they were over, because

@@ -121,6 +121,9 @@ func (c *correlation) checkGroup(mapping map[string]string) error {
 	counted := mapping[c.field]
 	for _, name := range c.groupBy {
 		switch path := mapping[name]; {
+		case path == queryPath:
+			// A finding has the values of its group and leaves the sensor.
+			return fmt.Errorf("%s: a query often holds secrets and stays in the sensor, so it cannot be in group-by", name)
 		case path == trustPath:
 			// Real events have no such field and would not count.
 			return fmt.Errorf("%s: is always part of the group, so leave it out of group-by", name)

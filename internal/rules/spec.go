@@ -55,6 +55,7 @@ var (
 	metadata = map[string]bool{
 		"status": true, "description": true, "references": true, "author": true, "date": true,
 		"modified": true, "tags": true, "falsepositives": true, "logsource": true, "related": true, "license": true,
+		"fields": true,
 	}
 )
 
