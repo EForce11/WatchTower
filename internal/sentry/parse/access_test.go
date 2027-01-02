@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/EForce11/WatchTower/internal/sentry/source"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
@@ -69,6 +71,9 @@ func validRequest(t testing.TB, q *Request) {
 	if len(q.Query) > 16<<10 || len(q.Path) > 16<<10 || len(q.ForwardedFor) > 1024 {
 		t.Errorf("query of %d, forwarded for of %d bytes", len(q.Query), len(q.ForwardedFor))
 	}
+	if !utf8.ValidString(q.Query) || strings.ContainsFunc(q.Query, func(r rune) bool { return unicode.IsControl(r) && r != '\n' }) {
+		t.Errorf("query %q", q.Query)
+	}
 }
 
 const (
@@ -96,7 +101,7 @@ func TestAccessCommon(t *testing.T) {
 	checkAccess(t, cases{
 		"common":              {before + `"GET /a HTTP/1.1" 200 12`, `GET "/a" 200` + src},
 		"common without size": {before + `"GET /a HTTP/1.1" 304 -`, `GET "/a" 304` + src},
-		"combined":            {before + `"GET /a?x=1&y=%20 HTTP/1.1" 404 12 "https://e.example/" "curl/8"`, `GET "/a" 404` + src + ` ua="curl/8" query="x=1&y=%20"`},
+		"combined":            {before + `"GET /a?x=1&y=%20 HTTP/1.1" 404 12 "https://e.example/" "curl/8"`, `GET "/a" 404` + src + ` ua="curl/8" query="x=1&y= "`},
 		"no user agent":       {before + `"GET / HTTP/2.0" 200 1 "-" "-"`, `GET "/" 200` + src},
 		"nginx main": {before + `"GET / HTTP/1.1" 200 1 "-" "ua" "198.51.100.1, 192.0.2.4"`,
 			`GET "/" 200` + src + ` ua="ua" xff="198.51.100.1, 192.0.2.4"`},
@@ -143,7 +148,7 @@ func TestAccessCommon(t *testing.T) {
 		"star":                  {before + `"OPTIONS * HTTP/1.1" 200 1`, `OPTIONS "*" 200` + src},
 		"fragment":              {before + `"GET /a#b?c HTTP/1.1" 200 1`, `GET "/a" 200` + src + ` query="b?c"`},
 		"fragment after query":  {before + `"GET /a?b#c HTTP/1.1" 200 1`, `GET "/a" 200` + src + ` query="b#c"`},
-		"decoded once":          {before + `"GET /%252e%2e/%41?q=%41 HTTP/1.1" 200 1`, `GET "/%2e./A" 200` + src + ` query="q=%41"`},
+		"decoded once":          {before + `"GET /%252e%2e/%41?q=%41 HTTP/1.1" 200 1`, `GET "/%2e./A" 200` + src + ` query="q=A"`},
 		"bad escapes":           {before + `"GET /%zz%4%%41 HTTP/1.1" 200 1`, `GET "/%zz%4%A" 200` + src},
 		"control, not UTF-8":    {before + `"GET /a%00%0a\x1B\x09\n%FF%c3%a9 HTTP/1.1" 200 1`, `GET "/a` + strings.Repeat("\ufffd", 6) + `é" 200` + src},
 		"log escapes first":     {before + `"GET /\x2541 HTTP/1.1" 200 1`, `GET "/A" 200` + src},
@@ -491,7 +496,7 @@ func TestAccessCut(t *testing.T) {
 // Padding must not push what a request asks for behind the limits.
 func TestAccessFullPathAndQuery(t *testing.T) {
 	q := Access(line(before + `"GET ` + strings.Repeat("/", 1100) + `../../etc/passwd?a=` + strings.Repeat("a", 4100) + `&id=1'union+select HTTP/1.1" 200 1`))
-	if !strings.HasSuffix(q.Path, "/../../etc/passwd") || !strings.HasSuffix(q.Query, "union+select") {
+	if !strings.HasSuffix(q.Path, "/../../etc/passwd") || !strings.HasSuffix(q.Query, "union select") {
 		t.Errorf("path of %d, query of %d bytes", len(q.Path), len(q.Query))
 	}
 	if len(q.Event.Http.Path) != 1024 {
@@ -556,5 +561,37 @@ func TestAccessUncertain(t *testing.T) {
 				validRequest(t, q)
 			}
 		})
+	}
+}
+
+// Rules match the query, so what an encoding hides must be visible in it.
+func TestAccessQueryIsDecodedOnce(t *testing.T) {
+	for raw, want := range map[string]string{
+		"a=1&b=2":                    "a=1&b=2",
+		"q=union%20select":           "q=union select",
+		"q=union+select":             "q=union select",
+		"q=%55nIoN%2f%2A*/sElect":    "q=UnIoN/**/sElect",
+		"q=1%2B1":                    "q=1+1",
+		"q=%2527":                    "q=%27", // once, not twice
+		"q=100%&r=%zz&s=%2":          "q=100%&r=%zz&s=%2",
+		"q=a%09b%0bc%0cd%0de":        "q=a b c d e",
+		"q=a%0aid":                   "q=a\nid", // a shell takes it as the end of a command
+		"q=a%00b%1bc":                "q=a\ufffdb\ufffdc",
+		"q=%ff":                      "q=\ufffd",
+		"q=%C3%A9":                   "q=é",
+		"q=..%2f..%5c":               `q=../..\`,
+		"x=%26y%3D1":                 "x=&y=1",
+		strings.Repeat("%41", 5<<10): strings.Repeat("A", 5<<10),
+		"q=%ff%ffa%ff":               "q=\ufffda\ufffd",
+	} {
+		q := Access(line(before + `"GET /a?` + raw + ` HTTP/1.1" 200 1`))
+		if q == nil || q.Query != want {
+			t.Errorf("%.60q: %.60q, want %.60q", raw, q.Query, want)
+		}
+		validRequest(t, q)
+	}
+	// The path is no form: a plus stays one.
+	if q := Access(line(before + `"GET /a+b%20c%0ad HTTP/1.1" 200 1`)); q.Path != "/a+b c\ufffdd" {
+		t.Errorf("path %q", q.Path)
 	}
 }

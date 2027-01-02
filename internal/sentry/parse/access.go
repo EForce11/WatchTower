@@ -50,7 +50,7 @@ const (
 type Request struct {
 	Event *synapsev1.Event // without event_id and agent_id
 	// Path is the decoded path as a whole, of which the event has the start.
-	// Query is the text after "?" or "#" as the client sent it. Both are
+	// Query is the text after "?" or "#", decoded (see decodeQuery). Both are
 	// matched in memory, so that padding cannot hide what a request asks for.
 	// Query never leaves Sentry, as it often holds secrets.
 	Path, Query string
@@ -153,7 +153,7 @@ func (a *access) requestOf(r *source.Record) *Request {
 	if len(e.Attrs) == 0 {
 		e.Attrs = nil
 	}
-	return &Request{Event: e, Path: path, Query: clean(query, maxMatched), ForwardedFor: forwarded(a.forwarded)}
+	return &Request{Event: e, Path: path, Query: decodeQuery(query), ForwardedFor: forwarded(a.forwarded)}
 }
 
 func method(s string) string {
@@ -178,6 +178,19 @@ func splitTarget(target string) (path, query string) {
 		}
 	}
 	return path, query
+}
+
+// plainSpaces makes the space characters that SQL and shells accept a space, but
+// for the newline, which ends a command.
+var plainSpaces = strings.NewReplacer("\t", " ", "\v", " ", "\f", " ", "\r", " ")
+
+// decodeQuery decodes a query for rules, as servers do with a form: a plus is a
+// space, and each %XX is decoded once. It is the only place that does so. What
+// separates parameters cannot be told from what they hold afterwards. Control
+// characters are replaced, but a newline stays.
+func decodeQuery(s string) string {
+	s = percentDecode(strings.ReplaceAll(s, "+", " "))
+	return cleanBut(plainSpaces.Replace(s), '\n', maxMatched)
 }
 
 // percentDecode decodes each %XX once. What is no such escape stays.
