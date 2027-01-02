@@ -325,8 +325,12 @@ func TestExpiredCertificate(t *testing.T) {
 			}
 			f.run()
 			time.Sleep(50 * time.Minute)
-			if n := len(f.dialed()); n > 14 {
-				f.Errorf("%d attempts in 50 minutes, want one in 5", n)
+			most := 14 // one in 5 minutes
+			if !mine {
+				most = 24 // chance decides whether gRPC sees why it was refused, so the 5 minutes can begin later
+			}
+			if n := len(f.dialed()); n > most {
+				f.Errorf("%d attempts in 50 minutes", n)
 			}
 			if f.logged("enroll it again") == 0 {
 				f.Error("the log does not say what to do")
@@ -419,4 +423,17 @@ func TestNoProxyFromTheEnvironment(t *testing.T) {
 	if asked.Load() != 0 || len(f.core.Heartbeats()) == 0 {
 		t.Fatalf("the proxy was asked %d times, %d heartbeats", asked.Load(), len(f.core.Heartbeats()))
 	}
+}
+
+// gRPC connects again at once if a call comes while the lost connection is not
+// closed yet. That would go around the delay.
+func TestNoConnectionWithoutDelay(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.run()
+		time.Sleep(10*time.Minute - 100*time.Millisecond) // the next heartbeat is due in 100 ms
+		cut := time.Now()
+		f.core.CloseConnections()
+		f.until("another connection", func() bool { return len(f.dialed()) > 1 })
+		wantAbout(f.T, f.dialed()[1].Sub(cut)-settle/2, time.Second)
+	})
 }
