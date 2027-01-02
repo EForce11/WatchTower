@@ -165,3 +165,27 @@ func TestIdentifierNotOfAContainerUnit(t *testing.T) {
 		}
 	}
 }
+
+// The runtimes as a real Debian 13 runs them, with invented IDs.
+func TestTrustOfRuntimesInRealLayouts(t *testing.T) {
+	id, pod := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	const session = "/user.slice/user-1000.slice/session-4.scope"
+	for name, tc := range map[string]struct {
+		f     []string
+		trust Trust
+	}{
+		"conmon of a pod": {[]string{"_COMM", "conmon", "_UID", "0", "_SYSTEMD_UNIT", "libpod-conmon-" + id + ".scope",
+			"_SYSTEMD_CGROUP", "/machine.slice/machine-libpod_pod_" + pod + ".slice/libpod-conmon-" + id + ".scope"}, TrustContainer},
+		"conmon of Quadlet": {[]string{"_COMM", "conmon", "_UID", "0", "_SYSTEMD_UNIT", "quad.service",
+			"_SYSTEMD_CGROUP", "/system.slice/quad.service/runtime"}, TrustContainer},
+		"rootless without linger": {[]string{"_COMM", "conmon", "_UID", "1000", "_SYSTEMD_UNIT", "session-4.scope",
+			"_SYSTEMD_CGROUP", session}, TrustForgeable},
+		"dockerd with a cgroup parent": {[]string{"_COMM", "dockerd", "_UID", "0", "_SYSTEMD_UNIT", "docker.service",
+			"_SYSTEMD_CGROUP", "/system.slice/docker.service"}, TrustContainer},
+	} {
+		trust, _, c := trustOf(fields(append(tc.f, "CONTAINER_ID_FULL", id, "CONTAINER_NAME", "web")...))
+		if trust != tc.trust || c.GetId() != id || c.GetName() != "web" {
+			t.Errorf("%s: trust %d, %v", name, trust, c)
+		}
+	}
+}
