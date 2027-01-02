@@ -327,6 +327,8 @@ func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (
 	if !keep {
 		_ = left.f.Close()
 	}
+	// Until the file has a rotated name of its own, its form is taken from the
+	// one before.
 	next.form = left.form
 	t.cur, t.rotatedAt = next, time.Time{}
 	t.save(next)
