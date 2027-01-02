@@ -1,0 +1,39 @@
+# Ordinary queries that come near it, and what keeps them out:
+#   - natural language: "western union select branch", "cats and dogs", "rock 'n'
+#     roll or jazz". Between union and select only spaces, comments, brackets and
+#     digits may stand, and a number, quote or bracket must come before, or a value
+#     after.
+#   - Grafana: PromQL ("up == 1 and rate(x[5m]) > 0 or vector(0)") and InfluxQL
+#     ("WHERE a = 1 AND "cpu" = 'x'"). Only a comparison of two literals counts.
+#   - code and manuals: "sleep(3)", "time.sleep(5)", "union select" in quotes. A word or sign of SQL must
+#     come directly before.
+#   - phpMyAdmin, which sends the queries of its owner in "sql_query"
+title: SQL injection
+id: 0fc2f492-1911-4e80-a3ff-01610f11c47b
+logsource: { category: webserver }
+detection:
+  web: { class: http_activity }
+  union:
+    http.query|contains|all: [union, select]
+    http.query|re: '(?i)union(?:[\s\x{FFFD}(/*!\d]|/\*[^*]*\*/|(?:--|#)[^\n]*\n|all|distinct)+select\b'
+  # What makes it SQL: a value, quote, bracket or comment before, or a value after.
+  _sql:
+    http.query|contains: ['0 union', '1 union', '2 union', '3 union', '4 union', '5 union', '6 union', '7 union', '8 union',
+      '9 union', '0union', '1union', '2union', '3union', '4union', '5union', '6union', '7union', '8union', '9union',
+      "' union", "'union", '" union', ') union', ')union', '`union', "\nunion", "\uFFFDunion", '/\*', '\*/', '--', '#', 'select null', 'select 1',
+      'select(', 'select (', 'select \*', 'select @', "select '", 'select "']
+  always_true:
+    http.query|contains: [or, and, '||', '&&']
+    http.query|re: '(?i)(?:or|and|\|\||&&)(?:[\s\x{FFFD}(!]|/\*[^*]*\*/|not\b)*(?:''?\d+''?[\s)/*]*(?:=|like)[\s(/*]*''?\d|''[^'']*''[\s)/*]*(?:=|like)[\s(/*]*''|"[^"]*"[\s)/*]*=[\s(/*]*")'
+  wait:
+    http.query|contains: ['and sleep(', 'or sleep(', 'and sleep (', 'or sleep (', 'select sleep(', 'then sleep(', 'else sleep(', '(sleep(', ',sleep(',
+      '+sleep(', '-sleep(', '\*sleep(', '/sleep(', '|sleep(', "' sleep(", '" sleep(', 'pg_sleep(', 'benchmark(1', 'benchmark(2',
+      'benchmark(3', 'benchmark(4', 'benchmark(5', 'benchmark(6', 'benchmark(7', 'benchmark(8', 'benchmark(9']
+  wait_mssql: { http.query|contains|all: [waitfor, delay] }
+  # Such a comment cuts off the rest of the statement, as in admin'-- or ' or 1--.
+  comment:
+    - http.query|contains: ['or 1--', 'or 1#', 'or true--', 'or true#', "'--&", "'-- &", "'-- -&", "'#&"]
+    - http.query|endswith: ["'--", "'-- ", "'-- -", "'#"]
+  phpmyadmin: { http.query|contains: 'sql_query=' }
+  condition: web and (union and _sql or always_true or wait or wait_mssql or comment) and not phpmyadmin
+level: medium

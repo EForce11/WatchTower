@@ -1,0 +1,36 @@
+# Ordinary queries that come near it, and what keeps them out:
+#   - ";" between parameters ("a=1;id=5"): a command is followed by an argument, a
+#     sign of the shell or the end, never by "="
+#   - lists and expressions with "|" ("fields=name|id", "(nas|cat)", LogQL): "|id"
+#     counts only behind a number or at the start of a value
+#   - natural language and lists with line breaks ("dogs; cat food", "html & php 8"):
+#     an argument must look like a file, an option or a host
+#   - commands in a search for code or notes
+# A title with `id` in backticks is found, although it is harmless.
+title: Command injection
+id: 8c88d151-80d0-4458-b3f4-9351faa5185d
+logsource: { category: webserver }
+detection:
+  web: { class: http_activity }
+  # bash, cat, curl, ls, nc, nslookup, perl, php, ping, python, rm, sh and wget. The
+  # first letters come as a class, because each alternative costs time at every
+  # separator that a client sends. That "ring" or "cash" fits too does no harm.
+  with_argument: { http.query|re: '(?i)(?:[;|\n`]|\$\(|&&)\s*[bclnprsw](?:ash|at|c|erl|get|h|hp|ing|m|s|slookup|url|ython)\d?(?:[\s<]|\$\{?ifs)[\s}]*(?:[-/$.]|[a-z][^\s;|&]*[./:]|\d+\.\d+\.)' }
+  # These need no argument, or are followed by one in no ordinary text. Of "id" and
+  # "ls" the end is looked at too.
+  name:
+    http.query|contains: [";whoami", "; whoami", "|whoami", "| whoami", "&&whoami", "&& whoami", "`whoami", "$(whoami", "\nwhoami",
+      ";uname", "; uname", "|uname", "| uname", "&&uname", "&& uname", "`uname", "$(uname", "\nuname", "/bin/whoami",
+      "/bin/uname", "/bin/id", "/bin/ls", "/bin/cat ", "/bin/cat<", "/bin/cat$", "/bin/nc ",
+      "/bin/ping ", "/bin/wget ", "/bin/curl ", "/bin/sh -", "/bin/bash -", "&wget ", "&curl ", "&cat /", "&ping ", "&nslookup ", ";sleep ", "|sleep ",
+      "&&sleep ", "&& sleep ", "`sleep ", "$(sleep "]
+  alone:
+    - http.query|contains: ["$(id)", "`id`", ";id;", "; id;", ";id|", ";id |", ";id&", ";id#", ";id #", ";id>", "&&id;", "\nid\n", "\nid&",
+      "|id;", "=|id&", "$(ls)", "`ls`", ";ls;", "; ls;", ";ls|", ";ls |", ";ls&", ";ls#", ";ls #", ";ls>", "&&ls;",
+      "\nls\n", "\nls&", "|ls;", "=|ls&"]
+    - http.query|endswith: [";id", "; id", "&&id", "&& id", "||id", "|| id", "\nid", "=|id", "=| id", ";ls", "; ls", "&&ls", "&& ls",
+      "||ls", "|| ls", "\nls", "=|ls", "=| ls", "0|id", "1|id", "2|id", "3|id", "4|id", "5|id", "6|id", "7|id", "8|id",
+      "9|id"]
+  search: { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: 'q=' }
+  condition: web and (name or alone or with_argument) and not search
+level: medium

@@ -1,0 +1,156 @@
+match:
+  - - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/admin", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/backup.zip", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/.git/config", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/phpinfo.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/old", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/test", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/cgi-bin/", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/config.php.bak", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/db.sql", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/server-status", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/manager/html", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/console", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/api/v1", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/login", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/dump.tar.gz", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/shell.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/.svn/entries", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 3s, event: { class: http_activity, http.method: GET, http.path: "/private", http.status: 404, src.ip: 203.0.113.7 } }
+no_match:
+  # A browser with ten broken icons.
+  - - { class: http_activity, http.method: GET, http.path: "/favicon.ico", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/apple-touch-icon.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/apple-touch-icon-precomposed.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/icon-16.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/icon-32.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/icon-192.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/icon-512.png", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/logo.svg", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/site.webmanifest", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/browserconfig.xml", http.status: 404, src.ip: 203.0.113.7 }
+  # The same missing page for hours, as a monitor asks for it.
+  - { repeat: 1000, every: 5s, event: { class: http_activity, http.method: GET, http.path: "/status", http.status: 404, src.ip: 203.0.113.7 } }
+  - { repeat: 500, every: 5s, event: { class: http_activity, http.method: GET, http.path: "/healthz", http.status: 200, src.ip: 203.0.113.7 } }
+  # One path less.
+  - - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/admin", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/backup.zip", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/.git/config", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/phpinfo.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/old", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/test", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/cgi-bin/", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/config.php.bak", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/db.sql", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/server-status", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/manager/html", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/console", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/api/v1", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/login", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/dump.tar.gz", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/shell.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: http_activity, http.method: GET, http.path: "/.svn/entries", http.status: 404, src.ip: 203.0.113.7 } }
+  # Slower.
+  - - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/admin", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/backup.zip", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/.git/config", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/phpinfo.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/old", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/test", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/cgi-bin/", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/config.php.bak", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/db.sql", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/server-status", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/manager/html", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/console", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/api/v1", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/login", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/dump.tar.gz", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/shell.php", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/.svn/entries", http.status: 404, src.ip: 203.0.113.7 } }
+    - { after: 4s, event: { class: http_activity, http.method: GET, http.path: "/private", http.status: 404, src.ip: 203.0.113.7 } }
+  # A gallery whose files are gone.
+  - - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_1.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_2.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_3.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_4.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_5.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_6.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_7.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_8.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_9.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_10.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_11.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_12.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_13.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_14.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_15.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_16.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_17.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_18.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_19.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_20.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_21.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_22.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_23.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_24.JPG", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_25.JPG", http.status: 404, src.ip: 203.0.113.7 }
+  # Nextcloud syncs: many PROPFIND, some for what is not there.
+  - - { repeat: 200, every: 1s, event: { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/Photos/", http.status: 207, src.ip: 203.0.113.7 } }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/1.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/2.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/3.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/4.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/5.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/6.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/7.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/8.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/9.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/10.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/11.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/12.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/13.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/14.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/15.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/16.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/17.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/18.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/19.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/20.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/21.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/22.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/23.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/24.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/25.pdf", http.status: 404, src.ip: 203.0.113.7 }
+  # Nextcloud shows a folder with documents that have no preview.
+  - - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/1.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/2.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/3.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/4.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/5.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/6.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/7.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/8.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/9.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/10.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/11.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/12.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/13.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/14.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/15.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/16.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/17.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/18.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/19.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/20.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/21.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/22.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/23.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/24.pdf", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/Documents/25.pdf", http.status: 404, src.ip: 203.0.113.7 }

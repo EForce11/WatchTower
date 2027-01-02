@@ -1,0 +1,28 @@
+# A page that does not exist, as a scanner asks for it. Counts for "Web path scan".
+#
+# Ordinary programs also ask for many things that are not there, within seconds:
+#   - WebDAV clients, with PROPFIND: Finder asks for "._x" beside each file x, and
+#     sync clients for folders that are new. Scanners use GET, HEAD or POST.
+#   - pages with pictures, fonts, map tiles or scripts that are gone
+#   - Nextcloud, Immich and Jellyfin for previews that were not made yet
+#   - docker push (each layer), and Maven, Go, pip and apt against a registry or
+#     mirror that does not have all
+# These are left out by what they ask for, not by their user agent, which anybody
+# can send. What scanners look for is none of it.
+title: Web page not found
+id: a453652f-b3a0-4eac-93fd-585dc5e3a263
+logsource: { category: webserver }
+detection:
+  sel: { class: http_activity, http.status: 404, http.method: [GET, HEAD, POST] }
+  usual_asset:
+    http.path|endswith: [.png, .jpg, .jpeg, .gif, .webp, .avif, .heic, .svg, .ico, .css, .js, .mjs, .map, .woff, .woff2, .ttf,
+      .pbf, .ts, .m4s, .vtt, .srt]
+  usual_package:
+    http.path|endswith: [.deb, .rpm, .apk, .whl, .pom, .jar, .module, .sha1, .sha256, .md5, .asc]
+  usual_app:
+    http.path|contains: [/apps/files/api/v1/thumbnail/, /api/assets/, /images/primary, /images/backdrop, /images/thumb, /images/logo,
+      '/blobs/sha256:', /api/packages/, '/@v/', /simple/]
+  # Such a path names another place than it seems to.
+  up: { http.path|contains: '/..' }
+  condition: sel and (up or not 1 of usual_*)
+level: informational
