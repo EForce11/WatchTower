@@ -181,7 +181,9 @@ func (a *Auth) explained(k processKey, l *attempt, at time.Time) bool {
 		return false
 	}
 	p := e.Value.(*process)
-	return p.reported && !p.old(at) && !p.elsewhere(l)
+	// The address that the real lines did not have is still worth an event.
+	known := l.kind == lineSummary || p.addressed || l.host == ""
+	return known && p.reported && !p.old(at) && !p.elsewhere(l)
 }
 
 func (p *process) old(at time.Time) bool { return at.Sub(p.seen).Abs() > processTTL }
@@ -251,7 +253,10 @@ func (a *Auth) peer(k processKey, l *attempt, at time.Time) *process {
 		}
 		return nil
 	}
-	if l.host == "" && (p.anyUser || p.user == clean(l.user, maxUser)) {
+	// Only what began with a line that holds its own address ("Connection from",
+	// "Invalid user") can be filled: for other users the remembered address may be
+	// that of an earlier connection, if the end of that one was not recognized.
+	if l.host == "" && (p.anyUser || l.invalid && p.user == clean(l.user, maxUser)) {
 		l.host, l.port = p.host, p.port
 	}
 	return p
