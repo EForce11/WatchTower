@@ -155,9 +155,10 @@ func TestAuthPeer(t *testing.T) {
 			{pid: 7, text: publickey("root", peer2), want: "FAIL ?"},
 			{pid: 7, text: cert("Failed", "root", peer2), want: "FAIL ?"},
 		},
+		// A short close line cannot be wrong either.
 		"other address in a close line": {
 			{pid: 7, text: password("root", peer1), want: "FAIL " + peer1},
-			{pid: 7, text: closedBy("root", peer2), want: "FAIL ?"},
+			{pid: 7, text: closedBy("root", peer2), want: "FAIL " + peer2},
 		},
 		"new connection": {
 			{pid: 7, text: password("root", peer1), want: "FAIL " + peer1},
@@ -336,7 +337,7 @@ func TestAuthVM(t *testing.T) {
 		// The run with three wrong passwords, and the one of the user who set the test up.
 		"sudo-authlog": {"failure alice ", "success tester ", "failure alice ", "failure alice ", "success alice "},
 	} {
-		if got := replay(t, file); !slices.Equal(got, want) {
+		if got := replay(t, "testdata/vm/"+file+".txt"); !slices.Equal(got, want) {
 			t.Errorf("%s:\n got %q\nwant %q", file, got, want)
 		}
 	}
@@ -349,7 +350,7 @@ var (
 
 func replay(t *testing.T, file string) (got []string) {
 	t.Helper()
-	f, err := os.Open("testdata/vm/" + file + ".txt")
+	f, err := os.Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}

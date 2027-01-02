@@ -1,0 +1,12 @@
+sshd-session[239847]: Connection from 127.0.0.1 port 56088 on 127.0.0.1 port 42622 rdomain ""
+sshd-session[239847]: Failed publickey for alice from 127.0.0.1 port 56088 ssh2: ED25519-CERT SHA256:c4vXx/k1tmw7zELsSLQ0F1ooNySVA7AygAyj045Hf7Y ID x from 198.51.100.1 port 5 ssh2: RSA SHA256:q (serial 0) CA ED25519 SHA256:tUuwZ96uYhqP7DolMdmkGgQQ3sc/WRNuwbbsQt9i378
+sshd-session[239847]: Failed publickey for alice from 127.0.0.1 port 56088 ssh2: ED25519 SHA256:c4vXx/k1tmw7zELsSLQ0F1ooNySVA7AygAyj045Hf7Y
+sshd-session[239847]: Failed publickey for alice from 127.0.0.1 port 56088 ssh2: ED25519-CERT SHA256:c4vXx/k1tmw7zELsSLQ0F1ooNySVA7AygAyj045Hf7Y ID x from 198.51.100.1 port 5 ssh2: RSA SHA256:q (serial 0) CA ED25519 SHA256:tUuwZ96uYhqP7DolMdmkGgQQ3sc/WRNuwbbsQt9i378
+sshd-session[239847]: error: maximum authentication attempts exceeded for alice from 127.0.0.1 port 56088 ssh2 [preauth]
+sshd-session[239847]: Disconnecting authenticating user alice 127.0.0.1 port 56088: Too many authentication failures [preauth]
+sshd-session[239851]: Connection from 127.0.0.1 port 56104 on 127.0.0.1 port 42622 rdomain ""
+sshd-session[239851]: Failed publickey for alice from 127.0.0.1 port 56104 ssh2: ED25519 SHA256:FkFiMu26x1dyD/YyH1cdO+53vB7UzzKMuWTfrtmhWtI
+sshd-session[239851]: Failed publickey for alice from 127.0.0.1 port 56104 ssh2: ED25519-CERT SHA256:FkFiMu26x1dyD/YyH1cdO+53vB7UzzKMuWTfrtmhWtI ID x from 198.51.100.1 port 5 ssh2: RSA SHA256:q (serial 0) CA ED25519 SHA256:tUuwZ96uYhqP7DolMdmkGgQQ3sc/WRNuwbbsQt9i378
+sshd-session[239851]: Failed publickey for alice from 127.0.0.1 port 56104 ssh2: ED25519 SHA256:g3ox9WWnMz1ylObe3/V8MvdzgqwdFyku/bi3iFvnh70
+sshd-session[239851]: error: maximum authentication attempts exceeded for alice from 127.0.0.1 port 56104 ssh2 [preauth]
+sshd-session[239851]: Disconnecting authenticating user alice 127.0.0.1 port 56104: Too many authentication failures [preauth]
