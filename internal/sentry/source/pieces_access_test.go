@@ -106,6 +106,8 @@ func TestNoAddressFromAPiece(t *testing.T) {
 	id2 := strings.Repeat("b", 64)
 	cutLine := "203.0.113.7 0  cut=true"
 	ok := "203.0.113.7 200 /a cut=false"
+	// Uncertain records give no address.
+	unsure, unsureForged := " 200 /a cut=false", " 404 /wp-login.ph cut=false"
 
 	t.Run("dockerd", func(t *testing.T) {
 		d := func(text string, more ...string) []string {
@@ -133,7 +135,7 @@ func TestNoAddressFromAPiece(t *testing.T) {
 			c(id, whole+"\n"),
 			c(id2, forged+"\n"), // the first of another one
 		})
-		if want := []string{cutLine, ok}; !slices.Equal(got, want) {
+		if want := []string{unsure, cutLine, unsureForged, ok, unsureForged}; !slices.Equal(got, want) {
 			t.Errorf("%q, want %q", got, want)
 		}
 	})
@@ -143,12 +145,14 @@ func TestNoAddressFromAPiece(t *testing.T) {
 				"_SYSTEMD_CGROUP", "/system.slice/caddy.service", "MESSAGE", text}, more...)
 		}
 		head := `{"logger":"http.log.access","request":{"remote_ip":"203.0.113.7","uri":"/`
+		full := `{"logger":"http.log.access","status":200,"request":{"remote_ip":"203.0.113.7","method":"GET","uri":"/a"}}`
 		got := events(t, [][]string{
+			s(full), // the first of the stream is uncertain
 			s(head+strings.Repeat("a", 20000), "_LINE_BREAK", "line-max"),
 			s(`{"logger":"http.log.access","status":200,"request":{"remote_ip":"198.51.100.1","uri":"/"}}`),
-			s(`{"logger":"http.log.access","status":200,"request":{"remote_ip":"203.0.113.7","method":"GET","uri":"/a"}}`),
+			s(full),
 		})
-		if want := []string{"203.0.113.7 0 /aaaaaaaaaaa cut=true", ok}; !slices.Equal(got, want) {
+		if want := []string{unsure, "203.0.113.7 0 /aaaaaaaaaaa cut=true", " 200 / cut=false", ok}; !slices.Equal(got, want) {
 			t.Errorf("%q, want %q", got, want)
 		}
 	})

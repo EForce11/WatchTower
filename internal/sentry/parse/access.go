@@ -77,7 +77,9 @@ type access struct {
 // formats are the common and combined ones of nginx, Apache (also
 // vhost_combined) and Traefik, those of Nginx Proxy Manager, and the JSON of
 // Caddy. Of a line that was cut, or has no end, it reports what stands before
-// the cut, with attrs["cut"] and the status 0 unless it is there.
+// the cut, with attrs["cut"] and the status 0 unless it is there. A record that
+// may begin in the middle of a line (Record.Uncertain) gives no address and no
+// ForwardedFor, attrs["uncertain"], and only a whole request.
 func Access(r *source.Record) *Request {
 	var a access
 	var ok bool
@@ -93,7 +95,18 @@ func Access(r *source.Record) *Request {
 		return nil
 	}
 	a.cut = a.cut || r.Cut
+	if r.Uncertain && !a.withoutBeginning() {
+		return nil
+	}
 	return a.requestOf(r)
+}
+
+// withoutBeginning drops what stands at the beginning of a line or after its
+// request, for a record that may begin in the middle of one. It reports whether
+// a whole request is left.
+func (a *access) withoutBeginning() bool {
+	a.peer, a.port, a.forwarded = "", "", ""
+	return a.status != 0 && (method(a.method) != "other" || a.target != "")
 }
 
 func (a *access) requestOf(r *source.Record) *Request {
@@ -126,6 +139,9 @@ func (a *access) requestOf(r *source.Record) *Request {
 	}
 	if a.cut {
 		e.Attrs["cut"] = "true"
+	}
+	if r.Uncertain {
+		e.Attrs["uncertain"] = "true"
 	}
 	switch r.Trust {
 	case source.TrustForgeable:
