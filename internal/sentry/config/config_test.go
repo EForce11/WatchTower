@@ -128,6 +128,13 @@ func TestConfigStrict(t *testing.T) {
 	}
 }
 
+func TestAddressWithZone(t *testing.T) {
+	c, err := load(t, "core: {address: '[fe80::1%eth0]:50051'}")
+	if err != nil || c.Core.Address != "[fe80::1%eth0]:50051" {
+		t.Fatalf("%q, %v", c.Core.Address, err)
+	}
+}
+
 func TestWidestTrustedRanges(t *testing.T) {
 	if _, err := load(t, "proxies: {trusted: [10.0.0.0/8, '2001:0000::/19']}"); err != nil {
 		t.Fatal(err)
