@@ -25,7 +25,7 @@ func TestRepositoryRulesAreValid(t *testing.T) {
 	}
 }
 
-// An expression costs about a millisecond for a long request, so the pack must
+// An expression costs milliseconds for a long request, so the pack must
 // do with few. BenchmarkPack shows what they cost together.
 func TestPackHasFewExpressions(t *testing.T) {
 	rules, err := LoadDir(os.DirFS("../../rules"))
