@@ -14,6 +14,8 @@ var (
 	containerPart = regexp.MustCompile(`^(docker-.*\.scope|docker|libpod.*|(crio|cri-containerd)-.*|kubepods.*|lxc.*|machine-.*|machine\.slice)$`)
 	conmonScope   = regexp.MustCompile(`^libpod-conmon-([0-9a-f]{64})\.scope$`)
 	userManager   = regexp.MustCompile(`^user@\d+\.service$`)
+	podSlice      = regexp.MustCompile(`libpod_pod_[0-9a-f]{64}\.slice$`)
+	bareID        = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // IDFromCgroup returns the ID of the container in which a process with this
@@ -33,7 +35,7 @@ func IDFromCgroup(path string) string {
 	}
 	parts := strings.Split(path[1:], "/")
 	for i, p := range parts {
-		if m := anyID.FindStringSubmatch(p); m != nil {
+		if m := anyID.FindStringSubmatch(p); m != nil && !isPod(parts, i) {
 			if !placedByRuntime(parts[:i], p) {
 				return ""
 			}
@@ -52,7 +54,20 @@ func placedByRuntime(parents []string, name string) bool {
 		return parents[0] == "system.slice" && !slices.ContainsFunc(parents[:n-1], func(p string) bool { return !isSlice(p) })
 	}
 	kubernetes := len(parents) > 0 && strings.HasPrefix(parents[0], "kubepods")
-	return !slices.ContainsFunc(parents, func(p string) bool { return !runtimeParent(p, kubernetes) })
+	for i, p := range parents {
+		if !isPod(parents, i) && !runtimeParent(p, kubernetes) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPod reports whether parts[i] is the cgroup of a pod of Podman, whose name
+// holds the ID of the pod, which is that of no container: a slice of the
+// systemd driver, or the ID alone below libpod_parent with cgroupfs, where a
+// container is "libpod-ID" (libpod: pod_internal_linux.go).
+func isPod(parts []string, i int) bool {
+	return podSlice.MatchString(parts[i]) || i > 0 && parts[i-1] == "libpod_parent" && bareID.MatchString(parts[i])
 }
 
 // runtimeParent reports whether a runtime of the host can have a cgroup below p.
@@ -105,7 +120,7 @@ func Conmon(path string) (id string, ok bool) {
 func conmonParents(parts []string) bool {
 	for i, p := range parts {
 		switch {
-		case i == 0 && p == "machine.slice":
+		case i == 0 && p == "machine.slice", isPod(parts, i):
 		case ofContainer(p):
 			return false
 		case !strings.HasSuffix(p, ".slice") && !userManager.MatchString(p):

@@ -67,3 +67,34 @@ func TestIDOnlyFromWhereTheRuntimePutsIt(t *testing.T) {
 		}
 	}
 }
+
+// A pod of Podman has a cgroup of its own, above those of its containers and of
+// their conmon. Its name holds the ID of the pod, which is none of a container.
+// The forms are those of Podman 5 and Docker 26 on Debian 13, with invented
+// IDs.
+func TestPodsAndOtherRealLayouts(t *testing.T) {
+	pod := "/machine.slice/machine-libpod_pod_" + idB + ".slice"
+	const session = "/user.slice/user-1000.slice/session-4.scope"
+	for path, want := range map[string]string{
+		pod + "/libpod-" + idA + ".scope":           idA,
+		pod + "/libpod-" + idA + ".scope/container": idA,
+		pod:                                      "",
+		pod + "/libpod-conmon-" + idA + ".scope": "",
+		"/libpod_parent/" + idB + "/libpod-" + idA:         idA, // cgroupfs
+		"/libpod_parent/" + idB:                            "",
+		"/libpod_parent/conmon":                            "",
+		"/system.slice/quad.service/libpod-payload-" + idA: idA,
+		"/system.slice/quad.service/runtime":               "",
+		session:                                            "",
+		"/my.slice/docker-" + idA + ".scope":               idA,
+		// Not a pod: a guest can have such a name only below its own prefix.
+		"/lxc/101/machine-libpod_pod_" + idB + ".slice/libpod-" + idA + ".scope": "",
+	} {
+		if got := IDFromCgroup(path); got != want {
+			t.Errorf("IDFromCgroup(%q) = %q, want %q", path, got, want)
+		}
+	}
+	if id, ok := Conmon(pod + "/libpod-conmon-" + idA + ".scope"); !ok || id != idA {
+		t.Errorf("conmon of a container in a pod: %q, %v", id, ok)
+	}
+}
