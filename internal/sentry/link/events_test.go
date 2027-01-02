@@ -199,6 +199,23 @@ func TestDisabled(t *testing.T) {
 	})
 }
 
+// Events that waited from before the start must not go out before Core could say
+// that the sensor is disabled.
+func TestDisabledFromTheStart(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.core.SetStatus(synapsev1.AgentStatus_AGENT_STATUS_DISABLED)
+		f.core.Hook("Heartbeat", func(context.Context) error { time.Sleep(3 * time.Second); return nil })
+		f.add(2000)
+		f.run()
+		time.Sleep(10 * time.Minute)
+		if n := len(f.core.Batches()); n != 0 {
+			f.Fatalf("a disabled sensor sent %d batches", n)
+		}
+		f.core.SetStatus(synapsev1.AgentStatus_AGENT_STATUS_OK)
+		f.wantAll()
+	})
+}
+
 // lose makes the spool count a loss.
 func (f *fixture) lose() {
 	f.Helper()

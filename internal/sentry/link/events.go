@@ -167,12 +167,28 @@ type openBatches struct {
 	size    int       // bytes that the next batch may have
 	last    time.Time // of an acknowledgement that closed a batch
 	timer   *time.Timer
+	since   time.Time // when the timer was started last
 }
 
 func newOpenBatches(expired func()) *openBatches {
-	o := &openBatches{places: make(chan struct{}, maxOpen), size: minBatch, timer: time.AfterFunc(ackWait, expired)}
+	o := &openBatches{places: make(chan struct{}, maxOpen), size: minBatch}
+	o.timer = time.AfterFunc(ackWait, func() {
+		// An acknowledgement can have come after the timer fired.
+		o.mu.Lock()
+		late := len(o.batches) > 0 && time.Since(o.since) >= ackWait
+		o.mu.Unlock()
+		if late {
+			expired()
+		}
+	})
 	o.timer.Stop()
 	return o
+}
+
+// restart gives Core ackWait from now on. o.mu is held.
+func (o *openBatches) restart() {
+	o.since = time.Now()
+	o.timer.Reset(ackWait)
 }
 
 // reserve waits until another batch may be open.
@@ -196,7 +212,7 @@ func (o *openBatches) add(seq uint64, size int) {
 	defer o.mu.Unlock()
 	o.batches = append(o.batches, openBatch{seq, size, time.Now()})
 	if len(o.batches) == 1 {
-		o.timer.Reset(ackWait)
+		o.restart()
 	}
 }
 
@@ -206,7 +222,7 @@ func (o *openBatches) progress() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.batches) > 0 {
-		o.timer.Reset(ackWait)
+		o.restart()
 	}
 }
 
@@ -227,7 +243,7 @@ func (o *openBatches) done(seq uint64) bool {
 	o.last = time.Now()
 	o.timer.Stop()
 	if len(o.batches) > 0 {
-		o.timer.Reset(ackWait)
+		o.restart()
 	}
 	return true
 }
@@ -252,9 +268,11 @@ func (o *openBatches) worked(start time.Time) time.Duration {
 
 func (o *openBatches) stop() { o.timer.Stop() }
 
-// gate holds the events back while Core has disabled the sensor.
+// gate holds the events back while Core has disabled the sensor, and from the
+// start until the first heartbeat has shown whether it has.
 type gate struct {
 	mu     sync.Mutex
+	isSet  bool // Core has said something
 	open   bool
 	opened chan struct{} // closed when it opens; nil if nobody waits
 }
@@ -262,6 +280,21 @@ type gate struct {
 func (g *gate) set(open bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.isSet = true
+	g.change(open)
+}
+
+// openUnlessSet opens the gate if Core has never said whether it should be.
+func (g *gate) openUnlessSet() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.isSet {
+		g.change(true)
+	}
+}
+
+// change is called with g.mu held.
+func (g *gate) change(open bool) {
 	if open && g.opened != nil {
 		close(g.opened)
 		g.opened = nil
