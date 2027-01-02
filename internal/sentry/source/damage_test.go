@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,27 @@ func TestDamagedEntryIsSkipped(t *testing.T) {
 	}
 }
 
+// journalctl of Ubuntu 24.04 does not print the time of a damaged entry. Then
+// only as much is lost behind it as the way to it was long.
+func TestDamageWithoutTimeLosesLittle(t *testing.T) {
+	var all []modelEntry
+	for n := 1; n <= 40; n++ {
+		at := int64(n) * 1e6
+		if n > 2 {
+			at += 2e6 // the damaged entry comes some seconds after the last good one
+		}
+		all = append(all, modelEntry{n: n, seq: n, seqID: 1, boot: 1, at: t0*1e6 + at})
+	}
+	all[2].damaged = 2
+	lines, gaps := runModelOnce(t, 0, all)
+	if !slices.Contains(lines, "5") || !slices.Contains(lines, "40") {
+		t.Errorf("got %v", lines)
+	}
+	if len(gaps) == 0 {
+		t.Error("no gap")
+	}
+}
+
 // damage over a longer time: the steps grow.
 func TestLongDamageIsSkippedInSteps(t *testing.T) {
 	dir := t.TempDir()
@@ -69,7 +91,7 @@ func TestLongDamageIsSkippedInSteps(t *testing.T) {
 	n := 0
 	j.sleep = func(ctx context.Context, _ time.Duration) error {
 		n++
-		if n == 8 {
+		if n == 15 {
 			close(done)
 			<-ctx.Done()
 		}
@@ -86,7 +108,7 @@ func TestLongDamageIsSkippedInSteps(t *testing.T) {
 		}
 	}
 	since := func(d int64) string { return fmt.Sprintf("--since=@%d", t0+1+d) }
-	want := []string{"--cursor=" + fakeCursor(1), since(0), since(0), since(1), since(60), since(3600), "--lines=0", "--lines=0"}
+	want := []string{"--cursor=" + fakeCursor(1), since(0), since(0), since(1), since(2), since(4), since(8), since(15), since(30), since(60), since(300), since(900), since(3600), "--lines=0", "--lines=0"}
 	if !reflect.DeepEqual(starts, want) {
 		t.Errorf("starts %q\nwant   %q", starts, want)
 	}
@@ -96,7 +118,7 @@ func TestLongDamageIsSkippedInSteps(t *testing.T) {
 			t.Errorf("gap %d starts at %s, the one before ends at %s", i, gaps[i].From, gaps[i-1].To)
 		}
 	}
-	if len(gaps) < 4 || gaps[3].To.Unix() != t0+86400 {
+	if len(gaps) < 11 || gaps[10].To.Unix() != t0+86400 {
 		t.Errorf("gaps %+v, want one per step, up to now", gaps)
 	}
 }

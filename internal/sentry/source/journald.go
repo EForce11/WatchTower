@@ -46,8 +46,14 @@ const (
 	maxTimeSkew = time.Hour // between the time of the writer and that of journald
 )
 
-// damageSteps are the distances by which Sentry skips damaged entries.
-var damageSteps = []time.Duration{time.Second, time.Minute, time.Hour}
+// damageSteps are the distances by which Sentry skips damaged entries. They are
+// measured from the damaged entry, or from the last readable one if journalctl
+// does not print the time of the other, as in Ubuntu 24.04. They grow slowly, so
+// that what is lost behind the damage is about as long as the way to it.
+var damageSteps = []time.Duration{
+	time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second,
+	time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour,
+}
 
 // Journald reads the systemd journal through journalctl.
 //
@@ -457,7 +463,8 @@ func (j *Journald) afterEnd(ctx context.Context, p *position, e *ending, out Sin
 // older boots mixed. If it belongs to the current boot, it is for later. From
 // here on the boot of the position is read alone, in which the time does not
 // jump, so that damage can be skipped by time without reading anything twice. A
-// gap is reported unless it is sure that there is no other older boot.
+// gap is reported unless it is sure that there is no other older boot. It is
+// not sure if the place of the damage is unknown (partial is 0).
 func (j *Journald) readOneBoot(ctx context.Context, p *position, partial int64, out Sink) {
 	p.oneBoot, p.byTime, p.failed = true, false, 0
 	from := p.last.usec
@@ -545,7 +552,7 @@ func (j *Journald) stuck(ctx context.Context, p *position) bool {
 }
 
 // skipDamage moves the position past a damaged entry: to the next second, then
-// by a minute and an hour, and at last to the end of the journal, or to the
+// by the next of damageSteps, and at last to the end of the journal, or to the
 // current boot if an older one is being read.
 func (j *Journald) skipDamage(p *position, out Sink) {
 	now := j.now().UnixMicro()

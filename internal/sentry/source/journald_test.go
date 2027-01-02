@@ -865,9 +865,12 @@ func checkLost(t *testing.T, s *sink, lost int) {
 // new entries.
 func TestRealClockSetBack(t *testing.T) {
 	needJournalctl(t)
-	both := append([]string{journalctl}, journal(t, "clockback1", "clockback2")...)
-	first, _ := content(t, []string{journalctl, both[1]})
-	second, _ := content(t, []string{journalctl, both[2]})
+	// In systemd 255 and 257, --follow reads one boot only: that of the host, or for
+	// files the one with the latest time, here the old one. --merge turns that off.
+	// On a host the current boot is the right one, so Sentry does not need it.
+	both := append([]string{journalctl, "--merge"}, journal(t, "clockback1", "clockback2")...)
+	first, _ := content(t, []string{journalctl, both[2]})
+	second, _ := content(t, []string{journalctl, both[3]})
 	oldBoot, newBoot := bootOf(t, first[0]), bootOf(t, second[0])
 
 	t.Run("new boot", func(t *testing.T) {
@@ -882,7 +885,7 @@ func TestRealClockSetBack(t *testing.T) {
 		checkLost(t, s, 0)
 	})
 	t.Run("old boot is gone", func(t *testing.T) {
-		s := follow(t, []string{journalctl, both[2]}, first[4], newBoot, len(second))
+		s := follow(t, []string{journalctl, both[3]}, first[4], newBoot, len(second))
 		checkPositions(t, s, second)
 		if g := s.allGaps(); len(g) != 1 || g[0].Lost != 0 || !g[0].From.IsZero() || !g[0].To.IsZero() {
 			t.Errorf("gaps %+v, want one of unknown size", g)
@@ -954,8 +957,9 @@ func TestRealDamagedEntry(t *testing.T) {
 			t.Errorf("%q is missing in %q", want, got())
 		}
 	}
-	// Another version of journalctl may skip the entry by itself.
-	if g := s.allGaps(); len(g) == 0 || g[len(g)-1].Lost == 0 || len(g) > 2 {
+	// Another version of journalctl may skip the entry by itself, or need a
+	// second step because it does not print the time of the damaged entry.
+	if g := s.allGaps(); len(g) == 0 || g[len(g)-1].Lost == 0 || len(g) > 3 {
 		t.Errorf("gaps %+v, want the damage and the number of lost entries", g)
 	}
 }
