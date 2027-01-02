@@ -30,7 +30,7 @@ func request(q *Request) string {
 	}
 	for _, f := range []struct{ name, value string }{
 		{"ua", e.GetHttp().GetUserAgent()}, {"query", q.Query}, {"xff", q.ForwardedFor},
-		{"src_host", e.Attrs["src_host"]}, {"trust", e.Attrs["source_trust"]},
+		{"src_host", e.Attrs["src_host"]}, {"trust", e.Attrs["source_trust"]}, {"cut", e.Attrs["cut"]},
 	} {
 		if f.value != "" {
 			s += fmt.Sprintf(" %s=%q", f.name, f.value)
@@ -63,10 +63,10 @@ func validRequest(t testing.TB, q *Request) {
 		t.Errorf("time: %v", err)
 	}
 	h := e.GetHttp()
-	if len(h.Method) > 16 || len(h.Path) > 1024 || len(h.UserAgent) > 256 || h.Status < 100 || h.Status > 999 {
+	if len(h.Method) > 16 || len(h.Path) > 1024 || len(h.UserAgent) > 256 || h.Status != 0 && h.Status < 100 || h.Status > 999 {
 		t.Errorf("http %d %d %d %d", len(h.Method), len(h.Path), len(h.UserAgent), h.Status)
 	}
-	if len(q.Query) > 4096 || len(q.ForwardedFor) > 1024 {
+	if len(q.Query) > 16<<10 || len(q.Path) > 16<<10 || len(q.ForwardedFor) > 1024 {
 		t.Errorf("query of %d, forwarded for of %d bytes", len(q.Query), len(q.ForwardedFor))
 	}
 }
@@ -141,7 +141,8 @@ func TestAccessCommon(t *testing.T) {
 		"absolute URL, no path": {before + `"GET https://e.example?c HTTP/1.1" 200 1`, `GET "/" 200` + src + ` query="c"`},
 		"URL in the path":       {before + `"GET /a/http://e.example/ HTTP/1.1" 200 1`, `GET "/a/http://e.example/" 200` + src},
 		"star":                  {before + `"OPTIONS * HTTP/1.1" 200 1`, `OPTIONS "*" 200` + src},
-		"fragment":              {before + `"GET /a#b?c HTTP/1.1" 200 1`, `GET "/a" 200` + src + ` query="c"`},
+		"fragment":              {before + `"GET /a#b?c HTTP/1.1" 200 1`, `GET "/a" 200` + src + ` query="b?c"`},
+		"fragment after query":  {before + `"GET /a?b#c HTTP/1.1" 200 1`, `GET "/a" 200` + src + ` query="b#c"`},
 		"decoded once":          {before + `"GET /%252e%2e/%41?q=%41 HTTP/1.1" 200 1`, `GET "/%2e./A" 200` + src + ` query="q=%41"`},
 		"bad escapes":           {before + `"GET /%zz%4%%41 HTTP/1.1" 200 1`, `GET "/%zz%4%A" 200` + src},
 		"control, not UTF-8":    {before + `"GET /a%00%0a\x1B\x09\n%FF%c3%a9 HTTP/1.1" 200 1`, `GET "/a` + strings.Repeat("\ufffd", 6) + `é" 200` + src},
@@ -153,8 +154,8 @@ func TestAccessNotRecognised(t *testing.T) {
 	const req = `"GET / HTTP/1.1"`
 	for _, text := range []string{
 		"", "hello", `"`, "{}", "[]",
-		before + req, before + req + " x 1", before + req + " 099 1", before + req + " 2000 1", before + req + " 20 1",
-		before + req + `x 200 1`, before + `"GET / HTTP/1.1 200 1`,
+		before + req + " x 1", before + req + " 099 1", before + req + " 2000 1", before + req + " 20 1",
+		before + req + `x 200 1`,
 		"203.0.113.7 - - " + req + " 200 1", // no time
 		"203.0.113.7 - " + stamp + " " + req + " 200 1",
 		"203.0.113.7 " + stamp + " " + req + " 200 1",
@@ -206,7 +207,6 @@ func TestAccessNginxProxyManager(t *testing.T) {
 		stamp + ` 099 - GET https h "/"` + rest,
 		stamp + ` 200 - GET ftp h "/"` + rest,
 		stamp + ` GET https h "/"` + rest,
-		stamp + ` 200 - GET https h "/ [Client 203.0.113.7] `,
 		`[error] 200 - GET https h "/"` + rest,
 		`[error] ` + stamp + ` 200 - GET https h "/"` + rest,
 	} {
@@ -263,7 +263,7 @@ func TestAccessCaddy(t *testing.T) {
 		"no logger":        {`{"status":200,"request":{` + req + `}}`, "-"},
 		"no request":       {`{"logger":"http.log.access","status":200}`, "-"},
 		"no status":        {`{"logger":"http.log.access","request":{` + req + `}}`, "-"},
-		"status 0":         {`{"logger":"http.log.access","status":0,"request":{` + req + `}}`, "-"},
+		"status 1":         {`{"logger":"http.log.access","status":1,"request":{` + req + `}}`, "-"},
 		"status 1000":      {`{"logger":"http.log.access","status":1000,"request":{` + req + `}}`, "-"},
 		"status 200.5":     {`{"logger":"http.log.access","status":200.5,"request":{` + req + `}}`, "-"},
 		"status as text":   {`{"logger":"http.log.access","status":"200","request":{` + req + `}}`, "-"},
@@ -272,7 +272,6 @@ func TestAccessCaddy(t *testing.T) {
 		"agent as text":    {small(req+`,"headers":{"User-Agent":"a"}`, ""), "-"},
 		"text after":       {small(req, "") + " x", "-"},
 		"two objects":      {small(req, "") + "{}", "-"},
-		"cut":              {caddy[:len(caddy)-2], "-"},
 	})
 	// From the journal of caddy.service.
 	r := line(caddy)
@@ -354,8 +353,11 @@ func TestAccessLimits(t *testing.T) {
 	if len(q.Event.Http.Path) != 1024 {
 		t.Errorf("path of %d bytes", len(q.Event.Http.Path))
 	}
+	if len(q.Path) != 1+15<<10 {
+		t.Errorf("full path of %d bytes", len(q.Path))
+	}
 	q = Access(line(before + `"GET /?` + long[:5000] + ` HTTP/1.1" 200 1 "-" "` + long[:999] + `"`))
-	if len(q.Query) != 4096 || len(q.Event.Http.UserAgent) != 256 {
+	if len(q.Query) != 5000 || len(q.Event.Http.UserAgent) != 256 {
 		t.Errorf("query of %d, user agent of %d bytes", len(q.Query), len(q.Event.Http.UserAgent))
 	}
 	validRequest(t, q)
@@ -398,5 +400,108 @@ func TestAccessSource(t *testing.T) {
 			t.Errorf("trust %d: %q, %v", trust, got, q.Event.Container)
 		}
 		validRequest(t, q)
+	}
+}
+
+// Servers accept and log requests that are not in the usual form. What they
+// ask for must not be lost.
+func TestAccessUnusualRequests(t *testing.T) {
+	const src = " src=203.0.113.7"
+	req := func(r string, status int) string { return fmt.Sprintf(`%s"%s" %d 146 "-" "-"`, before, r, status) }
+	const got = `GET "/etc/passwd" 200` + src + ` query="id=1"`
+	checkAccess(t, cases{
+		"space at the end":         {req("GET /etc/passwd?id=1 HTTP/1.1 ", 200), got},
+		"HTTP/1.10":                {req("GET /etc/passwd?id=1 HTTP/1.10", 200), got},
+		"two spaces":               {req("GET  /etc/passwd?id=1 HTTP/1.1", 200), got},
+		"two before the version":   {req("GET /etc/passwd?id=1  HTTP/1.1", 200), got},
+		"0.9 with a space":         {req("GET /etc/passwd?id=1 ", 200), got},
+		"two spaces, absolute URL": {req("GET  http://h/etc/passwd?id=1 HTTP/1.1", 200), got},
+		"0.9, absolute URL":        {req("GET http://h/etc/passwd?id=1", 200), got},
+		"no version, spaces":       {req("GET /a b/../etc/passwd", 400), `GET "/a b/../etc/passwd" 400` + src},
+		// As Apache of Debian 13 wrote it.
+		"binary target": {before + `"GET /\xff\xfe\x01\" 200" 400 483 "-" "-"`, "GET \"/\ufffd\ufffd\\\" 200\" 400" + src},
+		"not HTTP":      {req("give /me everything", 400), `other "" 400` + src},
+		// nginx logs 000 if no response was sent.
+		"status 000": {before + `"GET /a HTTP/1.1" 000 0 "-" "-"`, `GET "/a" 0` + src},
+
+		// Traefik does not escape the query.
+		"quotes in the query": {before + `"GET /p?id=1"or"1"="1 HTTP/1.1" 200 12 "-" "ua" 42 "web@docker" "http://172.18.0.2:80" 3ms`,
+			`GET "/p" 200` + src + ` ua="ua" query="id=1\"or\"1\"=\"1"`},
+		"quote at the end":       {before + `"GET /p?id=" HTTP/1.1" 200 - "-" "-" 1 "r" "u" 1ms`, `GET "/p" 200` + src + ` query="id=\""`},
+		"quote in the user name": {`203.0.113.7 - a" [x] "b ` + stamp + ` "GET /p HTTP/1.1" 401 17 "-" "-" 1 "r" "u" 1ms`, `GET "/p" 401` + src},
+		// Without a size the first quote ends the request, as before.
+		"no size": {before + `"GET /a HTTP/1.1" 200`, `GET "/a" 200` + src},
+	})
+}
+
+// A line that was cut, or has no end, says what stands before the cut.
+func TestAccessCut(t *testing.T) {
+	const src = " src=203.0.113.7"
+	const cut = ` cut="true"`
+	const npm = stamp + ` - 200 200 - GET https h "`
+	const js = `{"level":"info","ts":1798859045,"logger":"http.log.access","msg":"handled request","request":{"remote_ip":"203.0.113.7","remote_port":"7",`
+	for name, tc := range map[string]struct {
+		line string
+		flag bool // Record.Cut
+		want string
+	}{
+		"request":                 {before + `"GET /etc/passwd?a=b`, false, `GET "/etc/passwd" 0` + src + ` query="a=b"` + cut},
+		"request, cut":            {before + `"GET /etc/passwd HT`, true, `GET "/etc/passwd" 0` + src + cut},
+		"in the version":          {before + `"GET /etc/passwd HTTP/1.`, true, `GET "/etc/passwd" 0` + src + cut},
+		"in an escape":            {before + `"GET /etc/passwd\x2`, true, `GET "/etc/passwd" 0` + src + cut},
+		"before the status":       {before + `"GET / HTTP/1.1"`, false, `GET "/" 0` + src + cut},
+		"in the status":           {before + `"GET / HTTP/1.1" 20`, false, `GET "/" 0` + src + cut},
+		"after the status":        {before + `"GET / HTTP/1.1" 200`, true, `GET "/" 200` + src + cut},
+		"in the user agent":       {before + `"GET / HTTP/1.1" 200 1 "-" "cur`, true, `GET "/" 200` + src + cut},
+		"quotes of Traefik":       {before + `"GET /p?id=1"or"1`, true, `GET "/p" 0` + src + ` query="id=1\"or\"1"` + cut},
+		"before the request":      {`203.0.113.7 - ` + strings.Repeat(`\xFF`, 100), true, `other "" 0` + src + cut},
+		"user, empty for Apache":  {`203.0.113.7 - "" ` + stamp + ` "GET /e`, true, `GET "/e" 0` + src + cut},
+		"NPM, in the URI":         {npm + `/etc/passwd?\x22\x22\x`, false, `GET "/etc/passwd" 200 query="\"\""` + cut},
+		"NPM, after the peer":     {npm + `/" [Client 203.0.113.7] [Len`, true, `GET "/" 200` + src + cut},
+		"NPM, in the peer":        {npm + `/" [Client 203.0.11`, true, `GET "/" 200` + cut},
+		"Caddy, in the URI":       {js + `"method":"GET","uri":"/etc/passwd?a=\"b\u00`, false, `GET "/etc/passwd" 0` + src + ` port=7 query="a=\"b"` + cut},
+		"Caddy, in the headers":   {js + `"method":"GET","uri":"/","headers":{"User-Agent":["curl"],"X-Forwarded-For":["198.51.100.1"`, false, `GET "/" 0` + src + ` port=7 ua="curl"` + cut},
+		"Caddy, after the status": {js + `"method":"GET","uri":"/"},"status":404,"resp_headers":{"A`, true, `GET "/" 404` + src + ` port=7` + cut},
+		"Caddy, in the status":    {js + `"method":"GET","uri":"/"},"status":40`, true, `GET "/" 0` + src + ` port=7` + cut},
+		"Caddy, in the address":   {`{"logger":"http.log.access","request":{"remote_ip":"203.0.11`, true, "-"},
+		"Caddy, address, then cut": {`{"logger":"http.log.access","request":{"remote_ip":"203.0.113.7","x":"`, true,
+			`other "" 0` + src + cut},
+		"Caddy, other logger":         {`{"logger":"http.handlers","request":{"remote_ip":"203.0.113.7","uri":"/`, true, "-"},
+		"Caddy, logger not seen":      {`{"request":{"remote_ip":"203.0.113.7","uri":"/`, true, "-"},
+		"Caddy, not cut but no JSON":  {js + `"uri":"/"}} x`, false, "-"},
+		"Caddy, twice, then cut":      {js + `"remote_ip":"198.51.100.1","uri":"/`, true, "-"},
+		"no address, no request":      {`client - ` + strings.Repeat("a", 100), true, "-"},
+		"no log":                      {`connection from 203.0.113.7`, true, "-"},
+		"no address in a dash line":   {`x - y`, true, "-"},
+		"not cut, no time, no quotes": {`203.0.113.7 - something`, false, "-"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := line(tc.line)
+			r.Cut = tc.flag
+			q := Access(r)
+			if got := request(q); got != tc.want {
+				t.Errorf("Access(%q)\n got %s\nwant %s", tc.line, got, tc.want)
+			}
+			validRequest(t, q)
+		})
+	}
+}
+
+// Padding must not push what a request asks for behind the limits.
+func TestAccessFullPathAndQuery(t *testing.T) {
+	q := Access(line(before + `"GET ` + strings.Repeat("/", 1100) + `../../etc/passwd?a=` + strings.Repeat("a", 4100) + `&id=1'union+select HTTP/1.1" 200 1`))
+	if !strings.HasSuffix(q.Path, "/../../etc/passwd") || !strings.HasSuffix(q.Query, "union+select") {
+		t.Errorf("path of %d, query of %d bytes", len(q.Path), len(q.Query))
+	}
+	if len(q.Event.Http.Path) != 1024 {
+		t.Errorf("event path of %d bytes", len(q.Event.Http.Path))
+	}
+}
+
+// Caddy logs 0 if no handler wrote a response, and the client gets 200.
+func TestAccessCaddyStatus0(t *testing.T) {
+	q := Access(line(`{"logger":"http.log.access","status":0,"request":{"remote_ip":"203.0.113.7","method":"GET","uri":"/"}}`))
+	if got := request(q); got != `GET "/" 200 src=203.0.113.7` {
+		t.Errorf("got %s", got)
 	}
 }
