@@ -612,16 +612,20 @@ func recordOf(f map[string][]byte) (Record, bool) {
 	if pid, err := strconv.ParseInt(string(f["_PID"]), 10, 32); err == nil && pid > 0 {
 		r.PID = int(pid)
 	}
-	// The writer chooses _SOURCE_REALTIME_TIMESTAMP in some cases; journald
-	// sets the other.
+	r.Time = time.UnixMicro(entryTime(f))
+	return r, true
+}
+
+// entryTime returns the time of an entry in µs. The writer chooses
+// _SOURCE_REALTIME_TIMESTAMP in some cases; journald sets the other.
+func entryTime(f map[string][]byte) int64 {
 	at := microseconds(f["__REALTIME_TIMESTAMP"])
 	if src := microseconds(f["_SOURCE_REALTIME_TIMESTAMP"]); src > 0 {
 		if skew := maxTimeSkew.Microseconds(); src >= at-skew && src <= at+skew {
 			at = src
 		}
 	}
-	r.Time = time.UnixMicro(at)
-	return r, true
+	return at
 }
 
 // microseconds parses a time of journald. 0: missing or invalid.
