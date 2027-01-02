@@ -140,3 +140,28 @@ func TestTrustOfRealEntries(t *testing.T) {
 		}
 	}
 }
+
+// An entry without process fields names its program by the identifier, but not
+// if its unit is that of a container.
+func TestIdentifierNotOfAContainerUnit(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	for unit, want := range map[string]string{
+		"": "sshd", "ssh.service": "sshd", "session-3.scope": "sshd",
+		"docker-" + id + ".scope": "", "libpod-" + id + ".scope": "", "crio-" + id + ".scope": "",
+		"machine-web.scope": "", "lxc@101.service": "",
+	} {
+		for _, identifier := range []string{"sshd", "sudo"} {
+			f := fields("_UID", "0", "SYSLOG_IDENTIFIER", identifier)
+			if unit != "" {
+				f["_SYSTEMD_UNIT"] = []byte(unit)
+			}
+			w := want
+			if w != "" {
+				w = identifier
+			}
+			if trust, program, _ := trustOf(f); trust != TrustForgeable || program != w {
+				t.Errorf("unit %q, %s: got %d, %q, want %q", unit, identifier, trust, program, w)
+			}
+		}
+	}
+}
