@@ -120,7 +120,9 @@ func (r *runner) connections(ctx context.Context) {
 		}
 		r.notes.ok("the identity")
 		// It is tried all the same, because the clock of this host can be wrong.
-		if end := id.TLS.Certificates[0].Leaf.NotAfter; time.Now().After(end) {
+		end := id.TLS.Certificates[0].Leaf.NotAfter
+		if time.Now().After(end) {
+			d.last = maxDelay // trying more often does not help
 			r.notes.fail("the certificate", fmt.Errorf("it has expired at %s by the clock of this host; enroll it again (wt-sentry enroll --force)",
 				end.Format(time.RFC3339)))
 		}
@@ -229,9 +231,22 @@ func (r *runner) open(id *enroll.Identity) (*grpc.ClientConn, error) {
 		grpc.WithMaxHeaderListSize(maxHeader),
 		grpc.WithStaticStreamWindowSize(window), grpc.WithStaticConnWindowSize(window),
 	}
-	if r.dial != nil {
-		options = append(options, grpc.WithContextDialer(r.dial))
+	dial := r.dial
+	if dial == nil {
+		dial = func(ctx context.Context, address string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		}
 	}
+	// gRPC would connect again by itself when a call comes after the connection
+	// was lost, without our delay. It waits here until it is closed.
+	var used atomic.Bool
+	options = append(options, grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+		if used.Swap(true) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return dial(ctx, address)
+	}))
 	return enroll.NewClient(r.Address, options...)
 }
 
