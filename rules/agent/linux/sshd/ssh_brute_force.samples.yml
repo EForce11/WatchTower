@@ -1,6 +1,9 @@
-# Phase 0: presence/parseability only. Each event is a WES field map; the
-# engine (Phase 2) will treat a match entry as a burst of >= 5 failures.
 match:
-  - { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7, count: 5 }
+  - { repeat: 5, every: 15s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
 no_match:
-  - { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7, count: 4 }
+  - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+  # Slower than 5 in 60 s.
+  - { repeat: 50, every: 16s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+  # Lines that somebody else can write do not complete the count.
+  - - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+    - { after: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7, source_trust: forgeable } }
