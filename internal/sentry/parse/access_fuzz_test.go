@@ -228,6 +228,10 @@ func FuzzAccess(f *testing.F) {
 			if v == "" {
 				v = " HTTP/1.1"
 			}
+			// Go refuses a request without a method.
+			if m == "" {
+				m, wantMethod = "GET", "GET"
+			}
 			// A user name that holds the start of a request cannot be told
 			// from a forged line.
 			mayBeRefused = aRequest.MatchString(user)
