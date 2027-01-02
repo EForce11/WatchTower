@@ -36,6 +36,9 @@ type Record struct {
 	// Pos is the position after which reading goes on: the journal cursor, or
 	// "inode:offset". Empty if the record has none.
 	Pos string
+	// Cut: the line went on, and the rest of it is not in Text, nor in another
+	// record.
+	Cut bool
 }
 
 // Gap says that records are missing. The zero time and a Lost of 0 mean that

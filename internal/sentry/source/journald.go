@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -84,7 +85,9 @@ type Journald struct {
 	Positions *Positions
 	Log       *slog.Logger
 
-	counts exportCounts
+	counts  exportCounts
+	pieces  pieces
+	dropped atomic.Uint64 // entries that are later pieces of a line
 
 	// mu protects gaps, and that saved positions only go forward.
 	mu   sync.Mutex
@@ -129,6 +132,8 @@ func (j *Journald) Discarded() (cut, skipped uint64) {
 // must not be called twice at the same time.
 func (j *Journald) Run(ctx context.Context, out Sink) error {
 	j.setDefaults()
+	j.pieces = pieces{}
+	out = forgetting{out, &j.pieces}
 	p := j.savedPosition(out)
 	j.gaps = newHoles(p.last)
 	defer j.reportHoles(out)()
@@ -173,6 +178,21 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 			return err
 		}
 	}
+}
+
+// Pieces returns how many entries were dropped because they are, or may be,
+// the rest of a line that a logger cut.
+func (j *Journald) Pieces() uint64 { return j.dropped.Load() }
+
+// forgetting is a Sink that tells the pieces of each gap.
+type forgetting struct {
+	Sink
+	p *pieces
+}
+
+func (f forgetting) Gap(g Gap) { //nolint:gocritic // the interface wants a value
+	f.p.forget()
+	f.Sink.Gap(g)
 }
 
 // longestPause returns how long journalctl may print nothing. 0: any time.
@@ -277,9 +297,11 @@ func (j *Journald) entry(ctx context.Context, f map[string][]byte, p *position, 
 			j.mu.Lock()
 			j.gaps.restart(&c) // its number may have changed
 			j.mu.Unlock()
+			j.pieces.observe(f)
 			return nil
 		}
 		if p.before(at) {
+			j.pieces.observe(f)
 			return nil
 		}
 		p.pending = false
@@ -371,7 +393,13 @@ func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string,
 	if string(f["_SYSTEMD_UNIT"]) == ownUnit {
 		return false, nil
 	}
+	drop, cut := j.pieces.see(f)
+	if drop {
+		j.dropped.Add(1)
+		return false, nil
+	}
 	r, ok := recordOf(f)
+	r.Cut = r.Cut || cut
 	if !ok {
 		return false, nil
 	}
@@ -538,16 +566,26 @@ var wantedFields = map[string]bool{
 	"_UID": true, "_COMM": true, "_EXE": true, "_SYSTEMD_UNIT": true, "_PID": true,
 	"_SYSTEMD_CGROUP": true, "_TRANSPORT": true, "SYSLOG_IDENTIFIER": true,
 	"CONTAINER_NAME": true, "CONTAINER_ID": true, "CONTAINER_ID_FULL": true, "IMAGE_NAME": true,
+	"CONTAINER_PARTIAL_MESSAGE": true, "CONTAINER_PARTIAL_ORDINAL": true, "PRIORITY": true,
+	"_STREAM_ID": true, "_LINE_BREAK": true,
 }
 
 // recordOf turns an entry into a record. An entry without readable text gives
 // none.
 func recordOf(f map[string][]byte) (Record, bool) {
-	text := cleanText(f["MESSAGE"], maxText)
+	message := f["MESSAGE"]
+	cut := len(message) >= maxField // see ReadExport
+	if string(f["_COMM"]) == "conmon" {
+		message = bytes.TrimSuffix(message, []byte("\n"))
+	}
+	text := cleanText(message, 3*len(message)) // not cut
+	if len(text) > maxText {
+		text, cut = cleanText(message, maxText), true
+	}
 	if strings.Trim(text, "\uFFFD \t") == "" {
 		return Record{}, false
 	}
-	r := Record{Source: journaldSource, Text: text}
+	r := Record{Source: journaldSource, Text: text, Cut: cut}
 	r.Trust, r.Program, r.Container = trustOf(f)
 	if pid, err := strconv.ParseInt(string(f["_PID"]), 10, 32); err == nil && pid > 0 {
 		r.PID = int(pid)
