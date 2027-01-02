@@ -40,6 +40,7 @@ type reader struct {
 	appended time.Time // when it grew after it was first looked at
 
 	changed time.Time // time of change of the file when it was last at Path
+	form    *rotation // of the rotated name that it or the one before it had
 	until   time.Time // when an old file is given up
 }
 

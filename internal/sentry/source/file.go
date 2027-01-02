@@ -36,8 +36,10 @@ const (
 // file that was not seen being read is a gap, although it may have been.
 //
 // A rotated file has the name of the log with a number, a date or "old" after
-// it or before its extension. Numbers and dates in the names say which is
-// older; else the time of change does.
+// it; before its extension only a date or ".N". Numbers and dates in the names
+// say which is older; else the time of change does. What lay beside the log
+// while it was read is older, whatever the numbers say; after a restart the
+// times of change tell whether numbers grow or fall with time.
 //
 // The saved position is "inode:offset:hash", with the first 8 hex characters
 // of the SHA-256 of the last up to 64 bytes before the offset. A second one,
@@ -64,6 +66,9 @@ const (
 //     before is only known from the position of the old file. Without it they
 //     can be read again; there is a gap then.
 //   - A position at offset 0 proves no file: another one may have its inode.
+//   - Whether numbers in names grow or fall with time is read from the times
+//     of change. After a restart, with few files, a late line can mislead this:
+//     files are then read again, or not at all, without a gap.
 //
 // A File must not be copied, and Run must not be called twice at the same time.
 type File struct {
@@ -89,6 +94,7 @@ type File struct {
 	now                                       func() time.Time
 	newWatcher                                func() (*fsnotify.Watcher, error)
 	looks                                     atomic.Uint64
+	beforeOpen                                func(name string)
 }
 
 // Discarded returns how many lines were cut to 16 KiB and how many were
@@ -153,7 +159,12 @@ type tail struct {
 	spent, blocked time.Duration
 	missingAt      time.Time // when Path was first seen to be missing
 	done           []readFile
-	held           map[string]*heldGap
+	// The rotated files that are older than the open one, with their times of
+	// change, and that of the directory when they were listed. nil: not known,
+	// as after a restart.
+	older     map[fileID]time.Time
+	olderAsOf time.Time
+	held      map[string]*heldGap
 }
 
 func (f *File) newTail(out Sink) *tail {
