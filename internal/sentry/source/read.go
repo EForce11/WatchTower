@@ -232,7 +232,7 @@ func (t *tail) emit(ctx context.Context, r *reader, line []byte) error {
 	if !ok {
 		return nil
 	}
-	rec.Pos = r.position()
+	rec.Pos, rec.Cut = r.position(), r.discarding
 	start := t.now()
 	err := t.out.Record(ctx, rec)
 	t.blocked += t.now().Sub(start)
@@ -272,10 +272,11 @@ func (t *tail) flushLine(ctx context.Context, r *reader) error {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return readError{err}
 	}
-	line, _, _ := bytes.Cut(t.buf[:n], []byte("\n"))
+	line, _, whole := bytes.Cut(t.buf[:n], []byte("\n"))
 	if len(line) == 0 {
 		return nil
 	}
+	r.discarding = !whole // its rest, if it still comes
 	r.advance(line)
 	return t.emit(ctx, r, line)
 }

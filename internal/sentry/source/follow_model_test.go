@@ -127,7 +127,11 @@ const (
 
 // oldFiles fills the folder with what was rotated before the first start.
 func (m *tailModel) oldFiles() {
-	for range m.rng.IntN(4) {
+	n := m.rng.IntN(4)
+	if m.naming == namesAscending {
+		n += 3 // fewer do not show after a restart that the numbers grow
+	}
+	for range n {
 		line := "before" + strconv.Itoa(len(m.before))
 		m.before[line] = true
 		write(m.t, m.path, line+"\n")

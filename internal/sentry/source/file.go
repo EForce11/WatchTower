@@ -66,9 +66,9 @@ const (
 //     before is only known from the position of the old file. Without it they
 //     can be read again; there is a gap then.
 //   - A position at offset 0 proves no file: another one may have its inode.
-//   - Whether numbers in names grow or fall with time is read from the times
-//     of change. After a restart, with few files, a late line can mislead this:
-//     files are then read again, or not at all, without a gap.
+//   - Numbers in names that grow with time are only recognized after a restart
+//     if at least three files show it. With fewer, files are then read again,
+//     or not at all, without a gap.
 //
 // A File must not be copied, and Run must not be called twice at the same time.
 type File struct {
