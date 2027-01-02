@@ -22,9 +22,10 @@ const (
 
 // filePosition is a saved position.
 type filePosition struct {
-	ino  uint64
-	off  int64
-	hash string
+	ino   uint64
+	off   int64
+	hash  string // of the last bytes before off
+	birth int64  // when the file was made, in ns since 1970; 0: unknown
 }
 
 func hashOf(b []byte) string {
@@ -34,27 +35,60 @@ func hashOf(b []byte) string {
 
 func parsePosition(s string) *filePosition {
 	parts := strings.Split(s, ":")
-	if len(parts) != 3 || len(parts[2]) != 8 {
+	if len(parts) != 4 || len(parts[2]) != 8 {
 		return nil
 	}
 	ino, err1 := strconv.ParseUint(parts[0], 10, 64)
 	off, err2 := strconv.ParseInt(parts[1], 10, 64)
-	if err1 != nil || err2 != nil || off < 0 {
+	birth, err3 := strconv.ParseInt(parts[3], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || off < 0 {
 		return nil
 	}
-	return &filePosition{ino, off, parts[2]}
+	return &filePosition{ino, off, parts[2], birth}
 }
 
-func (r *reader) position() string { return fmt.Sprintf("%d:%d:%s", r.id.ino, r.off, hashOf(r.last)) }
+func (p *filePosition) String() string {
+	return fmt.Sprintf("%d:%d:%s:%d", p.ino, p.off, p.hash, p.birth)
+}
+
+func (r *reader) position() *filePosition {
+	if !r.birthRead {
+		r.birth, r.birthRead = birthOf(r.f), true
+	}
+	return &filePosition{r.id.ino, r.off, hashOf(r.last), r.birth}
+}
+
+// birthOf returns when f was made, in ns since 1970, or 0 if the file system
+// does not say so.
+func birthOf(f *os.File) int64 {
+	var st unix.Statx_t
+	err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BTIME, &st) //nolint:gosec // a descriptor fits
+	if err != nil || st.Mask&unix.STATX_BTIME == 0 {
+		return 0
+	}
+	return st.Btime.Sec*1e9 + int64(st.Btime.Nsec)
+}
 
 // save notes the position: nothing before it is left to read.
 func (t *tail) save(r *reader) {
 	r.saved = r.off
-	t.Positions.Set(r.key, r.position())
+	t.Positions.Set(r.key, r.position().String())
 }
 
-// matches reports whether f is the file of the position, as far as it was
-// read.
+// isFile reports whether f, which has the inode of the position, is its file.
+// A new file can have got the inode of one that was removed, as on ext4. Before
+// anything was read, only the time at which it was made tells them apart; if
+// that is unknown, it is not taken for the same.
+func (p *filePosition) isFile(f *os.File) bool {
+	birth := birthOf(f)
+	if p.birth == 0 || birth == 0 {
+		return p.off > 0 && p.matches(f)
+	}
+	return p.birth == birth && p.matches(f)
+}
+
+// matches reports whether f has the same bytes before the offset: it is the
+// file of the position, or a copy of it.
 func (p *filePosition) matches(f *os.File) bool {
 	b := make([]byte, min(p.off, checkLen))
 	if info, err := f.Stat(); err != nil || info.Size() < p.off {
@@ -119,7 +153,7 @@ func (t *tail) find(d *dir, p *filePosition) (*os.File, unix.Stat_t) {
 		if err != nil {
 			continue
 		}
-		if got.Ino == p.ino && p.matches(f) {
+		if got.Ino == p.ino && p.isFile(f) {
 			return f, got
 		}
 		_ = f.Close()
@@ -167,7 +201,7 @@ func (t *tail) open() bool {
 // it was saved for.
 func (t *tail) resume(d *dir) {
 	p := t.saved
-	if t.cur.id.ino == p.ino && p.matches(t.cur.f) {
+	if t.cur.id.ino == p.ino && p.isFile(t.cur.f) {
 		t.cur.moveTo(p.off)
 		return
 	}
