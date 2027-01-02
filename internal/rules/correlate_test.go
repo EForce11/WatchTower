@@ -16,7 +16,7 @@ const sec = time.Second
 // counting compiles an event_count of failures per address as C2.
 func counting(t *testing.T, n int) *feed {
 	t.Helper()
-	return &feed{e: mustCompile(t, outcome(1, "failure"), corr(2, fmt.Sprintf("type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: %d }", n), 1))}
+	return &feed{e: mustCompile(t, service(1, "failure"), corr(2, fmt.Sprintf("type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: %d }", n), 1))}
 }
 
 // checkState checks what must always hold for the state of an engine.
@@ -81,7 +81,7 @@ func TestEventCount(t *testing.T) {
 }
 
 func TestGreaterThan(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), corr(2, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gt: 2 }", 1))}
+	s := feed{e: mustCompile(t, service(1, "failure"), corr(2, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gt: 2 }", 1))}
 	for i, want := range []string{"", "", "C2"} {
 		if got := s.at(0, failure("i")); got != want {
 			t.Errorf("event %d: got %q", i, got)
@@ -91,7 +91,7 @@ func TestGreaterThan(t *testing.T) {
 
 // An event that matches two of the rules is one event.
 func TestEventCountsOnce(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), outcome(3, "fail*"), corr(2, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 2 }", 1, 3))}
+	s := feed{e: mustCompile(t, service(1, "failure"), service(3, "fail*"), corr(2, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 2 }", 1, 3))}
 	if s.at(0, failure("i")) != "" || s.at(0, failure("i")) != "C2" {
 		t.Error("an event is not counted once")
 	}
@@ -130,7 +130,7 @@ func TestEventIDsAreBounded(t *testing.T) {
 func TestGroupNeedsItsFields(t *testing.T) {
 	s := counting(t, 2)
 	for range 5 {
-		if got := s.at(0, Fields{"auth.outcome": "failure"}) + s.at(0, failure("")); got != "" {
+		if got := s.at(0, Fields{"auth.service": "failure"}) + s.at(0, failure("")); got != "" {
 			t.Fatal("events without an address are counted")
 		}
 	}
@@ -184,9 +184,9 @@ func TestWindowIsOneTimespan(t *testing.T) {
 		// The second window that has the event is the one that is full.
 		{"event_count", "type: event_count, condition: { gte: 4 }", []ev{{"a", 0}, {"a", 100}, {"a", 90}, {"a", 110}, {"a", 55}}, []int{55, 110}},
 		{"event_count", "type: event_count, condition: { gte: 4 }", []ev{{"a", 0}, {"a", 70}, {"a", 10}, {"a", 40}}, nil},
-		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
-		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"c", 60}, {"b", 30}}, []int{0, 60}},
-		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"b", 70}, {"c", 80}, {"a", 30}}, []int{30, 80}},
+		{"value_count", "type: value_count, condition: { field: auth.service, gte: 3 }", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
+		{"value_count", "type: value_count, condition: { field: auth.service, gte: 3 }", []ev{{"a", 0}, {"c", 60}, {"b", 30}}, []int{0, 60}},
+		{"value_count", "type: value_count, condition: { field: auth.service, gte: 3 }", []ev{{"a", 0}, {"b", 70}, {"c", 80}, {"a", 30}}, []int{30, 80}},
 		{"temporal", "type: temporal", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
 		{"temporal", "type: temporal", []ev{{"c", 0}, {"a", 60}, {"b", 30}}, []int{0, 60}},
 		{"temporal_ordered", "type: temporal_ordered", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
@@ -194,11 +194,11 @@ func TestWindowIsOneTimespan(t *testing.T) {
 		// The sequence fits, but not together with the event that arrives.
 		{"temporal_ordered", "type: temporal_ordered", []ev{{"c", 50}, {"b", 40}, {"a", 30}, {"a", 100}}, nil},
 	} {
-		s := feed{e: mustCompile(t, outcome(1, "a"), outcome(2, "b"), outcome(3, "c"),
+		s := feed{e: mustCompile(t, service(1, "a"), service(2, "b"), service(3, "c"),
 			corr(4, tc.body+", group-by: [src.ip], timespan: 60s", 1, 2, 3))}
 		var got []Finding
 		for i, e := range tc.evs {
-			got = s.full(100*sec+time.Duration(i), time.Duration(e.at)*sec, Fields{"auth.outcome": e.value, "src.ip": "i"})
+			got = s.full(100*sec+time.Duration(i), time.Duration(e.at)*sec, Fields{"auth.service": e.value, "src.ip": "i"})
 			checkState(t, s.e)
 		}
 		if tc.want == nil && got == nil {
@@ -288,7 +288,7 @@ func TestRepeat(t *testing.T) {
 	} {
 		// live, as a backlog, and with a clock that stands still
 		for mode, times := range map[string][2]time.Duration{"live": {1, 1}, "backlog": {0, 1}, "clock": {1, 0}} {
-			s := feed{e: mustCompile(t, outcome(1, "f*"), outcome(3, "'*e'"), corr(2, tc.body, tc.refs...))}
+			s := feed{e: mustCompile(t, service(1, "f*"), service(3, "'*e'"), corr(2, tc.body, tc.refs...))}
 			var found []int
 			for i := range 800 { // 10 s each
 				f := failure("i")
@@ -353,9 +353,9 @@ func TestTrustSplitsTheGroup(t *testing.T) {
 
 func TestValueCount(t *testing.T) {
 	user := func(name string) Fields {
-		return Fields{"auth.outcome": "failure", "src.ip": "i", "user.name": name}
+		return Fields{"auth.service": "failure", "src.ip": "i", "user.name": name}
 	}
-	s := feed{e: mustCompile(t, outcome(1, "failure"), corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: user.name, gte: 3 }", 1))}
+	s := feed{e: mustCompile(t, service(1, "failure"), corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: user.name, gte: 3 }", 1))}
 	for i, step := range []struct {
 		at         int
 		user, want string
@@ -372,10 +372,10 @@ func TestValueCount(t *testing.T) {
 }
 
 func TestValueCountKeepsNoText(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: http.path, gte: 1000 }", 1))}
+	s := feed{e: mustCompile(t, service(1, "failure"), corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: http.path, gte: 1000 }", 1))}
 	got := ""
 	for i := range 1000 {
-		got = s.at(0, Fields{"auth.outcome": "failure", "src.ip": "i", "http.path": fmt.Sprint(i)})
+		got = s.at(0, Fields{"auth.service": "failure", "src.ip": "i", "http.path": fmt.Sprint(i)})
 		if (got != "") != (i == 999) {
 			t.Fatalf("value %d: %q", i, got)
 		}
@@ -405,11 +405,11 @@ func TestTemporal(t *testing.T) {
 		// An attack that goes on does not push out the start of a sequence.
 		{"temporal_ordered", append(append([]string{a, b}, slices.Repeat([]string{a}, 50)...), c), 1, 52},
 	} {
-		s := feed{e: mustCompile(t, outcome(1, a), outcome(2, b), outcome(3, c),
+		s := feed{e: mustCompile(t, service(1, a), service(2, b), service(3, c),
 			corr(4, "type: "+tc.kind+", group-by: [src.ip], timespan: 60s", 1, 2, 3))}
 		got := -1
 		for i, v := range tc.steps {
-			if s.at(time.Duration(i*tc.gap)*sec, Fields{"auth.outcome": v, "src.ip": "i"}) != "" {
+			if s.at(time.Duration(i*tc.gap)*sec, Fields{"auth.service": v, "src.ip": "i"}) != "" {
 				got = i
 			}
 			checkState(t, s.e)
@@ -422,8 +422,8 @@ func TestTemporal(t *testing.T) {
 
 // One event cannot be both the first and the second.
 func TestOrderNeedsTwoEvents(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "x"), outcome(2, "x*"), corr(3, "type: temporal_ordered, group-by: [src.ip], timespan: 60s", 1, 2))}
-	ev := Fields{"auth.outcome": "x", "src.ip": "i"}
+	s := feed{e: mustCompile(t, service(1, "x"), service(2, "x*"), corr(3, "type: temporal_ordered, group-by: [src.ip], timespan: 60s", 1, 2))}
+	ev := Fields{"auth.service": "x", "src.ip": "i"}
 	if s.at(0, ev) != "" || s.at(0, ev) != "C3" {
 		t.Error("wrong")
 	}
@@ -448,11 +448,11 @@ func TestOrderOfLateEvents(t *testing.T) {
 		{"equal times, other arrival", []ev{{"b", 1}, {"a", 1}, {"c", 1}}, -1},
 		{"more than the window", []ev{{"c", 62}, {"b", 30}, {"a", 1}}, -1},
 	} {
-		s := feed{e: mustCompile(t, outcome(1, "a"), outcome(2, "b"), outcome(3, "c"),
+		s := feed{e: mustCompile(t, service(1, "a"), service(2, "b"), service(3, "c"),
 			corr(4, "type: temporal_ordered, group-by: [src.ip], timespan: 60s", 1, 2, 3))}
 		got := -1
 		for i, e := range tc.evs {
-			fs := s.full(100*sec+time.Duration(i), time.Duration(e.at)*sec, Fields{"auth.outcome": e.value, "src.ip": "i"})
+			fs := s.full(100*sec+time.Duration(i), time.Duration(e.at)*sec, Fields{"auth.service": e.value, "src.ip": "i"})
 			if fs != nil {
 				got = i
 				if len(fs[0].EventIDs) != 3 || fs[0].First.After(fs[0].Last) {
@@ -469,7 +469,7 @@ func TestOrderOfLateEvents(t *testing.T) {
 // loginAfterFailures compiles a brute force C3 and a success after it, C4.
 func loginAfterFailures(t *testing.T) *feed {
 	t.Helper()
-	return &feed{e: mustCompile(t, outcome(1, "failure"), outcome(2, "success"),
+	return &feed{e: mustCompile(t, service(1, "failure"), service(2, "success"),
 		corr(3, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 5 }", 1)+"custom: { generate: true }\n",
 		corr(4, "type: temporal_ordered, group-by: [src.ip], timespan: 10m", 3, 2))}
 }
@@ -515,7 +515,7 @@ func TestLoginAfterFewFailures(t *testing.T) {
 // While the inner condition does not hold any more, its events are none for
 // the outer rule.
 func TestInnerConditionEnds(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"),
+	s := feed{e: mustCompile(t, service(1, "failure"),
 		corr(2, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 3 }", 1)+"custom: { generate: false }\n",
 		corr(3, "type: event_count, group-by: [src.ip], timespan: 1h, condition: { gte: 3 }", 2))}
 	steps := []int{0, 1, 2, 50, 100, 150, 155, 156}
@@ -530,22 +530,22 @@ func TestInnerConditionEnds(t *testing.T) {
 }
 
 func TestGroupValuesAreNotAmbiguous(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), corr(2, "type: event_count, group-by: [user.name, src.ip], timespan: 60s, condition: { gte: 2 }", 1))}
+	s := feed{e: mustCompile(t, service(1, "failure"), corr(2, "type: event_count, group-by: [user.name, src.ip], timespan: 60s, condition: { gte: 2 }", 1))}
 	for _, p := range [][3]string{{"a|b", "c", ""}, {"a", "b|c", ""}, {"ab", "c", ""}, {"a", "bc", ""}, {"c", "a|b", ""}, {"b", "c", "a"}, {"a\x00", "c", ""}, {"a", "\x00c", ""}} {
-		if s.at(0, Fields{"auth.outcome": "failure", "user.name": p[0], "src.ip": p[1], "attrs.source_trust": p[2]}) != "" {
+		if s.at(0, Fields{"auth.service": "failure", "user.name": p[0], "src.ip": p[1], "attrs.source_trust": p[2]}) != "" {
 			t.Errorf("%q has the group of another", p)
 		}
 	}
 }
 
 func TestGroupValuesAreBounded(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), corr(2, "type: event_count, group-by: [user.name], timespan: 60s, condition: { gte: 2 }", 1))}
+	s := feed{e: mustCompile(t, service(1, "failure"), corr(2, "type: event_count, group-by: [user.name], timespan: 60s, condition: { gte: 2 }", 1))}
 	long := "x" + strings.Repeat("é", 4000)
-	s.at(0, Fields{"auth.outcome": "failure", "user.name": long})
-	if s.at(0, Fields{"auth.outcome": "failure", "user.name": long + "x"}) != "" {
+	s.at(0, Fields{"auth.service": "failure", "user.name": long})
+	if s.at(0, Fields{"auth.service": "failure", "user.name": long + "x"}) != "" {
 		t.Error("only the start of the value decides")
 	}
-	got := s.full(0, 0, Fields{"auth.outcome": "failure", "user.name": long})
+	got := s.full(0, 0, Fields{"auth.service": "failure", "user.name": long})
 	if len(got) != 1 {
 		t.Fatal("no finding")
 	}
@@ -588,8 +588,8 @@ func TestGroupInUseIsNotEvicted(t *testing.T) {
 }
 
 func TestEventOfTwoRulesHasOneID(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "x"), outcome(2, "x*"), corr(3, "type: temporal, group-by: [src.ip], timespan: 60s", 1, 2))}
-	ev := Fields{"auth.outcome": "x", "src.ip": "i"}
+	s := feed{e: mustCompile(t, service(1, "x"), service(2, "x*"), corr(3, "type: temporal, group-by: [src.ip], timespan: 60s", 1, 2))}
+	ev := Fields{"auth.service": "x", "src.ip": "i"}
 	s.full(0, 0, ev)
 	// An hour of these, and the finding comes again with the events before it,
 	// each of which is there twice.
@@ -605,7 +605,7 @@ func TestEventOfTwoRulesHasOneID(t *testing.T) {
 // A flood pushes out its own groups, not those of another rule or of events that
 // nobody can forge.
 func TestFloodEvictsItsOwnGroups(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), outcome(2, "success"),
+	s := feed{e: mustCompile(t, service(1, "failure"), service(2, "success"),
 		corr(3, "type: event_count, group-by: [src.ip], timespan: 1h, condition: { gte: 2 }", 1),
 		corr(4, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 2 }", 2))}
 	s.e.maxGroups = 20
@@ -633,7 +633,7 @@ func TestFloodEvictsItsOwnGroups(t *testing.T) {
 // The same holds for the limit of times: few groups with many times push out
 // their own.
 func TestManyTimesEvictTheirOwnGroups(t *testing.T) {
-	s := feed{e: mustCompile(t, outcome(1, "failure"), outcome(2, "success"),
+	s := feed{e: mustCompile(t, service(1, "failure"), service(2, "success"),
 		corr(3, "type: event_count, group-by: [src.ip], timespan: 1h, condition: { gte: 1000 }", 1),
 		corr(4, "type: event_count, group-by: [src.ip], timespan: 1h, condition: { gte: 2 }", 2))}
 	s.e.maxTimes = 3000
@@ -692,7 +692,7 @@ func TestContainersDoNotShareCounts(t *testing.T) {
 
 // One event can need more room than the two groups that each event removes.
 func TestGroupsThatAreOverAreNotEvicted(t *testing.T) {
-	texts := []string{outcome(1, "failure"), outcome(2, "success"),
+	texts := []string{service(1, "failure"), service(2, "success"),
 		corr(3, "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 2 }", 1)}
 	for i := range 5 {
 		texts = append(texts, corr(4+i, "type: event_count, group-by: [src.ip], timespan: 1h, condition: { gte: 2 }", 2))

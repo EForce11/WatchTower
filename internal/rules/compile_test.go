@@ -64,19 +64,19 @@ func TestCompileErrors(t *testing.T) {
 		{"star inside a pattern", det(1, sel+"  condition: 1 of s*l"), "s*l"},
 		{"reserved name", det(1, "  them: { class: x }\n  condition: them"), "them"},
 
-		{"unknown key", outcome(1, "x") + "severity: high\n", "severity"},
-		{"no title", strings.Replace(outcome(1, "x"), "title: D1", "title: ''", 1), "title"},
-		{"unknown custom key", outcome(1, "x") + "custom: { foo: 1 }\n", "foo"},
-		{"unknown requirement", outcome(1, "x") + "custom: { requires: [ebpf] }\n", "ebpf"},
+		{"unknown key", service(1, "x") + "severity: high\n", "severity"},
+		{"no title", strings.Replace(service(1, "x"), "title: D1", "title: ''", 1), "title"},
+		{"unknown custom key", service(1, "x") + "custom: { foo: 1 }\n", "foo"},
+		{"unknown requirement", service(1, "x") + "custom: { requires: [ebpf] }\n", "ebpf"},
 		{"expensive re", det(1, "  sel: { http.path|re: 'a.{0,100}b' }\n  condition: sel"), "http.path|re: the expression is too expensive"},
 		{"expensive re in another form", det(1, "  sel: { http.path|re: '(?i)(\\w{1,10}x){1,10}' }\n  condition: sel"), "expensive"},
 		{"expensive wildcards", det(1, "  sel: { http.path: 'a"+strings.Repeat("?", 200)+"' }\n  condition: sel"), "expensive"},
-		{"generate is text", outcome(1, "x") + "custom: { generate: 'true' }\n", "generate"},
-		{"generate false, but nobody references it", outcome(1, "x") + "custom: { generate: false }\n", "generate"},
-		{"unknown action", outcome(1, "x") + "custom: { response: { action: BAN_PERM, ttl: 1h } }\n", "BAN_PERM"},
-		{"response without ttl", outcome(1, "x") + "custom: { response: { action: BAN_TEMP } }\n", "ttl"},
-		{"response for too long", outcome(1, "x") + "custom: { response: { action: BAN_TEMP, ttl: 8d } }\n", "ttl"},
-		{"unknown response key", outcome(1, "x") + "custom: { response: { action: BAN_TEMP, ttl: 1h, x: y } }\n", "x: unknown"},
+		{"generate is text", service(1, "x") + "custom: { generate: 'true' }\n", "generate"},
+		{"generate false, but nobody references it", service(1, "x") + "custom: { generate: false }\n", "generate"},
+		{"unknown action", service(1, "x") + "custom: { response: { action: BAN_PERM, ttl: 1h } }\n", "BAN_PERM"},
+		{"response without ttl", service(1, "x") + "custom: { response: { action: BAN_TEMP } }\n", "ttl"},
+		{"response for too long", service(1, "x") + "custom: { response: { action: BAN_TEMP, ttl: 8d } }\n", "ttl"},
+		{"unknown response key", service(1, "x") + "custom: { response: { action: BAN_TEMP, ttl: 1h, x: y } }\n", "x: unknown"},
 		{"not a map", "- a\n", "map"},
 
 		{"unknown correlation key", count(ok + ", aliases: {}"), "aliases"},
@@ -110,9 +110,9 @@ func TestCompileErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := rulesFS(tc.rule)
 			if strings.Contains(tc.rule, "correlation:") {
-				fsys["base.yml"] = &fstest.MapFile{Data: []byte(outcome(1, "failure"))}
-				fsys["base3.yml"] = &fstest.MapFile{Data: []byte(outcome(3, "success"))}
-				fsys["core.yml"] = &fstest.MapFile{Data: []byte(outcome(4, "success") + "custom: { scope: core }\n")}
+				fsys["base.yml"] = &fstest.MapFile{Data: []byte(service(1, "failure"))}
+				fsys["base3.yml"] = &fstest.MapFile{Data: []byte(service(3, "success"))}
+				fsys["core.yml"] = &fstest.MapFile{Data: []byte(service(4, "success") + "custom: { scope: core }\n")}
 			}
 			e, _, err := Compile(fsys, tierA)
 			if err == nil || e != nil {
@@ -131,9 +131,67 @@ func TestCompileErrors(t *testing.T) {
 func TestCycle(t *testing.T) {
 	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 5 }"
 	const silent = "custom: { generate: false }\n"
-	_, _, err := Compile(rulesFS(outcome(1, "x"), corr(2, body, 1, 4)+silent, corr(3, body, 2)+silent, corr(4, body, 3)+silent), tierA)
+	_, _, err := Compile(rulesFS(service(1, "x"), corr(2, body, 1, 4)+silent, corr(3, body, 2)+silent, corr(4, body, 3)+silent), tierA)
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// What no event can have is an error, as the rule would be silent for ever.
+func TestImpossibleValues(t *testing.T) {
+	sel := func(s string) string { return det(1, "  sel: { "+s+" }\n  condition: sel") }
+	count := func(s string) string {
+		return service(1, "x") + "---\n" + corr(2, s+", timespan: 60s", 1)
+	}
+	for rule, want := range map[string]string{
+		sel("class: http"):                          `"D1": class: no event has "http", but: authentication, http_activity, `,
+		sel("class: unspecified"):                   "class",
+		sel("class: [http_activity, htp_activity]"): "htp_activity",
+		sel("class: 'htp*'"):                        "htp*",
+		sel("class: 'http??'"):                      "http??",
+		sel("class|contains: htp"):                  "class|contains",
+		sel("class|contains|all: [http, file]"):     "class|contains|all",
+		sel("class|re: HTTP"):                       "class|re",
+		sel("class|cidr: 0.0.0.0/0"):                "class|cidr",
+		sel("auth.outcome: failed"):                 "but: success, failure",
+		sel("source_trust: forged"):                 "but: forgeable, container",
+		sel("http.status: '0404'"):                  "but: a number from 100 to 999",
+		sel("http.status: 404.0"):                   "404.0",
+		sel("http.status: 40"):                      "http.status",
+		sel("http.status: 4040"):                    "http.status",
+		sel("http.status|startswith: 04"):           "http.status",
+		sel("http.status: '4??0'"):                  "http.status",
+		sel("src.ip: '2001:DB8:0::1'"):              "src.ip: write 2001:DB8:0::1 as 2001:db8::1",
+		sel("src.ip: '2001:DB8::1'"):                "as 2001:db8::1",
+		sel("src.ip: '::ffff:203.0.113.7'"):         "as 203.0.113.7",
+		sel("src.ip: 'fe80::1%eth0'"):               "as fe80::1",
+		sel("src.ip: [203.0.113.7, 203.0.113.07]"):  "203.0.113.07 is no IP address",
+		sel("src.ip: 10.0.0.0/8"):                   "10.0.0.0/8 is no IP address",
+		sel("src.ip: localhost"):                    "src.ip: localhost",
+		sel("src.ip|cidr: '2001:DB8::/32'"):         "src.ip|cidr: write 2001:DB8::/32 as 2001:db8::/32",
+		sel("src.ip|cidr: '2001:db8:0::/32'"):       "as 2001:db8::/32",
+
+		count("type: value_count, group-by: [user.name, src.ip], condition: { field: src.ip, gte: 2 }"): `"C2": src.ip: `,
+		count("type: value_count, group-by: [address], condition: { field: src.ip, gte: 2 }"):           "src.ip: ",
+		count("type: value_count, group-by: [src.ip], condition: { field: source_trust, gte: 2 }"):      "source_trust: ",
+		count("type: value_count, group-by: [src.ip], condition: { field: auth.outcome, gte: 3 }"):      "auth.outcome: ",
+		count("type: event_count, group-by: [src.ip, source_trust], condition: { gte: 2 }"):             `"C2": source_trust: `,
+	} {
+		fsys := rulesFS(rule)
+		fsys[mappingFile].Data = append(fsys[mappingFile].Data, "address: src.ip\n"...)
+		_, _, err := Compile(fsys, tierA)
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "0.yml") {
+			t.Errorf("%s\ngot %v, want %q", rule, err, want)
+		}
+	}
+	for _, rule := range []string{
+		sel("class: [HTTP_Activity, 'auth*']"), sel("class|contains: _activity"), sel("class|re: '^http_'"), sel("class|contains|all: [http, act]"),
+		sel("auth.outcome: success"), sel("source_trust: container"),
+		sel("http.status: [404, '5??', '40*']"), sel("http.status|startswith: 4"), sel("http.status|re: '^[45]'"),
+		sel("src.ip: [203.0.113.7, 2001:db8::1, '10.*']"), sel("src.ip|startswith: '10.'"), sel("src.ip|cidr: [10.0.0.0/8, '2001:db8::/32']"),
+		count("type: value_count, group-by: [src.ip], condition: { field: auth.outcome, gte: 2 }"),
+	} {
+		mustCompile(t, rule)
 	}
 }
 
@@ -146,7 +204,7 @@ func TestReferencedCorrelationMustSayGenerate(t *testing.T) {
 		"custom: { generate: false }\n": "C3",
 		"custom: { generate: true }\n":  "C2 C3",
 	} {
-		e, _, err := Compile(rulesFS(outcome(1, "failure"), corr(2, body, 1)+custom, corr(3, body, 2)), tierA)
+		e, _, err := Compile(rulesFS(service(1, "failure"), corr(2, body, 1)+custom, corr(3, body, 2)), tierA)
 		if want == "error" {
 			if err == nil || !strings.Contains(err.Error(), "C2") || !strings.Contains(err.Error(), "generate") {
 				t.Errorf("%q: %v", custom, err)
@@ -174,7 +232,7 @@ func TestOrdinaryExpressionsAreAccepted(t *testing.T) {
 }
 
 func TestMetadataIsAccepted(t *testing.T) {
-	rule := outcome(1, "failure") + `status: experimental
+	rule := service(1, "failure") + `status: experimental
 description: text
 references: [a]
 author: me
@@ -192,7 +250,7 @@ license: MIT
 }
 
 func TestMappingToAnUnknownPath(t *testing.T) {
-	fsys := rulesFS(outcome(1, "x"))
+	fsys := rulesFS(service(1, "x"))
 	fsys[mappingFile] = &fstest.MapFile{Data: []byte("auth.outcome: auth.outcomes\n")}
 	if _, _, err := Compile(fsys, tierA); err == nil || !strings.Contains(err.Error(), "auth.outcomes") {
 		t.Fatalf("got %v", err)
@@ -202,11 +260,11 @@ func TestMappingToAnUnknownPath(t *testing.T) {
 func TestInactive(t *testing.T) {
 	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 1 }"
 	texts := []string{
-		outcome(1, "failure") + "custom: { requires: [process_exec] }\n",
+		service(1, "failure") + "custom: { requires: [process_exec] }\n",
 		corr(2, body, 1, 4) + "custom: { generate: false }\n",
 		corr(3, body, 2),
-		outcome(4, "failure"),
-		outcome(5, "failure"),
+		service(4, "failure"),
+		service(5, "failure"),
 	}
 	for _, tier := range []synapsev1.CollectorTier{tierC, synapsev1.CollectorTier_COLLECTOR_TIER_UNSPECIFIED} {
 		e, inactive, err := Compile(rulesFS(texts...), tier)
@@ -232,7 +290,7 @@ func TestInactive(t *testing.T) {
 }
 
 func TestCoreRulesAreCheckedButNotLoaded(t *testing.T) {
-	core := outcome(1, "failure") + "custom: { scope: core }\n"
+	core := service(1, "failure") + "custom: { scope: core }\n"
 	e, inactive, err := Compile(rulesFS(core), tierA)
 	if err != nil || len(inactive) != 0 {
 		t.Fatal(err, inactive)
@@ -240,7 +298,7 @@ func TestCoreRulesAreCheckedButNotLoaded(t *testing.T) {
 	if got := (&feed{e: e}).at(0, failure("i")); got != "" {
 		t.Errorf("got %q", got)
 	}
-	if _, _, err := Compile(rulesFS(strings.Replace(core, "auth.outcome", "bogus", 1)), tierA); err == nil {
+	if _, _, err := Compile(rulesFS(strings.Replace(core, "auth.service", "bogus", 1)), tierA); err == nil {
 		t.Error("a broken core rule is accepted")
 	}
 }
@@ -248,7 +306,7 @@ func TestCoreRulesAreCheckedButNotLoaded(t *testing.T) {
 func TestReferencedRuleIsSilent(t *testing.T) {
 	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 2 }"
 	for custom, want := range map[string]string{"": "", "custom: { generate: true }\n": "D1"} {
-		s := feed{e: mustCompile(t, outcome(1, "failure")+custom, corr(2, body, 1))}
+		s := feed{e: mustCompile(t, service(1, "failure")+custom, corr(2, body, 1))}
 		if got := s.at(0, failure("i")); got != want {
 			t.Errorf("%q: got %q, want %q", custom, got, want)
 		}
@@ -322,10 +380,10 @@ func TestEmbeddedRulesCompile(t *testing.T) {
 
 // Whatever a rule file says, Compile returns, and what it accepts can be used.
 func FuzzCompile(f *testing.F) {
-	f.Add(outcome(1, "failure"), "a", "b")
+	f.Add(service(1, "failure"), "a", "b")
 	f.Add(det(1, "  a: { class|contains|all: ['x*', 'y?'] }\n  b: [{ src.ip|cidr: 10.0.0.0/8 }]\n  condition: 1 of a* and not (b or all of them)"), "x", "10.0.0.1")
-	f.Add(outcome(1, "a")+"---\n"+corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: class, gt: 1 }", 1), "a", "b")
-	f.Add(outcome(1, "a")+"---\n"+outcome(3, "b")+"---\n"+corr(2, "type: temporal_ordered, group-by: [src.ip], timespan: 1h", 1, 3), "a", "b")
+	f.Add(service(1, "a")+"---\n"+corr(2, "type: value_count, group-by: [src.ip], timespan: 60s, condition: { field: class, gt: 1 }", 1), "a", "b")
+	f.Add(service(1, "a")+"---\n"+service(3, "b")+"---\n"+corr(2, "type: temporal_ordered, group-by: [src.ip], timespan: 1h", 1, 3), "a", "b")
 	f.Fuzz(func(t *testing.T, rule, a, b string) {
 		e, _, err := Compile(rulesFS(rule), tierA)
 		if (e == nil) == (err == nil) {
@@ -336,7 +394,7 @@ func FuzzCompile(f *testing.F) {
 		}
 		s := feed{e: e}
 		for i, v := range []string{a, b, a, b} {
-			s.at(time.Duration(i)*time.Second, Fields{"auth.outcome": v, "class": v, "src.ip": b, "http.path": a})
+			s.at(time.Duration(i)*time.Second, Fields{"auth.service": v, "class": v, "src.ip": b, "http.path": a})
 		}
 		checkState(t, e)
 	})

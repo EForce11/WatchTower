@@ -71,11 +71,13 @@ func (v *value) lowerCase() string {
 
 // fieldMatcher compares one field. A missing field does not match.
 type fieldMatcher struct {
-	field string // Sigma name
-	slot  int
-	all   bool // all tests must hold, not one
-	tests []test
-	slow  bool
+	field     string // Sigma name
+	modifiers string
+	slot      int
+	all       bool // all tests must hold, not one
+	values    []string
+	tests     []test // one for each value
+	slow      bool
 }
 
 // test is the comparison with one value of a rule.
@@ -83,15 +85,24 @@ type test func(v *value) bool
 
 func (m *fieldMatcher) match(ev *event) bool {
 	v := &(*ev)[m.slot]
-	if v.text == "" {
-		return false
-	}
+	return v.text != "" && m.matchValue(v)
+}
+
+func (m *fieldMatcher) matchValue(v *value) bool {
 	for _, t := range m.tests {
 		if t(v) != m.all {
 			return !m.all
 		}
 	}
 	return m.all
+}
+
+// key returns the field with its modifiers, as the rule has it.
+func (m *fieldMatcher) key() string {
+	if m.modifiers == "" {
+		return m.field
+	}
+	return m.field + "|" + m.modifiers
 }
 
 // parseDetection returns the detection and the names of its fields.
@@ -225,7 +236,7 @@ func parseField(e entry) (*fieldMatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &fieldMatcher{field: name, all: all, slow: kind == "re"}
+	m := &fieldMatcher{field: name, modifiers: mods, values: values, all: all, slow: kind == "re"}
 	for _, v := range values {
 		t, err := build(v)
 		if err != nil {
@@ -273,8 +284,8 @@ func cidrTest(s string) (test, error) {
 	if p.Addr().Is4In6() {
 		return nil, fmt.Errorf("write %s as a network of IPv4", s)
 	}
-	if p != p.Masked() {
-		return nil, fmt.Errorf("the network of %s is %s", s, p.Masked())
+	if want := p.Masked().String(); s != want {
+		return nil, fmt.Errorf("write %s as %s", s, want)
 	}
 	return func(v *value) bool {
 		a, err := netip.ParseAddr(v.text)
