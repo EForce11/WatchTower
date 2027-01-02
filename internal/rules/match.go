@@ -249,7 +249,9 @@ func parseField(e entry) (*fieldMatcher, error) {
 
 // maxProgram is the largest program of an expression, in instructions. RE2 can
 // take time for each instruction at each byte, and a client can send 16 KiB. An
-// ordinary expression has 15 to 80, and .{0,100} alone has 200.
+// ordinary expression has 15 to 80, and .{0,100} alone has 200. This only keeps
+// out the worst: what is accepted can take 30 ms (see BenchmarkExpression). A
+// bound of 1 or 2 ms would refuse ordinary lists of commands too.
 const maxProgram = 100
 
 // compileRegexp refuses what would be expensive.
