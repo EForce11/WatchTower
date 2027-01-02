@@ -156,6 +156,16 @@ func TestLoadDirMultiDocAndDefaults(t *testing.T) {
 	}
 }
 
+// A rule that was commented out must not disappear in silence.
+func TestLoadDirFileWithoutARule(t *testing.T) {
+	for _, text := range []string{"", "# title: x\n", "---\n", "---\n# title: x\n"} {
+		_, err := LoadDir(fstest.MapFS{"a.yml": &fstest.MapFile{Data: []byte(text)}})
+		if err == nil || !strings.Contains(err.Error(), "a.yml") {
+			t.Errorf("%q: got %v", text, err)
+		}
+	}
+}
+
 func TestLoadDirRejectsYamlExtension(t *testing.T) {
 	fsys := fstest.MapFS{
 		"a.yaml":           &fstest.MapFile{Data: []byte(detRule(idA, "low", "", "user.name"))},

@@ -18,7 +18,7 @@ Sigma-compatible YAML rules (see docs/architecture.md section 4.2).
   high, critical.
 - Everything is strict: an unknown key, field, modifier or requirement, and a
   selection that the condition does not use, are errors. So is a rule file with
-  the ending `.yaml`.
+  the ending `.yaml`, or without a rule.
 - `embed.go` builds the rules into the binaries.
 
 These keys of Sigma are accepted and have no effect: `status`, `description`,
@@ -127,9 +127,11 @@ An entry is an event, a sequence, or a list of these that runs in order. Events
 have the field names of `wes-mapping.yaml`. `repeat`, `every` and `after` (a
 pause before the first event) are optional. Each entry runs on a fresh engine
 with all rules. A rule that gives no finding of its own must match instead.
+Every rule, also one of Core and each rule of a file with several, needs at least
+one entry of `match` that it finds.
 
-Both keys are required and must be lists; write `[]` for an empty one (a bare
-`match:` is null and is rejected).
+Both keys are required and must be lists; write `[]` if there is no `no_match` (a
+bare `no_match:` is null and is rejected).
 
 ## Checking
 

@@ -132,6 +132,9 @@ func parseRules(p string, b []byte) ([]Rule, []error) {
 		r.Path = p
 		out = append(out, r)
 	}
+	if out == nil && errs == nil {
+		errs = append(errs, fmt.Errorf("%s: there is no rule in the file", p))
+	}
 	return out, errs
 }
 
