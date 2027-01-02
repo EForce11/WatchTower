@@ -152,4 +152,8 @@ func TestDetectionFinding(t *testing.T) {
 		f.Response.Action.String() != "ACTION_BAN_TEMP" || f.Response.TTL.Minutes() != 15 {
 		t.Fatalf("%+v %+v", f, f.Response)
 	}
+	f.Response.TTL = 0
+	if again := s.full(1, 1, Fields{"auth.service": "failure"}); len(again) != 1 || again[0].Response.TTL.Minutes() != 15 {
+		t.Errorf("a changed finding changed the rule: %+v", again)
+	}
 }

@@ -22,8 +22,8 @@ Sigma-compatible YAML rules (see docs/architecture.md section 4.2).
 - `embed.go` builds the rules into the binaries.
 
 These keys of Sigma are accepted and have no effect: `status`, `description`,
-`references`, `author`, `date`, `modified`, `tags`, `falsepositives`, `related`,
-`license` and `logsource`. **`logsource` is not matched:** say in the detection
+`references`, `author`, `date`, `modified`, `tags`, `falsepositives`, `fields`,
+`related`, `license` and `logsource`. **`logsource` is not matched:** say in the detection
 which events are meant, for example `class: authentication, auth.service: sshd`.
 
 ## Detection

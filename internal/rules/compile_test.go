@@ -177,6 +177,7 @@ func TestImpossibleValues(t *testing.T) {
 		count("type: value_count, group-by: [src.ip], condition: { field: source_trust, gte: 2 }"):      "source_trust: ",
 		count("type: value_count, group-by: [src.ip], condition: { field: auth.outcome, gte: 3 }"):      "auth.outcome: ",
 		count("type: event_count, group-by: [src.ip, source_trust], condition: { gte: 2 }"):             `"C2": source_trust: `,
+		count("type: event_count, group-by: [src.ip, http.query], condition: { gte: 2 }"):               `"C2": http.query: `,
 	} {
 		fsys := rulesFS(rule)
 		fsys[mappingFile].Data = append(fsys[mappingFile].Data, "address: src.ip\n"...)
@@ -244,6 +245,7 @@ falsepositives: [typo]
 logsource: { product: linux }
 related: [{ id: x, type: derived }]
 license: MIT
+fields: [src.ip]
 `
 	if got := (&feed{e: mustCompile(t, rule)}).at(0, failure("i")); got != "D1" {
 		t.Fatalf("got %q", got)
