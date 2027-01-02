@@ -144,8 +144,22 @@ func (t *tail) listRotated(d *dir) (files []rotatedFile, complete bool) {
 			files = append(files, rotatedFile{name, st, form})
 		}
 	}
+	files = withoutUnfinished(files)
 	sortRotated(files)
 	return files, !cut && err == nil
+}
+
+// withoutUnfinished leaves out the compressed files whose original is there.
+// Such a copy is usually still being written, and until it is finished its time
+// of change is now, so that it would seem to be the newest.
+func withoutUnfinished(files []rotatedFile) []rotatedFile {
+	originals := make(map[string]bool, len(files))
+	for i := range files {
+		originals[files[i].name] = true
+	}
+	return slices.DeleteFunc(files, func(f rotatedFile) bool { //nolint:gocritic // the function wants a value
+		return isCompressed(f.name) && originals[strings.TrimSuffix(f.name, filepath.Ext(f.name))]
+	})
 }
 
 // sortRotated orders the files, the oldest first.

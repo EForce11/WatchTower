@@ -1,8 +1,11 @@
 package source
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestRotationName(t *testing.T) {
@@ -63,5 +66,31 @@ func TestRotationOrder(t *testing.T) {
 				t.Errorf("got %s at %d, want %s", got[i].name, i, want[i].name)
 			}
 		}
+	}
+}
+
+// While a file is compressed, its copy has the time of now. With numbers that
+// grow, this once turned the order around, and a file was lost without a gap.
+func TestUnfinishedCopyIsNoRotatedFile(t *testing.T) {
+	path := newLog(t, "")
+	for i, name := range []string{".27.gz", ".28.gz", ".29", ".30"} {
+		write(t, path+name, "x\n")
+		at := time.Unix(1700000000+int64(i), 0)
+		must(t, os.Chtimes(path+name, at, at))
+	}
+	write(t, path+".29.gz", "unfinis")
+	tl := testFile(t, path).newTail(&sink{})
+	d, err := openDir(filepath.Dir(path), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	files, _ := tl.listRotated(d)
+	got := make([]string, 0, len(files))
+	for i := range files {
+		got = append(got, files[i].name)
+	}
+	if want := []string{"access.log.27.gz", "access.log.28.gz", "access.log.29", "access.log.30"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
