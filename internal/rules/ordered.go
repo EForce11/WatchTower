@@ -27,11 +27,11 @@ func (a *step) before(b *step) bool {
 }
 
 // addSteps counts an event for temporal_ordered.
-func (g *group) addSteps(m *moment, w window, occurs []bool, ev *evidence) bool {
+func (g *group) addSteps(m *moment, around window, occurs []bool, ev *evidence) bool {
 	c := g.list.corr
-	g.steps = slices.DeleteFunc(g.steps, func(s step) bool { return s.arrived < w.alive })
+	g.steps = slices.DeleteFunc(g.steps, func(s step) bool { return s.arrived < around.alive })
 	for i := range g.steps {
-		if s := &g.steps[i]; s.oldest < w.alive {
+		if s := &g.steps[i]; s.oldest < around.alive {
 			s.start, s.oldest = never, s.arrived
 		}
 	}
@@ -46,7 +46,7 @@ func (g *group) addSteps(m *moment, w window, occurs []bool, ev *evidence) bool 
 		}
 	}
 	g.connect(len(c.refs))
-	holds := g.sequence(w, len(c.refs)-1, ev)
+	holds := g.sequence(m, c.span, len(c.refs)-1, ev)
 	g.trim(c)
 	return holds
 }
@@ -70,12 +70,13 @@ func (g *group) connect(rules int) {
 	}
 }
 
-// sequence looks in the window for the sequence to the last rule that began last.
-func (g *group) sequence(w window, last int, ev *evidence) bool {
+// sequence looks for the sequence to the last rule that began last and that lies,
+// together with the event, in one timespan.
+func (g *group) sequence(m *moment, span int64, last int, ev *evidence) bool {
 	var best *step
 	for i := range g.steps {
 		s := &g.steps[i]
-		if s.rule == last && s.start >= w.from && s.at <= w.to && (best == nil || s.start > best.start) {
+		if s.rule == last && s.start != never && max(s.at, m.at)-min(s.start, m.at) <= span && (best == nil || s.start > best.start) {
 			best = s
 		}
 	}

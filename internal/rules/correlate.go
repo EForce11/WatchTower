@@ -53,16 +53,17 @@ type moment struct {
 	id      binaryID
 }
 
-// window says what counts together with the newest event of a group. The own
-// times decide, so that a backlog is judged like live events. The arrivals only
-// limit for how long something is kept, and that a clock that was set back does
-// not join what is hours apart.
+// window says what counts together. The own times decide, so that a backlog is
+// judged like live events. The arrivals only limit for how long something is
+// kept, and that a clock that was set back does not join what is hours apart.
 type window struct {
 	from, to int64 // own times
 	alive    int64 // the earliest arrival
 }
 
-func (c *correlator) window(m *moment) window {
+// around has all that can count together with an event. It is two timespans long,
+// so not all in it counts together: that must lie in one timespan.
+func (c *correlator) around(m *moment) window {
 	return window{from: m.at - c.span, to: m.at + c.span, alive: m.arrived - 2*c.span}
 }
 

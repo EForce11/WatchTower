@@ -67,7 +67,7 @@ func (m *model) eval(now, at time.Duration, f Fields) (occurs, found []bool) {
 		if pause {
 			delete(m.found[i], h.group)
 		}
-		if occurs[i] = r.holds(window); !occurs[i] {
+		if occurs[i] = r.holdsInSpan(window); !occurs[i] {
 			continue
 		}
 		last, ok := m.found[i][h.group]
@@ -94,6 +94,24 @@ func (r *modelRule) hit(now, at time.Duration, f Fields, occurs []bool) (h hit, 
 		h.refs = append(h.refs, occurs[ref])
 	}
 	return h, counts && slices.Contains(h.refs, true)
+}
+
+// holdsInSpan gets what is at most a span away from the newest event, which is
+// the first. What counts together must lie in one span that has the newest event
+// too. If there is such a span, there is one that begins with an event.
+func (r *modelRule) holdsInSpan(near []hit) bool {
+	return slices.ContainsFunc(near, func(first hit) bool {
+		if first.at > near[0].at {
+			return false
+		}
+		var span []hit
+		for _, h := range near {
+			if h.at >= first.at && h.at <= first.at+r.span {
+				span = append(span, h)
+			}
+		}
+		return r.holds(span)
+	})
 }
 
 // holds gets the newest event first, and then the others as they arrived.
