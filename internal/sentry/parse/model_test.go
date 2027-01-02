@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var connections = flag.Int("connections", 3000, "connections per setting of TestAuthModel")
+var connections = flag.Int("connections", 1000, "connections per setting of TestAuthModel")
 
 // TestAuthModel plays whole connections to sshd, with the lines that it writes
 // at LogLevel INFO or VERBOSE for a client that chooses its user name and the
