@@ -32,6 +32,7 @@ func testFile(t *testing.T, path string) *File {
 		Positions: openPositions(t, filepath.Join(t.TempDir(), "positions.json")),
 		interval:  10 * time.Millisecond, retry: 10 * time.Millisecond, merge: time.Millisecond,
 		linger: 20 * time.Millisecond, maxLinger: time.Minute,
+		settle: time.Nanosecond,
 	}
 }
 
@@ -525,17 +526,18 @@ func TestFileRestart(t *testing.T) {
 	gone := map[string]func(t *testing.T, path string){
 		"deleted": func(t *testing.T, path string) { must(t, os.Remove(path)) },
 		"compressed": func(t *testing.T, path string) {
-			must(t, os.Rename(path, path+".1.gz"))
+			must(t, os.Rename(path, path+".1"))
+			gzipped(t, path+".1")
 		},
 		"renamed to another name": func(t *testing.T, path string) {
-			must(t, os.Rename(path, filepath.Join(filepath.Dir(path), "other")))
+			must(t, os.Rename(path, filepath.Join(t.TempDir(), "other")))
 		},
 	}
 	for name, remove := range gone {
 		t.Run(name, func(t *testing.T) {
 			path, f, s := stopped(t)
 			// Keeps the inode in use, so that the new file gets another one.
-			keep := filepath.Join(filepath.Dir(path), "keep")
+			keep := filepath.Join(t.TempDir(), "keep")
 			must(t, os.Link(path, keep))
 			remove(t, path)
 			write(t, path, "new\n")
@@ -544,6 +546,16 @@ func TestFileRestart(t *testing.T) {
 			wantGap(t, s, path, "no longer")
 		})
 	}
+	// Inode and hash show the file, whatever its name is.
+	t.Run("renamed within the folder", func(t *testing.T) {
+		path, f, s := stopped(t)
+		write(t, path, "two\n")
+		must(t, os.Rename(path, filepath.Join(filepath.Dir(path), "other")))
+		write(t, path, "new\n")
+		followFile(t, f, s)
+		wantTexts(t, s, "one", "two", "new")
+		noGap(t, s)
+	})
 	t.Run("rotated twice", func(t *testing.T) {
 		path, f, s := stopped(t)
 		old := time.Now().Add(-time.Hour)

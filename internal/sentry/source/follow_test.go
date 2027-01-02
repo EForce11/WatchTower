@@ -169,7 +169,7 @@ func TestFileCompressedBetween(t *testing.T) {
 	for name, c := range map[string]struct {
 		middle string
 		gap    bool
-	}{"unread": {"lost\n", true}, "nothing between": {"", false}, "empty between": {"-", false}} {
+	}{"unread": {"lost\n", true}, "nothing between": {"", false}, "empty between": {"-", true}} {
 		t.Run(name, func(t *testing.T) {
 			path := newLog(t, "")
 			f, s := testFile(t, path), &sink{}
@@ -197,32 +197,6 @@ func TestFileCompressedBetween(t *testing.T) {
 	}
 }
 
-// All was read, then the file was compressed while Sentry was stopped.
-func TestFileRestartAfterCompression(t *testing.T) {
-	path := newLog(t, "")
-	f, s := testFile(t, path), &sink{}
-	stop := followFile(t, f, s)
-	started(t, f)
-	write(t, path, "one\n")
-	wantTexts(t, s, "one")
-	stop()
-	must(t, os.Rename(path, path+".1"))
-	gzipped(t, path+".1")
-	write(t, path, "")
-	stop = followFile(t, f, s)
-	write(t, path, "new\n")
-	wantTexts(t, s, "one", "new")
-	noGap(t, s)
-	stop()
-	write(t, path, "unread\n")
-	must(t, os.Rename(path, path+".1"), os.Remove(path+".1.gz"))
-	gzipped(t, path+".1")
-	write(t, path, "newer\n")
-	followFile(t, f, s)
-	wantTexts(t, s, "one", "new", "newer")
-	wantGap(t, s, path, "no longer")
-}
-
 func TestFileTooManyFiles(t *testing.T) {
 	path := newLog(t, "")
 	for i := range maxDirEntries + 100 {
@@ -236,7 +210,7 @@ func TestFileTooManyFiles(t *testing.T) {
 	must(t, os.Rename(path, path+".1"))
 	write(t, path, "new\n")
 	waitFor(t, func() bool { return lastText(s) == "new" })
-	wantGap(t, s, path, "too many files")
+	wantGap(t, s, path, "cannot all be seen")
 }
 
 // A file with a huge hole is not read byte by byte.
@@ -457,7 +431,7 @@ func TestFileDeletedIsClosed(t *testing.T) {
 	write(t, path, "back\n")
 	followFile(t, f, s)
 	wantTexts(t, s, "one", "half", "back")
-	noGap(t, s)
+	wantGap(t, s, path, "no longer")
 }
 
 // Log lines and gaps of one kind come at most once a minute.
@@ -521,8 +495,8 @@ func TestFileOtherEvents(t *testing.T) {
 func TestFileDefaults(t *testing.T) {
 	var f File
 	f.setDefaults()
-	got := []time.Duration{f.interval, f.retry, f.merge, f.linger, f.maxLinger, f.keep, f.backlog, f.quiet}
-	want := []time.Duration{2 * time.Second, 30 * time.Second, 100 * time.Millisecond, time.Second, 30 * time.Second, time.Hour, 10 * time.Minute, time.Minute}
+	got := []time.Duration{f.interval, f.retry, f.merge, f.linger, f.maxLinger, f.keep, f.backlog, f.quiet, f.settle}
+	want := []time.Duration{2 * time.Second, 30 * time.Second, 100 * time.Millisecond, time.Second, 30 * time.Second, time.Hour, 10 * time.Minute, time.Minute, 5 * time.Second}
 	if !slices.Equal(got, want) || f.jumpAt != 1<<30 || f.jumpKeep != 1<<20 {
 		t.Errorf("%v %d %d", got, f.jumpAt, f.jumpKeep)
 	}

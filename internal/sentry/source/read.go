@@ -232,10 +232,14 @@ func (t *tail) emit(ctx context.Context, r *reader, line []byte) error {
 		return nil
 	}
 	rec.Pos = r.position()
-	if err := t.out.Record(ctx, rec); err != nil {
+	start := t.now()
+	err := t.out.Record(ctx, rec)
+	t.blocked += t.now().Sub(start)
+	if err != nil {
 		return err
 	}
-	t.save(r)
+	r.saved = r.off
+	t.Positions.Set(r.key, rec.Pos)
 	return nil
 }
 

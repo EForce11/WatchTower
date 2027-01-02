@@ -3,10 +3,8 @@ package source
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,8 +20,8 @@ const (
 	donePrefix = "done:" // of that position, once the file was given up
 )
 
-// position3 is a saved position. The inode 0 stands for: read from the start.
-type position3 struct {
+// filePosition is a saved position.
+type filePosition struct {
 	ino  uint64
 	off  int64
 	hash string
@@ -34,7 +32,7 @@ func hashOf(b []byte) string {
 	return fmt.Sprintf("%x", sum[:4])
 }
 
-func parsePosition(s string) *position3 {
+func parsePosition(s string) *filePosition {
 	parts := strings.Split(s, ":")
 	if len(parts) != 3 || len(parts[2]) != 8 {
 		return nil
@@ -44,7 +42,7 @@ func parsePosition(s string) *position3 {
 	if err1 != nil || err2 != nil || off < 0 {
 		return nil
 	}
-	return &position3{ino, off, parts[2]}
+	return &filePosition{ino, off, parts[2]}
 }
 
 func (r *reader) position() string { return fmt.Sprintf("%d:%d:%s", r.id.ino, r.off, hashOf(r.last)) }
@@ -57,7 +55,7 @@ func (t *tail) save(r *reader) {
 
 // matches reports whether f is the file of the position, as far as it was
 // read.
-func (p *position3) matches(f *os.File) bool {
+func (p *filePosition) matches(f *os.File) bool {
 	b := make([]byte, min(p.off, checkLen))
 	if info, err := f.Stat(); err != nil || info.Size() < p.off {
 		return false
@@ -68,14 +66,14 @@ func (p *position3) matches(f *os.File) bool {
 	return hashOf(b) == p.hash
 }
 
-// restore reads the saved positions, and reports a gap if one was saved but is
+// restore reads the saved position, and reports a gap if one was saved but is
 // of no use.
 func (t *tail) restore() {
 	s := t.Positions.Get(t.Path)
 	t.saved = parsePosition(s)
 	switch {
 	case t.saved != nil:
-		t.restoreOld()
+		t.oldSaved = true
 	case s != "":
 		t.gap("the saved position is not a file position", 0)
 	case t.Positions.Damaged():
@@ -85,44 +83,35 @@ func (t *tail) restore() {
 
 // restoreOld goes on with the rotated file that was still read. One that was
 // given up is only remembered, so that it is not read again.
-func (t *tail) restoreOld() {
+func (t *tail) restoreOld(d *dir) {
+	t.oldSaved = false
 	s, done := strings.CutPrefix(t.Positions.Get(t.Path+oldSuffix), donePrefix)
 	p := parsePosition(s)
 	if p == nil || p.ino == t.saved.ino {
 		return
 	}
-	d, err := openDir(filepath.Dir(t.Path), t.Container != nil)
-	if err != nil {
-		return // look says why; the position stays for the next run
-	}
-	defer d.close()
 	f, st := t.find(d, p)
-	if done {
-		if f != nil {
-			t.done = append(t.done, readFile{idOf(&st), *p, timeOf(st.Mtim)})
-			_ = f.Close()
-		}
-		return
-	}
-	if f != nil {
+	switch {
+	case f != nil && done:
+		t.done = append(t.done, readFile{idOf(&st), *p, timeOf(st.Mtim)})
+		_ = f.Close()
+	case f != nil:
 		t.old = &reader{f: f, id: idOf(&st), key: t.Path + oldSuffix, until: t.now().Add(t.keep)}
 		t.old.moveTo(p.off)
 		t.old.saved = p.off
-		return
-	}
-	if !t.readThenCompressed(d, p) {
+	case !done:
 		t.gap("the rotated file that was still read is gone or changed", 0)
+		t.Positions.Set(t.Path+oldSuffix, "")
 	}
-	t.Positions.Set(t.Path+oldSuffix, "")
 }
 
-// find looks for the file of the position among the log and its rotated files.
-func (t *tail) find(d *dir, p *position3) (*os.File, unix.Stat_t) {
-	base := filepath.Base(t.Path)
-	names, _ := t.logNames(d)
-	for _, name := range append(names, base) {
+// find looks for the file of the position in the directory of the log. The
+// name does not matter: inode and hash show the file.
+func (t *tail) find(d *dir, p *filePosition) (*os.File, unix.Stat_t) {
+	names, _, _ := d.names() // what could be listed is searched
+	for _, name := range append(names, filepath.Base(t.Path)) {
 		st, err := d.stat(name)
-		if err != nil || st.Ino != p.ino || isCompressed(name) {
+		if err != nil || st.Ino != p.ino || st.Mode&unix.S_IFMT != unix.S_IFREG {
 			continue
 		}
 		// The name may stand for another file by now, so look at what opened.
@@ -138,40 +127,6 @@ func (t *tail) find(d *dir, p *position3) (*os.File, unix.Stat_t) {
 	return nil, unix.Stat_t{}
 }
 
-// readThenCompressed reports whether the newest compressed file of the log is
-// as long as what was read: gzip keeps the length at its end. Then nothing was
-// lost by the compression.
-func (t *tail) readThenCompressed(d *dir, p *position3) bool {
-	var newest string
-	var at time.Time
-	names, _ := t.logNames(d)
-	for _, name := range names {
-		st, err := d.stat(name)
-		if err == nil && isCompressed(name) && st.Size > 0 && timeOf(st.Mtim).After(at) {
-			newest, at = name, timeOf(st.Mtim)
-		}
-	}
-	size, ok := gzipLength(d, newest)
-	return ok && size == uint32(p.off) //nolint:gosec // gzip keeps the length modulo 2^32
-}
-
-func gzipLength(d *dir, name string) (uint32, bool) {
-	if !strings.HasSuffix(name, ".gz") {
-		return 0, false
-	}
-	f, st, err := d.open(name)
-	if err != nil {
-		return 0, false
-	}
-	defer func() { _ = f.Close() }()
-	var b [4]byte
-	if st.Size < 18 { // no gzip file is shorter
-		return 0, false
-	}
-	_, err = f.ReadAt(b[:], st.Size-4)
-	return binary.LittleEndian.Uint32(b[:]), err == nil || errors.Is(err, io.EOF)
-}
-
 // open opens the file at Path for the first time.
 func (t *tail) open() bool {
 	base := filepath.Base(t.Path)
@@ -179,6 +134,9 @@ func (t *tail) open() bool {
 	var st unix.Stat_t
 	if err == nil {
 		defer d.close()
+		if t.oldSaved {
+			t.restoreOld(d)
+		}
 		st, err = d.stat(base)
 	}
 	if err != nil {
@@ -193,43 +151,78 @@ func (t *tail) open() bool {
 	t.setState(true, "")
 	t.cur = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
 	switch {
-	case t.saved != nil && t.saved.ino != 0:
+	case t.saved != nil:
 		t.resume(d)
-	case t.saved != nil || t.appeared:
-		t.save(t.cur)
+	case t.appeared: // from its start
 	default:
 		t.cur.moveTo(endOfLines(f, st.Size))
-		t.save(t.cur)
 	}
+	t.save(t.cur)
 	t.saved = nil
 	return true
 }
 
-// resume goes on at the saved position, in the file at Path or in the rotated
-// one that it was saved for.
+// resume goes on at the saved position, in the file at Path or in the one that
+// it was saved for.
 func (t *tail) resume(d *dir) {
 	p := t.saved
-	if t.cur.id.ino == p.ino {
-		if p.matches(t.cur.f) {
-			t.cur.moveTo(p.off)
-		} else {
-			t.gap("the file was truncated or replaced", 0)
-		}
-		t.save(t.cur)
+	if t.cur.id.ino == p.ino && p.matches(t.cur.f) {
+		t.cur.moveTo(p.off)
 		return
 	}
-	f, st := t.find(d, p)
-	if f == nil {
-		if !t.readThenCompressed(d, p) {
-			t.gap("the file of the saved position is no longer there or was compressed", 0)
-		}
-		t.save(t.cur)
+	if f, st := t.find(d, p); f != nil {
+		t.use(f, &st, p.off)
 		return
 	}
+	t.gap("the file of the saved position is no longer there as it was: removed, compressed or truncated", 0)
+	t.readAfter(d, p)
+}
+
+// use makes f the file that is read, from off.
+func (t *tail) use(f *os.File, st *unix.Stat_t, off int64) {
 	_ = t.cur.f.Close()
-	t.cur = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
-	t.cur.moveTo(p.off)
-	t.cur.saved = p.off
+	t.cur = &reader{f: f, id: idOf(st), key: t.Path, changed: timeOf(st.Mtim)}
+	t.cur.moveTo(off)
+}
+
+// readAfter goes on after the file of the position is lost: with the rotated
+// files that are not compressed, and then the one at Path. Files up to the old
+// one were read. A file that has the same bytes before the offset is a copy,
+// as copytruncate makes it: reading goes on in it.
+func (t *tail) readAfter(d *dir, p *filePosition) {
+	all, _ := t.listRotated(d)
+	var files []rotatedFile
+	for i := range all {
+		f := &all[i]
+		id := idOf(&f.st)
+		switch {
+		case (t.old != nil && id == t.old.id) || t.isDone(d, f.name, id):
+			files = files[:0]
+		case !isCompressed(f.name) && id != t.cur.id:
+			files = append(files, *f)
+		}
+	}
+	first, off := 0, int64(0)
+	for i := range files {
+		f, _, err := d.open(files[i].name)
+		if err != nil {
+			continue
+		}
+		same := p.matches(f)
+		_ = f.Close()
+		if same {
+			first, off = i, p.off
+			break
+		}
+	}
+	for i := first; i < len(files); i++ {
+		if f, st, err := d.open(files[i].name); err == nil {
+			t.use(f, &st, off)
+			return
+		}
+		off = 0
+	}
+	t.goOn(t.cur)
 }
 
 // endOfLines is where the unfinished line at the end of the file begins. In a
