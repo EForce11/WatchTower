@@ -137,6 +137,7 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 	p := j.savedPosition(out)
 	j.gaps = newHoles(p.last)
 	defer j.reportHoles(out)()
+	j.checkSkipped(ctx, p, out)
 
 	for delay := minDelay; ; {
 		began := j.now()
@@ -457,24 +458,43 @@ func (j *Journald) afterEnd(ctx context.Context, p *position, e *ending, out Sin
 // gap is reported unless it is sure that there is no other older boot.
 func (j *Journald) readOneBoot(ctx context.Context, p *position, partial int64, out Sink) {
 	p.oneBoot, p.byTime, p.failed = true, false, 0
-	probe, cancel := context.WithTimeout(ctx, availableFor)
-	defer cancel()
-	other := errors.New("entry of another boot")
 	from := p.last.usec
 	if partial > 0 {
 		from = partial + time.Second.Microseconds() // past the damage
 	}
-	rest := position{last: mark("", from)}
-	_, err := j.read(probe, rest.start(j.now(), false), olderBootPause*j.quiet, func(f map[string][]byte) error {
-		if c, ok := parseCursor(string(f["__CURSOR"])); ok && c.boot != p.boot && c.boot != p.last.boot {
-			return other
-		}
-		return nil
-	})
+	err := j.otherBoot(ctx, p, from)
 	if ctx.Err() != nil || (err == nil && partial > 0) {
 		return
 	}
 	out.Gap(Gap{Source: journaldSource, Reason: "the journal is damaged; entries of an earlier boot may be missing"})
+}
+
+// checkSkipped is called at the start. A saved mark after an entry of an older
+// boot comes from skipDamage, and makes Sentry read that boot alone and then
+// the current one. It reports a gap if there is, or may be, a boot in between.
+func (j *Journald) checkSkipped(ctx context.Context, p *position, out Sink) {
+	if !p.oneBoot || !p.olderBoot() {
+		return
+	}
+	if err := j.otherBoot(ctx, p, p.last.usec); err != nil && ctx.Err() == nil {
+		out.Gap(Gap{Source: journaldSource, Reason: "entries of an earlier boot may be missing"})
+	}
+}
+
+// otherBoot reads all boots from a time on. It returns nil only if every entry
+// is of the current boot or of that of the position.
+func (j *Journald) otherBoot(ctx context.Context, p *position, from int64) error {
+	probe, cancel := context.WithTimeout(ctx, availableFor)
+	defer cancel()
+	found := errors.New("entry of another boot")
+	rest := position{last: mark("", from)}
+	_, err := j.read(probe, rest.start(j.now(), false), olderBootPause*j.quiet, func(f map[string][]byte) error {
+		if c, ok := parseCursor(string(f["__CURSOR"])); ok && c.boot != p.boot && c.boot != p.last.boot {
+			return found
+		}
+		return nil
+	})
+	return err
 }
 
 // works reports whether journalctl can read the journal at all. Only the
