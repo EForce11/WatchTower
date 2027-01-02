@@ -84,11 +84,17 @@ func (s service) StreamEvents(stream grpc.BidiStreamingServer[synapsev1.StreamEv
 	due := false // an acknowledgement is owed
 	for {
 		s.c.mu.Lock()
-		noAck, changed := s.c.noAck, s.c.changed
+		noAck, changed, acks := s.c.noAck, s.c.changed, s.c.acks
 		s.c.mu.Unlock()
 		if due && !noAck {
-			if err := stream.Send(&synapsev1.StreamEventsResponse{LastBatchSeq: last}); err != nil {
-				return err
+			answers := []uint64{last}
+			if acks != nil {
+				answers = acks(last)
+			}
+			for _, seq := range answers {
+				if err := stream.Send(&synapsev1.StreamEventsResponse{LastBatchSeq: seq}); err != nil {
+					return err
+				}
 			}
 			due = false
 		}
@@ -111,6 +117,16 @@ func (s service) StreamEvents(stream grpc.BidiStreamingServer[synapsev1.StreamEv
 			return ctx.Err()
 		}
 	}
+}
+
+func (s service) ReportGaps(ctx context.Context, r *synapsev1.ReportGapsRequest) (*synapsev1.ReportGapsResponse, error) {
+	if err := checkAgent(ctx, r.GetAgentId()); err != nil {
+		return nil, err
+	}
+	s.c.mu.Lock()
+	defer s.c.mu.Unlock()
+	s.c.gaps = append(s.c.gaps, r)
+	return &synapsev1.ReportGapsResponse{}, nil
 }
 
 func (s service) CommandStream(r *synapsev1.CommandStreamRequest, stream grpc.ServerStreamingServer[synapsev1.CommandStreamResponse]) error {
