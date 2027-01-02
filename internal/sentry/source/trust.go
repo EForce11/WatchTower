@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/EForce11/WatchTower/internal/sentry/container"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -18,7 +19,7 @@ const maxComm = 15
 // fields that start with an underscore from kernel data; all others are up to
 // the writer. A UID of 0 is not enough: without user namespaces, root in a
 // container is UID 0 too, and chooses its _COMM.
-func trustOf(f map[string][]byte) (trust Trust, program string, container *synapsev1.Container) {
+func trustOf(f map[string][]byte) (trust Trust, program string, c *synapsev1.Container) {
 	for _, name := range []string{"_UID", "_COMM", "_EXE", "_SYSTEMD_UNIT", "_SYSTEMD_CGROUP"} {
 		if bytes.IndexByte(f[name], '\n') >= 0 { // repeated, see ReadExport
 			return TrustForgeable, "", nil
@@ -29,16 +30,16 @@ func trustOf(f map[string][]byte) (trust Trust, program string, container *synap
 		// A container that reaches the log socket of the host. Its name and
 		// program would be its own claim; its cgroup is not.
 		if w.id != "" {
-			container = &synapsev1.Container{Id: w.id}
+			c = &synapsev1.Container{Id: w.id}
 		}
-		return TrustForgeable, "", container
+		return TrustForgeable, "", c
 	}
 	if f["CONTAINER_NAME"] != nil || f["CONTAINER_ID"] != nil || f["CONTAINER_ID_FULL"] != nil {
-		trust, container = trustOfRuntime(f, w)
+		trust, c = trustOfRuntime(f, w)
 		if program = cleanText(f["_COMM"], maxName); program == "sudo" || program == "su" || isLoginProgram(program) {
 			program = "" // never an event of the host
 		}
-		return trust, program, container
+		return trust, program, c
 	}
 	if string(f["_UID"]) == "0" && w.onHost() && isSystemProgram(f) {
 		return TrustSystem, cleanText(f["_COMM"], maxName), nil
@@ -155,39 +156,24 @@ func (w writer) onHost() bool {
 }
 
 var (
-	anyID = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
-	// Docker, Podman, CRI-O, containerd, Kubernetes, LXC and systemd-nspawn.
-	containerPart = regexp.MustCompile(`^(docker-.*\.scope|docker|libpod.*|(crio|cri-containerd)-.*|kubepods.*|lxc.*|machine-.*|machine\.slice)$`)
-	conmonScope   = regexp.MustCompile(`^libpod-conmon-([0-9a-f]{64})\.scope$`)
-	userManager   = regexp.MustCompile(`^user@\d+\.service$`)
-	innerSystem   = regexp.MustCompile(`^payload$|\.(service|scope|slice)$`)
-	sessionScope  = regexp.MustCompile(`^session-[^/]+\.scope$`)
+	innerSystem  = regexp.MustCompile(`^payload$|\.(service|scope|slice)$`)
+	sessionScope = regexp.MustCompile(`^session-[^/]+\.scope$`)
 )
 
 // writerOf reads the cgroup path of a process (_SYSTEMD_CGROUP). Everything
 // below the cgroup of a container belongs to the container, whatever it is
-// called. An ID is taken only from outside user@N.service: below it the cgroups
-// belong to the user, who can give them any name.
+// called.
 func writerOf(cgroup string) writer {
 	if !strings.HasPrefix(cgroup, "/") {
 		return writer{}
 	}
-	parts := strings.Split(cgroup[1:], "/")
-	ofUser := slices.ContainsFunc(parts, userManager.MatchString)
-	// Podman puts conmon next to the container, below the same slice.
-	if m := conmonScope.FindStringSubmatch(parts[len(parts)-1]); m != nil && conmonParents(parts[:len(parts)-1]) {
-		if ofUser {
-			return writer{kind: inConmon}
-		}
-		return writer{kind: inConmon, id: m[1]}
+	if id, ok := container.Conmon(cgroup); ok {
+		return writer{kind: inConmon, id: id}
 	}
-	if anyContainer(parts) {
-		if m := anyID.FindStringSubmatch(cgroup); m != nil && !ofUser {
-			return writer{kind: inContainer, id: m[1]}
-		}
-		return writer{kind: inContainer}
+	if container.InContainer(cgroup) {
+		return writer{kind: inContainer, id: container.IDFromCgroup(cgroup)}
 	}
-	return writer{kind: hostKind(parts)}
+	return writer{kind: hostKind(strings.Split(cgroup[1:], "/"))}
 }
 
 // hostKind returns the kind of a path that belongs to no container.
@@ -209,30 +195,6 @@ func hostKind(parts []string) writerKind {
 		return inSession
 	}
 	return elsewhere
-}
-
-// conmonParents reports whether a scope of conmon can be there: below slices,
-// or below the service manager of a user, but not inside a container.
-func conmonParents(parts []string) bool {
-	for i, p := range parts {
-		switch {
-		case i == 0 && p == "machine.slice":
-		case containerPart.MatchString(p), anyID.MatchString(p):
-			return false
-		case !strings.HasSuffix(p, ".slice") && !userManager.MatchString(p):
-			return false
-		}
-	}
-	return true
-}
-
-func anyContainer(parts []string) bool {
-	for _, p := range parts {
-		if containerPart.MatchString(p) || anyID.MatchString(p) {
-			return true
-		}
-	}
-	return false
 }
 
 // systemd: src/journal/journald-server.c, server_dispatch_message.
