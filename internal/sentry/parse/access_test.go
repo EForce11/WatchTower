@@ -407,6 +407,7 @@ func TestAccessSource(t *testing.T) {
 // ask for must not be lost.
 func TestAccessUnusualRequests(t *testing.T) {
 	const src = " src=203.0.113.7"
+	//nolint:gocritic // %q would quote as Go does
 	req := func(r string, status int) string { return fmt.Sprintf(`%s"%s" %d 146 "-" "-"`, before, r, status) }
 	const got = `GET "/etc/passwd" 200` + src + ` query="id=1"`
 	checkAccess(t, cases{

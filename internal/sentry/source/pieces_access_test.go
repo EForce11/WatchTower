@@ -27,7 +27,7 @@ func (c collect) Gap(source.Gap) {} //nolint:gocritic // the interface wants a v
 
 // export writes entries in the journal export format, every field as binary.
 func export(entries [][]string) []byte {
-	var b []byte
+	b := make([]byte, 0, 64<<10)
 	for n, e := range entries {
 		e = append(e, "__CURSOR", fmt.Sprintf("s=1;i=%x;b=%032x;m=%x;t=%x;x=1", n+1, 1, n+1, 1_798_000_000_000_000+n),
 			"__REALTIME_TIMESTAMP", fmt.Sprint(1_798_000_000_000_000+n))
@@ -95,7 +95,7 @@ func TestNoAddressFromAPiece(t *testing.T) {
 	const (
 		stamp  = `[02/Jan/2027:03:04:05 +0000]`
 		forged = `198.51.100.1 - - ` + stamp + ` "GET /wp-login.php HTTP/1.1" 404 146 "-" "-"`
-		real   = `203.0.113.7 - - ` + stamp + ` "GET /a HTTP/1.1" 200 1`
+		whole  = `203.0.113.7 - - ` + stamp + ` "GET /a HTTP/1.1" 200 1`
 	)
 	// A user name of 0xff bytes, as nginx writes it: four bytes each.
 	first := "203.0.113.7 - " + strings.Repeat(`\xFF`, 4092) + "aa"
@@ -115,7 +115,7 @@ func TestNoAddressFromAPiece(t *testing.T) {
 		got := events(t, [][]string{
 			d(first, "CONTAINER_PARTIAL_MESSAGE", "true", "CONTAINER_PARTIAL_ID", "p", "CONTAINER_PARTIAL_ORDINAL", "1", "CONTAINER_PARTIAL_LAST", "false"),
 			d(forged, "CONTAINER_PARTIAL_ID", "p", "CONTAINER_PARTIAL_ORDINAL", "2", "CONTAINER_PARTIAL_LAST", "true"),
-			d(real),
+			d(whole),
 		})
 		if want := []string{cutLine, ok}; !slices.Equal(got, want) {
 			t.Errorf("%q, want %q", got, want)
@@ -127,10 +127,10 @@ func TestNoAddressFromAPiece(t *testing.T) {
 				"CONTAINER_ID_FULL", id, "CONTAINER_NAME", "web", "PRIORITY", "6", "MESSAGE", text}, more...)
 		}
 		got := events(t, [][]string{
-			c(id, real+"\n"), // the first after a start is uncertain
+			c(id, whole+"\n"), // the first after a start is uncertain
 			c(id, first, "CONTAINER_PARTIAL_MESSAGE", "true"),
 			c(id, forged+"\n"),
-			c(id, real+"\n"),
+			c(id, whole+"\n"),
 			c(id2, forged+"\n"), // the first of another one
 		})
 		if want := []string{cutLine, ok}; !slices.Equal(got, want) {
