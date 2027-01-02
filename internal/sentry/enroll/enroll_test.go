@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -651,4 +652,38 @@ func TestAddressWithZone(t *testing.T) {
 	if to := <-dialed; to != address {
 		t.Errorf("dialed %q", to)
 	}
+}
+
+// The chain is read over a connection of its own. Whoever lets that one through
+// to Core and answers the next one must not get the token.
+func TestAnotherServerAfterTheProbe(t *testing.T) {
+	core, impostor := fakecore.Start(t, fakecore.Options{}), fakecore.Start(t, fakecore.Options{})
+	relay, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relay.Close() })
+	go func() {
+		for target := core.Address(); ; target = impostor.Address() {
+			in, err := relay.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+			go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+		}
+	}()
+	dir := stateDir(t)
+	o := options(core, dir)
+	o.Address = relay.Addr().String()
+	_, err = Enroll(testContext(t), o)
+	wantError(t, err, o.Token, "the token was not sent")
+	wantNoCall(t, core)
+	wantNoCall(t, impostor)
+	wantNothingSaved(t, dir)
 }

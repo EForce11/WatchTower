@@ -19,7 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -170,8 +170,19 @@ func NewClient(address string, options ...grpc.DialOption) (*grpc.ClientConn, er
 // request sends the token to the Core that shows the pinned CA, and returns the
 // answer and that CA.
 func request(ctx context.Context, o *Options, name string, csr []byte) (*synapsev1.EnrollAgentResponse, *x509.Certificate, error) {
-	pin := &pin{fingerprint: o.CAFingerprint, name: name}
-	conn, err := NewClient(o.Address, grpc.WithTransportCredentials(credentials.NewTLS(pin.config())))
+	chain, err := shownChain(ctx, o.Address, name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect to Core at %s: %w", o.Address, err)
+	}
+	refuse := func(err error) error {
+		return fmt.Errorf("Core at %s is not trusted, the token was not sent: %s", o.Address, printable(err.Error()))
+	}
+	ca, err := pinnedCA(chain, o.CAFingerprint, name)
+	if err != nil {
+		return nil, nil, refuse(err)
+	}
+	server := &pinnedServer{}
+	conn, err := NewClient(o.Address, grpc.WithTransportCredentials(credentials.NewTLS(server.config(ca, name))))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect to Core at %s: %w", o.Address, err)
 	}
@@ -183,18 +194,15 @@ func request(ctx context.Context, o *Options, name string, csr []byte) (*synapse
 	answer, err := synapsev1.NewAgentServiceClient(conn).EnrollAgent(ctx, &synapsev1.EnrollAgentRequest{
 		Token: o.Token, CsrDer: csr, Hostname: host, AgentVersion: o.Version,
 	}, grpc.MaxCallRecvMsgSize(maxAnswer))
-	ca, refused := pin.result()
 	switch {
-	case err == nil && ca != nil:
+	case err == nil:
 		return answer, ca, nil
-	case ca != nil:
+	case server.accepted.Load():
 		// The handshake was fine, so the token may have arrived.
 		return nil, nil, fmt.Errorf("enroll at %s: %w; Core may have used the token, then a new token is needed",
 			o.Address, callError(ctx, err, o.Token))
-	case refused != nil:
-		return nil, nil, fmt.Errorf("Core at %s is not trusted, the token was not sent: %s", o.Address, printable(refused.Error()))
 	default:
-		return nil, nil, fmt.Errorf("connect to Core at %s: %w", o.Address, callError(ctx, err, o.Token))
+		return nil, nil, fmt.Errorf("connect to Core at %s, the token was not sent: %w", o.Address, callError(ctx, err, o.Token))
 	}
 }
 
@@ -227,52 +235,61 @@ func printable(s string) string {
 	return s
 }
 
-// pin checks the server in the handshake, before any request is sent.
-type pin struct {
-	fingerprint [32]byte
-	name        string
-
-	mu  sync.Mutex // protects the fields below
-	ca  *x509.Certificate
-	err error
+// shownChain returns the certificates that the server at address shows. It
+// trusts nobody, so the handshake always ends with an error, which has them, and
+// nothing is ever sent over this connection.
+func shownChain(ctx context.Context, address, name string) ([]*x509.Certificate, error) {
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = raw.Close() }()
+	err = tls.Client(raw, &tls.Config{
+		MinVersion: tls.VersionTLS13, ServerName: name, NextProtos: []string{"h2"}, RootCAs: x509.NewCertPool(),
+	}).HandshakeContext(ctx)
+	var untrusted *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &untrusted):
+		return untrusted.UnverifiedCertificates, nil
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case err == nil:
+		return nil, errors.New("a certificate was accepted without a root")
+	}
+	return nil, err
 }
 
-func (p *pin) config() *tls.Config {
+// pinnedServer notes whether the server of a connection was accepted.
+type pinnedServer struct{ accepted atomic.Bool }
+
+// config accepts only a server with a certificate of ca.
+func (p *pinnedServer) config(ca *x509.Certificate, name string) *tls.Config {
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ServerName: p.name,
-		// The usual check needs the CA before the connection. verify does it
-		// instead, with the CA that has the pinned fingerprint as the only root.
-		InsecureSkipVerify: true, //nolint:gosec // see VerifyConnection
+		ServerName: name,
+		RootCAs:    roots,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			ca, err := p.verify(cs.PeerCertificates)
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			// An accepted connection stays accepted if a later one is refused:
-			// the token may have gone over it.
+			err := checkServerLeaf(cs.PeerCertificates[0])
 			if err == nil {
-				p.ca = ca
+				p.accepted.Store(true)
 			}
-			p.err = err
 			return err
 		},
 	}
 }
 
-func (p *pin) result() (*x509.Certificate, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.ca, p.err
-}
-
-func (p *pin) verify(chain []*x509.Certificate) (*x509.Certificate, error) {
+// pinnedCA returns the CA with the fingerprint, if the chain leads to it. The
+// connection checks that again; this is for what can be said about a refusal.
+func pinnedCA(chain []*x509.Certificate, fingerprint [32]byte, name string) (*x509.Certificate, error) {
 	if len(chain) == 0 {
 		return nil, errors.New("Core sent no certificate")
 	}
 	var ca *x509.Certificate
 	intermediates := x509.NewCertPool()
 	for _, c := range chain {
-		if sha256.Sum256(c.Raw) == p.fingerprint {
+		if sha256.Sum256(c.Raw) == fingerprint {
 			ca = c
 		} else {
 			intermediates.AddCert(c)
@@ -280,7 +297,7 @@ func (p *pin) verify(chain []*x509.Certificate) (*x509.Certificate, error) {
 	}
 	if ca == nil {
 		return nil, fmt.Errorf("no certificate of Core's chain has the CA fingerprint: wanted %s, the last one sent has %s",
-			hexOf(p.fingerprint), hexOf(sha256.Sum256(chain[len(chain)-1].Raw)))
+			hexOf(fingerprint), hexOf(sha256.Sum256(chain[len(chain)-1].Raw)))
 	}
 	if !ca.BasicConstraintsValid || !ca.IsCA {
 		return nil, errors.New("the certificate with the CA fingerprint is not a CA certificate")
@@ -288,7 +305,7 @@ func (p *pin) verify(chain []*x509.Certificate) (*x509.Certificate, error) {
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
 	_, err := chain[0].Verify(x509.VerifyOptions{
-		Roots: roots, Intermediates: intermediates, DNSName: p.name,
+		Roots: roots, Intermediates: intermediates, DNSName: name,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	if err != nil {
