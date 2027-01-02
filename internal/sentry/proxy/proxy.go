@@ -71,15 +71,15 @@ type chain struct {
 
 // trusts reports whether a is a proxy of the chain, seen from its end.
 //
-// The ranges of Cloudflare also hold clients: users of WARP and Workers.
-// Cloudflare appends such an address as that of the client, and what stands
-// before it is the client's text. So only one hop is trusted for being in the
-// ranges. An address that the operator listed counts any number of times.
+// The ranges of Cloudflare also hold clients, such as Workers. Cloudflare
+// appends such an address as that of the client, and what stands before it is
+// the client's text. So only one hop is trusted for being in the ranges, and a
+// Worker never. An address that the operator listed counts any number of times.
 func (c *chain) trusts(a netip.Addr) bool {
 	if contains(c.set.listed, a) {
 		return true
 	}
-	if c.cloudflare || !contains(c.set.cloudflare, a) {
+	if c.cloudflare || cloudflareWorkers.Contains(a) || !contains(c.set.cloudflare, a) {
 		return false
 	}
 	c.cloudflare = true

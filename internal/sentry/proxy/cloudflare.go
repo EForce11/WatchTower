@@ -28,3 +28,8 @@ var cloudflareRanges = []netip.Prefix{
 	netip.MustParsePrefix("2a06:98c0::/29"),
 	netip.MustParsePrefix("2c0f:f248::/32"),
 }
+
+// cloudflareWorkers holds 2a06:98c0:3600::103, the address of every Worker that
+// sends a request to another zone. See "CF-Connecting-IP in Worker subrequests"
+// in https://developers.cloudflare.com/fundamentals/reference/http-headers/.
+var cloudflareWorkers = netip.MustParsePrefix("2a06:98c0:3600::/48")
