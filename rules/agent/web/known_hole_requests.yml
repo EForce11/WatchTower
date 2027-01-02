@@ -1,0 +1,11 @@
+# One finding per address and hour, because bots send such requests all day. No
+# response, as for all web rules (see rules/README.md).
+title: Request for a known hole
+id: 2d9c8f14-53b7-4b1e-8a70-91c6e5d0a7f3
+correlation:
+  type: event_count
+  rules: [7b1f0c52-6a0e-4d0b-9f6c-2f4a86d3b9e1]
+  group-by: [src.ip]
+  timespan: 1h
+  condition: { gte: 1 }
+level: low
