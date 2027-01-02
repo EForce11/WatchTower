@@ -1,0 +1,11 @@
+# For those who stay below "SSH brute force". Near it: a script of one's own with
+# an old password that runs every three minutes or more often.
+title: SSH slow brute force
+id: 6dc7b7d1-b27a-468e-9cd5-4f7c185b9a87
+correlation:
+  type: event_count
+  rules: [8f0c6c1e-1f6b-4c3e-9a3e-0b5f8e6b2a11]
+  group-by: [src.ip]
+  timespan: 1h
+  condition: { gte: 20 }
+level: medium

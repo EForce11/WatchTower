@@ -1,9 +1,14 @@
 match:
-  - { repeat: 5, every: 15s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+  - { repeat: 5, every: 15s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
 no_match:
-  - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+  # Two typos, then a login.
+  - - { repeat: 2, every: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }
+  - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
   # Slower than 5 in 60 s.
-  - { repeat: 50, every: 16s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
+  - { repeat: 50, every: 16s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+  # An agent with many keys, twice.
+  - { repeat: 12, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: publickey, src.ip: 203.0.113.7, user.name: alice } }
   # Lines that somebody else can write do not complete the count.
-  - - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7 } }
-    - { after: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, src.ip: 203.0.113.7, source_trust: forgeable } }
+  - - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root, source_trust: forgeable } }

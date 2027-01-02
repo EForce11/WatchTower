@@ -1,0 +1,25 @@
+match:
+  - - { repeat: 5, every: 2m, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 9m, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }
+  # The attack went on for long before it succeeded.
+  - - { repeat: 2000, every: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+no_match:
+  # One, two and four typos, then a login.
+  - - { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root }
+    - { after: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }
+  - - { repeat: 2, every: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }
+  - - { repeat: 4, every: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }
+  # The login came first.
+  - - { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice }
+    - { repeat: 5, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+  # Strangers fail, and the administrator logs in with a key through the same tunnel.
+  - - { repeat: 20, every: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: publickey, src.ip: 203.0.113.7, user.name: alice } }
+  # Another address.
+  - - { repeat: 5, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 192.0.2.10, user.name: alice } }
+  - - { repeat: 5, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+    - { after: 11m, event: { class: authentication, auth.service: sshd, auth.outcome: success, auth.method: password, src.ip: 203.0.113.7, user.name: alice } }

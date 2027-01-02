@@ -1,0 +1,12 @@
+# Counts for "SSH login after failures", and gives no finding.
+title: SSH failures before a login
+id: 461b9a4c-b837-42e3-837b-17c2687ba821
+correlation:
+  type: event_count
+  rules: [8f0c6c1e-1f6b-4c3e-9a3e-0b5f8e6b2a11]
+  group-by: [src.ip]
+  timespan: 10m
+  condition: { gte: 5 }
+level: low
+custom:
+  generate: false
