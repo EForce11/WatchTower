@@ -26,8 +26,8 @@ import (
 // first piece, which no client chooses. An entry is certain only if nothing is
 // pending and its priority was seen since the state began; and, as the state
 // can begin inside a line of stdout, whose rest can claim any priority, only
-// once a line of stdout was seen or 10 s have passed. A piece whose rest does
-// not come within 10 s is given up, with all that was known.
+// once a line of stdout was seen or 10 s have passed. A line that is not complete
+// 10 s after its first piece is given up, with all that was known.
 //
 // What this does not see, so that a later piece can pass as certain: a piece
 // that the journal never stored; and, for conmon,
@@ -39,7 +39,10 @@ import (
 //     ends that priority;
 //   - a state that begins inside a cut line of stderr, then a line of stdout,
 //     and a rest that claims a priority that is known;
-//   - a line whose pieces are more than 10 s apart.
+//   - a line that takes more than 10 s.
+//
+// Nor does it see lines that were mixed before they got here: several processes
+// that write to one pipe (docs/architecture.md §9).
 //
 // A client can also take the address, not the event, from the next line of its
 // container with each request over 8 KiB.
@@ -78,7 +81,7 @@ type containerState struct {
 	pending uint16 // of the first piece of the line whose rest is to come, or 0
 	begun   bool
 	// Times of entries, in µs: of the first one after the state was created,
-	// and of the last piece.
+	// and of the piece whose priority is pending.
 	since, cutAt int64
 }
 
@@ -113,10 +116,11 @@ func (s *containerState) next(bit uint16, partial bool, at int64) (certain bool)
 
 // cut notes a piece that is not the last.
 func (s *containerState) cut(bit uint16, at int64) {
+	// Later pieces do not extend the time: they can be of a newer line, and a
+	// client that sends long lines could keep an old priority pending for good.
 	if s.pending == 0 {
-		s.pending = bit
+		s.pending, s.cutAt = bit, at
 	}
-	s.cutAt = at
 }
 
 // lastSeen keeps the states of those seen last.
