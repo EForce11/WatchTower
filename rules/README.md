@@ -50,13 +50,20 @@ which events are meant, for example `class: authentication, auth.service: sshd`.
 - Conditions: `and`, `or`, `not`, brackets, `1 of sel*`, `all of sel*`,
   `1 of them`, `all of them`. `them` leaves out names that begin with `_`.
 
+- `http.path` and `http.query` are decoded once, and in the query a plus is a
+  space. A line break in the query stays (`\n` in an expression). Other control
+  characters, a zero byte and invalid UTF-8 are U+FFFD (`\x{FFFD}`). What
+  separates parameters and what they hold cannot be told apart any more.
+- In `contains` and the like a `*` of SQL or a comment must be written `\*`.
+
 **Cost.** A client can send paths and queries of up to 16 KiB. An expression
 takes 0.3 to 1 ms for that on a fast machine, and `contains` almost nothing. So
 use `contains` where it is enough, and put `class` into the same selection as
 `re`, so that other events do not reach it. An expression that compiles to more
 than 100 instructions is an error. Ordinary ones have 15 to 80, but each
 counted repetition multiplies: `.{0,100}` alone has 200. The same limit holds
-for values with `?`.
+for values with `?`. The pack may have 4 expressions (a test checks it), and
+`go test ./internal/rules -run '^$' -bench Pack` shows what it costs.
 
 ## Correlation
 
@@ -121,3 +128,27 @@ Both keys are required and must be lists; write `[]` for an empty one (a bare
 ## Checking
 
     make test-rules
+
+This runs the samples of each rule, and `internal/rules/pack_test.go`, which
+sends lines of logs through the parsers, the proxy and all rules together: the
+attacks must give exactly their finding, and the lines of an ordinary day none.
+Add a line there for each false alarm that somebody reports.
+
+## The rules
+
+| Rule | Finds | Level |
+|---|---|---|
+| SSH brute force | 5 failures in 60 s from an address; recommends a ban of 15 min | medium |
+| SSH slow brute force | 20 failures in 1 h from an address | medium |
+| SSH user enumeration | 5 different users in 5 min from an address | medium |
+| SSH login after failures | 5 failures in 10 min, then a login without a key within 10 min | high |
+| Repeated wrong passwords for sudo | sudo gave up twice in 10 min for a user | medium |
+| Repeated failed runs of sudo | 3 runs with a wrong password in 10 min for a user, if their number is not known | medium |
+| Web path scan | 20 different paths with 404 in 60 s from an address; recommends a ban of 15 min | medium |
+| Path traversal | `..` as a part of a path, `/etc/passwd` and the like | medium |
+| Path traversal with a successful answer | the same with the status 200 or 206 | high |
+| SQL injection | `union select`, a comparison that is always true, a delay | medium |
+| Command injection | a known command behind a separator of the shell | medium |
+
+The others only count for these and give no finding. What the rules do not see
+is in docs/architecture.md, section 9.
