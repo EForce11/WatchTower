@@ -66,7 +66,7 @@ func (o *Options) check() (string, error) {
 	}
 	name := o.ServerName
 	if name == "" {
-		name = host
+		name, _, _ = strings.Cut(host, "%") // an IPv6 zone is no part of a name
 	}
 	if !serverNameForm.MatchString(name) {
 		return "", fmt.Errorf("%q is not a server name", name)
@@ -158,14 +158,20 @@ func newRequest() (*ecdsa.PrivateKey, []byte, error) {
 	return key, csr, nil
 }
 
+// NewClient prepares a connection to Core. Nothing outside of the configuration
+// has a say in it: no proxy from the environment, and no service config from
+// DNS, which nobody has authenticated.
+func NewClient(address string, options ...grpc.DialOption) (*grpc.ClientConn, error) {
+	options = append(options, grpc.WithNoProxy(), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry())
+	// The target is a URL, in which the zone of fe80::1%eth0 must be escaped.
+	return grpc.NewClient("passthrough:///"+strings.ReplaceAll(address, "%", "%25"), options...)
+}
+
 // request sends the token to the Core that shows the pinned CA, and returns the
 // answer and that CA.
 func request(ctx context.Context, o *Options, name string, csr []byte) (*synapsev1.EnrollAgentResponse, *x509.Certificate, error) {
 	pin := &pin{fingerprint: o.CAFingerprint, name: name}
-	// passthrough: no service config from DNS, which nobody has authenticated.
-	conn, err := grpc.NewClient("passthrough:///"+o.Address,
-		grpc.WithTransportCredentials(credentials.NewTLS(pin.config())),
-		grpc.WithDisableServiceConfig(), grpc.WithDisableRetry())
+	conn, err := NewClient(o.Address, grpc.WithTransportCredentials(credentials.NewTLS(pin.config())))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect to Core at %s: %w", o.Address, err)
 	}

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/EForce11/WatchTower/internal/testenv/fakecore"
@@ -612,5 +613,42 @@ func TestIdentityTLS(t *testing.T) {
 				t.Fatalf("error %v", err)
 			}
 		})
+	}
+}
+
+func TestNoProxyFromTheEnvironment(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1") // nothing listens there
+	core := fakecore.Start(t, fakecore.Options{})
+	// This is this host too, but not for the rule that it needs no proxy.
+	address := strings.Replace(core.Address(), "127.0.0.1", "0.0.0.0", 1)
+	if _, err := Enroll(t.Context(), Options{
+		Address: address, ServerName: "localhost", Token: core.Token(), CAFingerprint: core.Fingerprint(), StateDir: stateDir(t),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAddressWithZone(t *testing.T) {
+	const address = "[fe80::1%wlan0]:50051"
+	o := Options{Address: address, Token: "t"}
+	if name, err := o.check(); err != nil || name != "fe80::1" {
+		t.Errorf("name %q, %v", name, err)
+	}
+	dialed := make(chan string, 1)
+	c, err := NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(_ context.Context, to string) (net.Conn, error) {
+			select {
+			case dialed <- to:
+			default:
+			}
+			return nil, errors.New("no")
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	c.Connect()
+	if to := <-dialed; to != address {
+		t.Errorf("dialed %q", to)
 	}
 }
