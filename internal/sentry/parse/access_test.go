@@ -506,3 +506,16 @@ func TestAccessCaddyStatus0(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+// The user name of a line begins after "ident", which can be the end of it.
+func TestAccessEndsBeforeTheUser(t *testing.T) {
+	for _, text := range []string{
+		"db:5432 ready -", "a:80 b -", "a:80 b - ", "a:80  -", "x - ", "x -", " - ", "a:1 - -", "example.org:443 203.0.113.7 -",
+	} {
+		for _, cut := range []bool{false, true} {
+			r := line(text)
+			r.Cut = cut
+			validRequest(t, Access(r))
+		}
+	}
+}
