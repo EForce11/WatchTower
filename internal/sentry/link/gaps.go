@@ -25,6 +25,10 @@ func (s *session) gaps(ctx context.Context) (time.Duration, error) {
 			_, err := s.client.ReportGaps(ctx, &synapsev1.ReportGapsRequest{
 				AgentId: s.agentID, Events: []*synapsev1.Event{gapEvent(s.agentID, h)},
 			})
+			if final(err) { // it must not hide the other gaps
+				s.notes.lose("events, and Core refused the report about them ("+h.GetReason()+")", h.GetLost(), explain(err))
+				return nil
+			}
 			if err == nil {
 				s.notes.ok("gaps")
 			}

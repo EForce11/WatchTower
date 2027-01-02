@@ -73,7 +73,7 @@ type runner struct {
 	notes   *notes
 	enabled gate
 	sent    atomic.Uint64 // the highest batch_seq given to Core
-	queue   chan *synapsev1.SignedCommand
+	lanes   lanes
 	results *results
 }
 
@@ -83,19 +83,25 @@ func (l *Link) Run(ctx context.Context) error {
 	if l.Address == "" || l.StateDir == "" || l.Spool == nil {
 		return errors.New("link: address, state folder and spool are needed")
 	}
-	r := &runner{Link: l, queue: make(chan *synapsev1.SignedCommand, maxQueue), results: newResults()}
 	log := l.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	r.notes = &notes{log: log, reasons: map[string]string{}}
+	r := &runner{Link: l, lanes: newLanes(), results: newResults(), notes: newNotes(log)}
 	r.enabled.set(true)
 
-	var courier sync.WaitGroup
-	courier.Go(func() { r.deliver(ctx) })
+	var others sync.WaitGroup
+	others.Go(func() { r.deliver(ctx, r.lanes.kills) })
+	others.Go(func() { r.deliver(ctx, r.lanes.others) })
+	others.Go(func() {
+		for pause(ctx, noteInterval) {
+			r.notes.tell()
+		}
+	})
 	r.connections(ctx)
-	courier.Wait()
-	if waiting, unreported := len(r.queue), len(r.results.all()); waiting+unreported > 0 {
+	others.Wait()
+	r.notes.tell()
+	if waiting, unreported := len(r.lanes.kills)+len(r.lanes.others), r.results.waiting(); waiting+unreported > 0 {
 		log.Warn("link: the end cut off commands: those that wait were not given to Turret, and Core does not get the results of the others",
 			"waiting", waiting, "unreported", unreported)
 	}
@@ -113,6 +119,11 @@ func (r *runner) connections(ctx context.Context) {
 			continue
 		}
 		r.notes.ok("the identity")
+		// It is tried all the same, because the clock of this host can be wrong.
+		if end := id.TLS.Certificates[0].Leaf.NotAfter; time.Now().After(end) {
+			r.notes.fail("the certificate", fmt.Errorf("it has expired at %s by the clock of this host; enroll it again (wt-sentry enroll --force)",
+				end.Format(time.RFC3339)))
+		}
 		worked, err := r.connection(ctx, &id)
 		if ctx.Err() != nil {
 			return
@@ -164,7 +175,7 @@ func (r *runner) connection(ctx context.Context, id *enroll.Identity) (worked ti
 	}
 	start := time.Now()
 	r.notes.ok("the connection to Core")
-	r.notes.log.Info("link: connected to Core", "address", r.Address, "agent_id", id.AgentID)
+	r.notes.info("connected to Core", "address", r.Address, "agent_id", id.AgentID)
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -177,10 +188,10 @@ func (r *runner) connection(ctx context.Context, id *enroll.Identity) (worked ti
 		{"events", s.events},
 		{"gaps", s.gaps},
 		{"commands", s.commands},
-		{"results of commands", s.report},
 	} {
 		parts.Go(func() { s.keep(ctx, p.name, p.run) })
 	}
+	parts.Go(func() { s.report(ctx) })
 	parts.Go(func() {
 		if err := s.newIdentity(ctx, id.Generation); errors.Is(err, errNewIdentity) {
 			cancel(err)
@@ -209,8 +220,7 @@ func (r *runner) open(id *enroll.Identity) (*grpc.ClientConn, error) {
 	}
 	options := []grpc.DialOption{
 		grpc.WithTransportCredentials(credentials.NewTLS(config)),
-		// The delays and repetitions are ours.
-		grpc.WithDisableServiceConfig(), grpc.WithDisableRetry(), grpc.WithIdleTimeout(0),
+		grpc.WithIdleTimeout(0),
 		// Core must allow pings this often, see docs/architecture.md §2.2.
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time: keepaliveTime, Timeout: keepaliveTimeout, PermitWithoutStream: true,
@@ -222,8 +232,7 @@ func (r *runner) open(id *enroll.Identity) (*grpc.ClientConn, error) {
 	if r.dial != nil {
 		options = append(options, grpc.WithContextDialer(r.dial))
 	}
-	// passthrough: no service config from DNS, which nobody has authenticated.
-	return grpc.NewClient("passthrough:///"+r.Address, options...)
+	return enroll.NewClient(r.Address, options...)
 }
 
 // connect makes one attempt.

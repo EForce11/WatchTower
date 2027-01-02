@@ -2,16 +2,22 @@ package link
 
 import (
 	"context"
+	"crypto/x509"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/EForce11/WatchTower/internal/testenv/fakecore"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -301,5 +307,116 @@ func TestTextOfCoreIsQuotedAndCut(t *testing.T) {
 func TestConfigurationIsNeeded(t *testing.T) {
 	if err := (&Link{}).Run(t.Context()); err == nil {
 		t.Fatal("a Link without an address ran")
+	}
+}
+
+func TestExpiredCertificate(t *testing.T) {
+	for _, mine := range []bool{true, false} { // whose clock says so
+		bubble(t, func(f *fixture) {
+			end := time.Now().Add(-24 * time.Hour)
+			if !mine {
+				end = time.Now().Add(time.Hour)
+			}
+			f.enrollWith(2, "agent-1", func(c *x509.Certificate) {
+				c.NotBefore, c.NotAfter = end.Add(-48*time.Hour), end
+			})
+			if !mine {
+				f.core.Clock(func() time.Time { return time.Now().Add(48 * time.Hour) })
+			}
+			f.run()
+			time.Sleep(50 * time.Minute)
+			if n := len(f.dialed()); n > 14 {
+				f.Errorf("%d attempts in 50 minutes, want one in 5", n)
+			}
+			if f.logged("enroll it again") == 0 {
+				f.Error("the log does not say what to do")
+			}
+			if got := f.logged("has expired") > 0; got != mine {
+				f.Errorf("the own clock is blamed: %v", got)
+			}
+			f.core.Clock(nil)
+			f.enroll(3, "agent-3")
+			time.Sleep(6 * time.Second)
+			if len(f.core.Heartbeats()) == 0 {
+				f.Error("the new certificate is not used")
+			}
+		})
+	}
+}
+
+// A path can have any bytes, but a heartbeat cannot.
+func TestTextOfSources(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.link.Sources = func() []*synapsev1.SourceState {
+			return []*synapsev1.SourceState{
+				{Name: "docker", Reason: "open /var/log/\xff.log: permission denied"},
+				{Name: strings.Repeat("ü", 100), Reason: strings.Repeat("ß", 1000), Ok: true},
+			}
+		}
+		f.run()
+		time.Sleep(65 * time.Second)
+		h := f.core.Heartbeats()
+		if len(h) != 3 {
+			f.Fatalf("%d heartbeats in a minute", len(h))
+		}
+		src := h[0].GetSources()
+		if src[0].GetReason() != "open /var/log/\uFFFD.log: permission denied" || src[0].GetOk() {
+			f.Errorf("source %v", src[0])
+		}
+		if src[1].GetName() != strings.Repeat("ü", 32) || src[1].GetReason() != strings.Repeat("ß", 128) || !src[1].GetOk() {
+			f.Errorf("source %v", src[1])
+		}
+	})
+}
+
+// gRPC waits without a word for a place for a stream.
+func TestTooFewStreams(t *testing.T) {
+	for n := range uint32(3) {
+		synctest.Test(t, func(t *testing.T) {
+			f := fixtureWith(t, fakecore.Options{MaxStreams: n + 1})
+			f.add(100)
+			f.run()
+			time.Sleep(10 * time.Minute)
+			waits := 0
+			for _, part := range []string{"heartbeat", "events", "commands"} {
+				if f.logged("trying again: "+part+`"`) > 0 && f.logged("too few streams") > 0 {
+					waits++
+				}
+			}
+			if want := 2 - int(n); waits < want {
+				f.Errorf("%d streams: the log names %d parts that wait, want %d", n+1, waits, want)
+			}
+		})
+	}
+}
+
+// realFixture uses sockets and the real clock.
+func realFixture(t *testing.T) *fixture {
+	f := newFixture(t)
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	f.must(err)
+	f.core = fakecore.Start(t, fakecore.Options{Listener: l})
+	f.link.Address, f.link.dial = f.core.Address(), nil
+	f.enroll(2, "agent-1")
+	return f
+}
+
+func TestNoProxyFromTheEnvironment(t *testing.T) {
+	var asked atomic.Int32
+	p := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer p.Close()
+	t.Setenv("HTTPS_PROXY", p.URL)
+	f := realFixture(t)
+	// This is this host too, but not for the rule that it needs no proxy.
+	f.link.Address = strings.Replace(f.core.Address(), "127.0.0.1", "0.0.0.0", 1)
+	f.run()
+	for end := time.Now().Add(10 * time.Second); len(f.core.Heartbeats()) == 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if asked.Load() != 0 || len(f.core.Heartbeats()) == 0 {
+		t.Fatalf("the proxy was asked %d times, %d heartbeats", asked.Load(), len(f.core.Heartbeats()))
 	}
 }

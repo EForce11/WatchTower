@@ -4,11 +4,14 @@ import (
 	"context"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
@@ -284,6 +287,172 @@ func TestStress(t *testing.T) {
 			f.core.Acknowledge(true)
 			f.plug()
 			f.wantAll()
+		})
+	}
+}
+
+// slow runs a sensor with a backlog on an uplink of rate bytes per second. It
+// returns how long the events took, and the longest time without a heartbeat.
+func (f *fixture) slow(rate int64, events int) (took, silent time.Duration) {
+	f.throttled = true
+	f.rate.Store(rate)
+	f.big(events)
+	f.run()
+	start, last, n := time.Now(), time.Now(), 0
+	f.until("all events", func() bool {
+		if h := len(f.core.Heartbeats()); h > n {
+			n, last = h, time.Now()
+		}
+		silent = max(silent, time.Since(last))
+		return len(f.arrived()) == f.next
+	})
+	return time.Since(start), silent
+}
+
+func TestSlowUplink(t *testing.T) {
+	for _, c := range []struct {
+		rate   int64
+		silent time.Duration // at most, without a heartbeat
+	}{
+		{5_000, 60 * time.Second},
+		{10_000, 50 * time.Second},
+		{20_000, 46 * time.Second}, // one waits about 15 s
+		{100_000, 46 * time.Second},
+	} {
+		bubble(t, func(f *fixture) {
+			took, silent := f.slow(c.rate, 1500)
+			needed := time.Duration(f.next) * 2150 * time.Second / time.Duration(c.rate)
+			f.Logf("%d B/s: all events after %s, %s are needed; longest time without a heartbeat %s", c.rate, took, needed, silent)
+			if took > needed*5/4+10*time.Second {
+				f.Errorf("%d B/s: the events took %s, %s are needed", c.rate, took, needed)
+			}
+			if silent > c.silent {
+				f.Errorf("%d B/s: %s without a heartbeat", c.rate, silent)
+			}
+			if s, d := f.calls("StreamEvents"), len(f.dialed()); s != 1 || d != 1 {
+				f.Errorf("%d B/s: %d streams on %d connections, want one", c.rate, s, d)
+			}
+			f.wantAll()
+		})
+	}
+}
+
+// Batches that were fine before must get smaller, or they never arrive.
+func TestUplinkBecomesSlow(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.throttled = true
+		f.rate.Store(3_000_000)
+		f.big(8000)
+		f.run()
+		f.until("large batches", func() bool { return f.largest() > 700<<10 })
+		f.rate.Store(5_000)
+		n := len(f.arrived())
+		time.Sleep(20 * time.Minute)
+		// About 2,800 fit into that time.
+		if got := len(f.arrived()) - n; got < 1500 {
+			f.Errorf("%d events in 20 minutes", got)
+		}
+		f.rate.Store(0)
+		f.wantAll()
+	})
+}
+
+func (f *fixture) largest() (size int) {
+	for _, b := range f.core.Batches() {
+		size = max(size, proto.Size(b))
+	}
+	return size
+}
+
+func TestBatchesGrow(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.big(5000)
+		f.run()
+		f.wantAll()
+		if n := f.largest(); n < 900<<10 || n > 1100<<10 {
+			f.Fatalf("the largest batch has %d bytes, want about 1 MiB", n)
+		}
+	})
+}
+
+// One gap that Core never takes must not hide the others.
+func TestUnwantedGap(t *testing.T) {
+	for _, code := range []codes.Code{codes.InvalidArgument, codes.PermissionDenied, codes.NotFound, codes.FailedPrecondition} {
+		bubble(t, func(f *fixture) {
+			for class := range synapsev1.EventClass(3) {
+				if f.link.Spool.Append(&synapsev1.Event{Class: class + 1, RawExcerpt: strings.Repeat("x", 1<<20)}) == nil {
+					f.Fatal("the spool took an event of 1 MiB")
+				}
+			}
+			f.core.Refuse(func(req any) error {
+				if r, ok := req.(*synapsev1.ReportGapsRequest); ok && r.GetEvents()[0].GetHealth().GetLostClass() == 1 {
+					return status.Error(code, "bad")
+				}
+				return nil
+			})
+			f.run()
+			time.Sleep(10 * time.Minute)
+			if got, calls := len(f.core.Gaps()), f.calls("ReportGaps"); got != 2 || calls != 3 {
+				f.Errorf("%s: %d gaps in %d calls, want 2 in 3", code, got, calls)
+			}
+			if f.logged("Core refused the report") != 1 || f.logged("too large") != 1 {
+				f.Errorf("%s: the loss is not in the log once", code)
+			}
+		})
+	}
+}
+
+// A batch that is on its way for long is no silence, as long as others follow.
+func TestProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var expired atomic.Bool
+		open := newOpenBatches(func() { expired.Store(true) })
+		defer open.stop()
+		open.add(1, 100)
+		for range 3 {
+			time.Sleep(50 * time.Second)
+			open.progress()
+		}
+		time.Sleep(59 * time.Second)
+		synctest.Wait()
+		if expired.Load() {
+			t.Error("gave up although the transport took batches")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !expired.Load() {
+			t.Error("waits for ever")
+		}
+	})
+}
+
+func TestBatchSize(t *testing.T) {
+	const kib = 1 << 10
+	for _, c := range []struct {
+		size, batch int
+		took        time.Duration
+		want        int
+	}{
+		{32 * kib, 32 * kib, time.Second, 64 * kib},
+		{64 * kib, 32 * kib, time.Second, 64 * kib}, // open since before the last change
+		{64 * kib, 1 * kib, time.Second, 64 * kib},  // few events
+		{1024 * kib, 1024 * kib, time.Second, 1024 * kib},
+		{256 * kib, 256 * kib, 5 * time.Second, 256 * kib},
+		{256 * kib, 256 * kib, 11 * time.Second, 128 * kib},
+		{128 * kib, 256 * kib, 11 * time.Second, 128 * kib},
+		{32 * kib, 32 * kib, 11 * time.Second, 32 * kib},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			open := newOpenBatches(func() {})
+			defer open.stop()
+			open.size = c.size
+			open.places <- struct{}{}
+			open.add(1, c.batch)
+			time.Sleep(c.took)
+			open.done(1)
+			if open.batchBytes() != c.want {
+				t.Errorf("%+v: got %d", c, open.batchBytes())
+			}
 		})
 	}
 }

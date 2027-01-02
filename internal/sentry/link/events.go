@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/EForce11/WatchTower/internal/sentry/spool"
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
@@ -19,22 +20,45 @@ const (
 	batchSize = 500 // events
 	ackWait   = time.Minute
 	readAgain = time.Second // after the spool could not be read
+
+	// A batch has this many bytes at least, if there are enough events, and at
+	// most. Each stream begins with the smallest.
+	minBatch = 32 << 10
+	maxBatch = 1 << 20
+	// Batches double if an acknowledgement took less than quick, and are halved
+	// if it took more than slow. Heartbeats wait behind what is open: at most
+	// maxOpen batches of twice the size that was quick, so 12 s, or the smallest
+	// ones, which need longer below 11 KB/s.
+	quick = 1500 * time.Millisecond
+	slow  = 10 * time.Second
 )
 
 var (
 	errNoAck  = fmt.Errorf("Core did not acknowledge any events for %s", ackWait)
 	errBadAck = errors.New("Core acknowledged events that were never sent")
 	errEnded  = errors.New("Core ended the stream")
+	errPlaces = fmt.Errorf("the stream could not be opened within %s: Core allows too few streams at once", callTimeout)
 )
 
 type eventStream = grpc.BidiStreamingClient[synapsev1.StreamEventsRequest, synapsev1.StreamEventsResponse]
+
+// openStream gives up after callTimeout. gRPC would wait for ever, and say
+// nothing, if Core allows no further stream.
+func openStream[S any](cancel context.CancelCauseFunc, open func() (S, error)) (S, error) {
+	late := time.AfterFunc(callTimeout, func() { cancel(errPlaces) })
+	stream, err := open()
+	if !late.Stop() {
+		err = errPlaces
+	}
+	return stream, err
+}
 
 // events sends the events of the spool on one stream until it breaks.
 func (s *session) events(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stream, err := s.client.StreamEvents(ctx)
+	stream, err := openStream(cancel, func() (eventStream, error) { return s.client.StreamEvents(ctx) })
 	if err != nil {
 		return 0, err
 	}
@@ -61,7 +85,7 @@ func (s *session) events(ctx context.Context) (time.Duration, error) {
 // send sends batches until ctx ends. An error of the stream shows in receive.
 func (s *session) send(ctx context.Context, stream eventStream, open *openBatches) error {
 	for open.reserve(ctx) {
-		batch, err := s.nextBatch(ctx)
+		batch, err := s.nextBatch(ctx, open.batchBytes())
 		if err != nil {
 			return err
 		}
@@ -73,18 +97,19 @@ func (s *session) send(ctx context.Context, stream eventStream, open *openBatche
 			ev.AgentId = s.agentID
 		}
 		// Before Send, because the answer can come before it returns.
-		open.add(batch.GetBatchSeq())
+		open.add(batch.GetBatchSeq(), proto.Size(batch))
 		s.sent.Store(max(s.sent.Load(), batch.GetBatchSeq()))
 		if err := stream.Send(&synapsev1.StreamEventsRequest{Batch: batch}); err != nil {
 			return nil //nolint:nilerr // receive gets the reason
 		}
+		open.progress()
 	}
 	return nil
 }
 
-func (s *session) nextBatch(ctx context.Context) (*synapsev1.EventBatch, error) {
+func (s *session) nextBatch(ctx context.Context, size int) (*synapsev1.EventBatch, error) {
 	for {
-		batch, err := s.Spool.Next(ctx, batchSize, 1<<20)
+		batch, err := s.Spool.Next(ctx, batchSize, size)
 		if err == nil {
 			s.notes.ok("reading the spool")
 			return batch, nil
@@ -126,19 +151,26 @@ func (s *session) acknowledged(seq uint64) error {
 	return s.Spool.Ack(seq)
 }
 
+type openBatch struct {
+	seq  uint64
+	size int // bytes
+	sent time.Time
+}
+
 // openBatches are the batches of a stream that Core has not acknowledged. It
-// calls expired if Core acknowledges none of them for ackWait.
+// calls expired if there is no progress for ackWait.
 type openBatches struct {
 	places chan struct{}
 
-	mu    sync.Mutex // protects the fields below
-	seqs  []uint64
-	last  time.Time // of an acknowledgement that closed a batch
-	timer *time.Timer
+	mu      sync.Mutex // protects the fields below
+	batches []openBatch
+	size    int       // bytes that the next batch may have
+	last    time.Time // of an acknowledgement that closed a batch
+	timer   *time.Timer
 }
 
 func newOpenBatches(expired func()) *openBatches {
-	o := &openBatches{places: make(chan struct{}, maxOpen), timer: time.AfterFunc(ackWait, expired)}
+	o := &openBatches{places: make(chan struct{}, maxOpen), size: minBatch, timer: time.AfterFunc(ackWait, expired)}
 	o.timer.Stop()
 	return o
 }
@@ -153,11 +185,27 @@ func (o *openBatches) reserve(ctx context.Context) bool {
 	}
 }
 
-func (o *openBatches) add(seq uint64) {
+func (o *openBatches) batchBytes() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.seqs = append(o.seqs, seq)
-	if len(o.seqs) == 1 {
+	return o.size
+}
+
+func (o *openBatches) add(seq uint64, size int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.batches = append(o.batches, openBatch{seq, size, time.Now()})
+	if len(o.batches) == 1 {
+		o.timer.Reset(ackWait)
+	}
+}
+
+// progress says that the transport has taken a batch. Without acknowledgements
+// that happens at most maxOpen times.
+func (o *openBatches) progress() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.batches) > 0 {
 		o.timer.Reset(ackWait)
 	}
 }
@@ -167,20 +215,33 @@ func (o *openBatches) done(seq uint64) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	n := 0
-	for n < len(o.seqs) && o.seqs[n] <= seq {
+	for n < len(o.batches) && o.batches[n].seq <= seq {
+		o.adapt(o.batches[n])
 		<-o.places
 		n++
 	}
 	if n == 0 {
 		return false
 	}
-	o.seqs = o.seqs[n:]
+	o.batches = o.batches[n:]
 	o.last = time.Now()
 	o.timer.Stop()
-	if len(o.seqs) > 0 {
+	if len(o.batches) > 0 {
 		o.timer.Reset(ackWait)
 	}
 	return true
+}
+
+// adapt changes the size of the next batches by how long b took. It compares with
+// the size of b and not with the last one, so the batches that are open together
+// change it only once, and one with few events does not raise it. o.mu is held.
+func (o *openBatches) adapt(b openBatch) {
+	switch took := time.Since(b.sent); {
+	case took < quick:
+		o.size = max(o.size, min(2*b.size, maxBatch))
+	case took > slow:
+		o.size = min(o.size, max(b.size/2, minBatch))
+	}
 }
 
 func (o *openBatches) worked(start time.Time) time.Duration {
@@ -198,17 +259,14 @@ type gate struct {
 	opened chan struct{} // closed when it opens; nil if nobody waits
 }
 
-// set opens or closes the gate and says whether that is a change.
-func (g *gate) set(open bool) bool {
+func (g *gate) set(open bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if open && g.opened != nil {
 		close(g.opened)
 		g.opened = nil
 	}
-	changed := g.open != open
 	g.open = open
-	return changed
 }
 
 // wait returns when the gate is open, or false when ctx ends.
