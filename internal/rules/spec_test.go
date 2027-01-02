@@ -71,7 +71,7 @@ func corrRule(id, target string) string {
 	return "title: C\nid: " + id + "\nlevel: low\ncorrelation:\n  type: event_count\n  rules: [" + target + "]\n  group-by: [src.ip]\n  timespan: 60s\n  condition: { gte: 5 }\n"
 }
 
-var testMapping = map[string]string{"class": "class", "src.ip": "src.ip"}
+var testMapping = map[string]string{"user.name": "user.name", "src.ip": "src.ip"}
 
 func TestValidateRules(t *testing.T) {
 	cases := []struct {
@@ -80,21 +80,21 @@ func TestValidateRules(t *testing.T) {
 		wantErr string // empty: no error
 	}{
 		{"valid", map[string]string{
-			"a.yml": detRule(idA, "low", "agent", "class"), "a.samples.yml": noSamples,
+			"a.yml": detRule(idA, "low", "agent", "user.name"), "a.samples.yml": noSamples,
 			"b.yml": corrRule(idB, idA), "b.samples.yml": noSamples,
 		}, ""},
 		{"duplicate id", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": noSamples,
-			"b.yml": detRule(idA, "low", "", "class"), "b.samples.yml": noSamples,
+			"a.yml": detRule(idA, "low", "", "user.name"), "a.samples.yml": noSamples,
+			"b.yml": detRule(idA, "low", "", "user.name"), "b.samples.yml": noSamples,
 		}, "a.yml"},
 		{"bad uuid", map[string]string{
-			"a.yml": detRule("not-a-uuid", "low", "", "class"), "a.samples.yml": noSamples,
+			"a.yml": detRule("not-a-uuid", "low", "", "user.name"), "a.samples.yml": noSamples,
 		}, "uuid"},
 		{"bad level", map[string]string{
-			"a.yml": detRule(idA, "severe", "", "class"), "a.samples.yml": noSamples,
+			"a.yml": detRule(idA, "severe", "", "user.name"), "a.samples.yml": noSamples,
 		}, "level"},
 		{"bad scope", map[string]string{
-			"a.yml": detRule(idA, "low", "cloud", "class"), "a.samples.yml": noSamples,
+			"a.yml": detRule(idA, "low", "cloud", "user.name"), "a.samples.yml": noSamples,
 		}, "scope"},
 		{"unmapped field", map[string]string{
 			"a.yml": detRule(idA, "low", "", "bogus.field|contains"), "a.samples.yml": noSamples,
@@ -103,16 +103,16 @@ func TestValidateRules(t *testing.T) {
 			"b.yml": corrRule(idB, idA), "b.samples.yml": noSamples,
 		}, idA},
 		{"missing samples", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"),
+			"a.yml": detRule(idA, "low", "", "user.name"),
 		}, "samples"},
 		{"samples missing no_match", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": "match: []\n",
+			"a.yml": detRule(idA, "low", "", "user.name"), "a.samples.yml": "match: []\n",
 		}, "no_match"},
 		{"samples null match", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": "match:\nno_match: []\n",
+			"a.yml": detRule(idA, "low", "", "user.name"), "a.samples.yml": "match:\nno_match: []\n",
 		}, `"match" must be a list`},
 		{"samples null no_match", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": "match: []\nno_match: null\n",
+			"a.yml": detRule(idA, "low", "", "user.name"), "a.samples.yml": "match: []\nno_match: null\n",
 		}, `"no_match" must be a list`},
 	}
 	for _, tc := range cases {
@@ -146,19 +146,19 @@ func TestValidateRules(t *testing.T) {
 
 func TestLoadDirMultiDocAndDefaults(t *testing.T) {
 	fsys := fstest.MapFS{"x.yml": &fstest.MapFile{Data: []byte(
-		detRule(idA, "low", "", "class") + "---\n" + corrRule(idB, idA))}}
+		detRule(idA, "low", "", "user.name") + "---\n" + corrRule(idB, idA))}}
 	rs, err := LoadDir(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rs) != 2 || rs[0].Scope != "agent" || len(rs[1].Correlates) != 1 || rs[0].Fields[0] != "class" {
+	if len(rs) != 2 || rs[0].Scope != "agent" || len(rs[1].Correlates) != 1 || rs[0].Fields[0] != "user.name" {
 		t.Fatalf("unexpected rules: %+v", rs)
 	}
 }
 
 func TestLoadDirRejectsYamlExtension(t *testing.T) {
 	fsys := fstest.MapFS{
-		"a.yaml":           &fstest.MapFile{Data: []byte(detRule(idA, "low", "", "class"))},
+		"a.yaml":           &fstest.MapFile{Data: []byte(detRule(idA, "low", "", "user.name"))},
 		"wes-mapping.yaml": &fstest.MapFile{Data: []byte("class: class\n")},
 	}
 	_, err := LoadDir(fsys)
@@ -171,7 +171,7 @@ func TestLoadDirRejectsYamlExtension(t *testing.T) {
 }
 
 func TestLoadDirDetectionAndCorrelation(t *testing.T) {
-	both := detRule(idA, "low", "", "class") + "correlation:\n  type: event_count\n  rules: [" + idB + "]\n"
+	both := detRule(idA, "low", "", "user.name") + "correlation:\n  type: event_count\n  rules: [" + idB + "]\n"
 	fsys := fstest.MapFS{"both.yml": &fstest.MapFile{Data: []byte(both)}}
 	_, err := LoadDir(fsys)
 	if err == nil || !strings.Contains(err.Error(), "both.yml") || !strings.Contains(err.Error(), "both") {

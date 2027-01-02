@@ -41,6 +41,11 @@ which events are meant, for example `class: authentication, auth.service: sshd`.
 - Values are strings or numbers and are compared without case. `*` is any text
   and `?` one character; `\*`, `\?` and `\\` are the characters themselves. Put
   numbers in an unusual form, such as `0404` or `.7`, in quotes.
+- What no event can have is an error: a word that is not in the enum of `class`
+  or `auth.outcome`, another `source_trust` than `forgeable` and `container`, an
+  `http.status` that is not from 100 to 999, and a pattern for these fields that
+  matches none of them. Addresses and networks must have their usual short form,
+  such as `2001:db8::1`. Patterns for addresses are not checked, so use `cidr`.
 - Modifiers: `contains`, `startswith`, `endswith`, `re` and `cidr`. All but
   `cidr` can have `|all` behind them: then every value of the list must match.
 - `re` is RE2, is case-sensitive unless it begins with `(?i)`, and finds its
@@ -82,11 +87,11 @@ for values with `?`. The pack may have 4 expressions (a test checks it), and
 | `temporal_ordered` | the rules occurred in the order of the list, in different events |
 
 - `condition` has `gte` or `gt`, for 1 to 1000 events or values. The temporal
-  types have none.
+  types have none. The field of `value_count` must not be in `group-by`.
 - `timespan` is from `1s` to `24h`, with `s`, `m`, `h` or `d`.
 - `group-by` needs at least one field. An event without one of the fields does
-  not count. `source_trust` is always part of the group, and for the trust
-  `container` so is `container.id`, or `container.name` without an ID.
+  not count. `source_trust` is always part of the group and must not be in the
+  list, and for the trust `container` so is `container.id`, or `container.name` without an ID.
 - The own times of the events decide what is within the timespan, and the order
   for `temporal_ordered`. All that counts together lies in one timespan, also if
   the events arrive out of order. For equal times the arrival decides the order.

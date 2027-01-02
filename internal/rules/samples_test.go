@@ -29,11 +29,11 @@ func TestRepositorySamples(t *testing.T) {
 
 func TestRunSamples(t *testing.T) {
 	const (
-		fail = "{ auth.outcome: failure, src.ip: i }"
-		ok   = "{ auth.outcome: success, src.ip: i }"
+		fail = "{ auth.service: failure, src.ip: i }"
+		ok   = "{ auth.service: success, src.ip: i }"
 		body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 5 }"
 	)
-	base, count := outcome(1, "failure"), corr(2, body, 1)
+	base, count := service(1, "failure"), corr(2, body, 1)
 	for _, tc := range []struct{ name, rule, samples, want string }{
 		{"base rule matches", "base", "match: [" + fail + "]\nno_match: [" + ok + "]", ""},
 		{"base rule does not match", "base", "match: [" + ok + "]\nno_match: []", "no finding"},
@@ -45,7 +45,7 @@ func TestRunSamples(t *testing.T) {
 		{"list of plain events", "count", "match: [[" + strings.Repeat(fail+", ", 4) + fail + "]]\nno_match: []", ""},
 		{"core rule", "core", "match: [" + fail + "]\nno_match: [" + ok + "]", ""},
 
-		{"unknown field", "count", "match: [{ auth.outcome: failure, count: 5 }]\nno_match: []", "count"},
+		{"unknown field", "count", "match: [{ auth.service: failure, count: 5 }]\nno_match: []", "count"},
 		{"unknown key", "count", "match: [{ event: " + fail + ", times: 5 }]\nno_match: []", "times"},
 		{"bad repeat", "count", "match: [{ event: " + fail + ", repeat: 0 }]\nno_match: []", "repeat"},
 		{"too many", "count", "match: [{ event: " + fail + ", repeat: 1000000 }]\nno_match: []", "repeat"},
@@ -60,7 +60,7 @@ func TestRunSamples(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := rulesFS()
-			for name, text := range map[string]string{"base.yml": base, "count.yml": count, "core.yml": outcome(3, "failure") + "custom: { scope: core }\n"} {
+			for name, text := range map[string]string{"base.yml": base, "count.yml": count, "core.yml": service(3, "failure") + "custom: { scope: core }\n"} {
 				fsys[name] = &fstest.MapFile{Data: []byte(text)}
 			}
 			fsys[tc.rule+".samples.yml"] = &fstest.MapFile{Data: []byte(tc.samples)}

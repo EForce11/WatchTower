@@ -19,15 +19,18 @@ const (
 
 	containerID   = "container.id"
 	containerName = "container.name"
+
+	classPrefix   = "EVENT_CLASS_"
+	outcomePrefix = "AUTH_OUTCOME_"
 )
 
 // paths has how to read each field that an event has.
 var paths = map[string]func(ev *synapsev1.Event) string{
-	"class":        func(ev *synapsev1.Event) string { return word(ev.GetClass().String(), "EVENT_CLASS_") },
+	"class":        func(ev *synapsev1.Event) string { return word(ev.GetClass().String(), classPrefix) },
 	"auth.service": func(ev *synapsev1.Event) string { return ev.GetAuth().GetService() },
 	"auth.method":  func(ev *synapsev1.Event) string { return ev.GetAuth().GetMethod() },
 	"auth.outcome": func(ev *synapsev1.Event) string {
-		return word(ev.GetAuth().GetOutcome().String(), "AUTH_OUTCOME_")
+		return word(ev.GetAuth().GetOutcome().String(), outcomePrefix)
 	},
 	"src.ip":          func(ev *synapsev1.Event) string { return ev.GetSrc().GetIp() },
 	"via.ip":          func(ev *synapsev1.Event) string { return ev.GetVia().GetIp() },

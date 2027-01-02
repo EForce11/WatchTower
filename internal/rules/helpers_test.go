@@ -45,9 +45,9 @@ func det(n int, body string) string {
 	return fmt.Sprintf("title: D%d\nid: %s\nlevel: low\ndetection:\n%s\n", n, uid(n), body)
 }
 
-// outcome is a detection rule for auth.outcome.
-func outcome(n int, value string) string {
-	return det(n, "  sel: { auth.outcome: "+value+" }\n  condition: sel")
+// service is a detection rule for auth.service, which can have any text.
+func service(n int, value string) string {
+	return det(n, "  sel: { auth.service: "+value+" }\n  condition: sel")
 }
 
 // corr is the correlation rule uid(n); body has its keys, in flow style.
@@ -96,5 +96,5 @@ func titles(fs []Finding) string {
 	return strings.Join(out, " ")
 }
 
-func failure(ip string) Fields { return Fields{"auth.outcome": "failure", "src.ip": ip} }
-func success(ip string) Fields { return Fields{"auth.outcome": "success", "src.ip": ip} }
+func failure(ip string) Fields { return Fields{"auth.service": "failure", "src.ip": ip} }
+func success(ip string) Fields { return Fields{"auth.service": "success", "src.ip": ip} }

@@ -95,7 +95,7 @@ func BenchmarkFullEngine(b *testing.B) {
 				var before, after runtime.MemStats
 				runtime.GC()
 				runtime.ReadMemStats(&before)
-				s := feed{e: mustCompile(b, outcome(1, "failure"), corr(2, tc.kind+", group-by: [src.ip], timespan: 24h", 1))}
+				s := feed{e: mustCompile(b, service(1, "failure"), corr(2, tc.kind+", group-by: [src.ip], timespan: 24h", 1))}
 				f := failure("")
 				for i := range tc.groups {
 					f["src.ip"] = fmt.Sprint(i)

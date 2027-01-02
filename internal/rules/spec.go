@@ -233,6 +233,9 @@ func checkRules(rules []Rule, mapping map[string]string) error {
 				bad(r, "field %q is not in %s", f, mappingFile)
 			}
 		}
+		for _, err := range r.checkPossible(mapping) {
+			bad(r, "%v", err)
+		}
 		for _, id := range r.Correlates {
 			switch target := byID[id]; {
 			case target == nil:

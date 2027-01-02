@@ -19,7 +19,7 @@ type model struct {
 }
 
 type modelRule struct {
-	outcome string // of a detection
+	service string // of a detection
 	kind    string
 	refs    []int
 	groupBy []string
@@ -42,8 +42,8 @@ func (m *model) eval(now, at time.Duration, f Fields) (occurs, found []bool) {
 	occurs, found = make([]bool, len(m.rules)), make([]bool, len(m.rules))
 	for i := range m.rules {
 		r := &m.rules[i]
-		if r.outcome != "" {
-			occurs[i] = f["auth.outcome"] == r.outcome
+		if r.service != "" {
+			occurs[i] = f["auth.service"] == r.service
 			continue
 		}
 		h, counts := r.hit(now, at, f, occurs)
@@ -146,8 +146,8 @@ func (r *modelRule) holds(window []hit) bool {
 }
 
 func (r *modelRule) text(n int) string {
-	if r.outcome != "" {
-		return outcome(n, r.outcome) + "custom: { generate: true }\n"
+	if r.service != "" {
+		return service(n, r.service) + "custom: { generate: true }\n"
 	}
 	body := fmt.Sprintf("type: %s, group-by: [%s], timespan: %ds", r.kind, strings.Join(r.groupBy, ", "), int(r.span.Seconds()))
 	switch r.kind {
@@ -160,7 +160,7 @@ func (r *modelRule) text(n int) string {
 }
 
 func randomRules(r *rand.Rand, unit time.Duration) []modelRule {
-	rules := []modelRule{{outcome: "a"}, {outcome: "b"}, {outcome: "c"}}
+	rules := []modelRule{{service: "a"}, {service: "b"}, {service: "c"}}
 	for range 1 + r.IntN(5) {
 		m := modelRule{
 			kind: []string{"event_count", "value_count", "temporal", "temporal_ordered"}[r.IntN(4)],
@@ -196,7 +196,7 @@ func modelRun(t *testing.T, r *rand.Rand, unit time.Duration, next func() (now, 
 	for step := range 400 {
 		now, at := next()
 		f := Fields{
-			"auth.outcome": pick("a", "b", "c"), "src.ip": pick("i", "i", "j", ""), "user.name": pick("u", "u", "v", ""),
+			"auth.service": pick("a", "b", "c"), "src.ip": pick("i", "i", "j", ""), "user.name": pick("u", "u", "v", ""),
 			"http.path": pick("1", "2", "3", "4", "5", "6", ""), "attrs.source_trust": pick("", "", "", "forgeable", "container"),
 			"container.id": pick("", "4f"),
 		}
