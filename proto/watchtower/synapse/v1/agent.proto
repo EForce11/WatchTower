@@ -31,6 +31,11 @@ enum CollectorTier {
   COLLECTOR_TIER_C = 3;
 }
 
+// AgentService runs over one connection per agent. Core must allow at least 5
+// streams at once (two that stay open and three calls), or a part of the agent
+// waits. It must allow a keepalive ping every 20 s, also without a stream. It
+// answers Unauthenticated if it does not accept the agent itself:
+// PermissionDenied is about one message, and can delete it (see below).
 service AgentService {
   // Heartbeat reports agent liveness and ruleset versions.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -38,17 +43,24 @@ service AgentService {
   rpc EnrollAgent(EnrollAgentRequest) returns (EnrollAgentResponse);
   // StreamEvents uploads event batches; Core acknowledges them while the
   // stream is open. A batch that was not acknowledged comes again on the next
-  // stream, maybe cut in another way, so Core recognizes events by event_id. It
-  // does not refuse a batch for one bad event, or the agent would be stuck.
+  // stream, maybe cut in another way, so Core recognizes duplicates by event_id.
+  // One bad event must not refuse the batch: Core skips and counts it, or the
+  // agent would send the batch for ever. AGENT_STATUS_DISABLED in the answer to a
+  // heartbeat stops events and gaps, but not commands.
   rpc StreamEvents(stream StreamEventsRequest) returns (stream StreamEventsResponse);
   // ReportGaps reports what the agent has lost, as agent_health events. They are
   // in no batch and have no batch_seq. Core answers once they are durable. The
-  // same gap has the same event_id if it comes again.
+  // same gap has the same event_id if it comes again. PermissionDenied,
+  // InvalidArgument, NotFound and FailedPrecondition make the agent delete the
+  // gap; after any other error it comes again.
   rpc ReportGaps(ReportGapsRequest) returns (ReportGapsResponse);
-  // CommandStream delivers signed commands to the agent.
+  // CommandStream delivers signed commands to the agent. One that is sent while
+  // the connection breaks can be lost without a result.
   rpc CommandStream(CommandStreamRequest) returns (stream CommandStreamResponse);
   // ReportCommandResult reports Turret's outcome for a command. The same result
-  // can come twice.
+  // can come twice. PermissionDenied, InvalidArgument, NotFound,
+  // FailedPrecondition and AlreadyExists make the agent delete the result; after
+  // any other error, or none within 10 s, it comes again for up to 24 hours.
   rpc ReportCommandResult(ReportCommandResultRequest) returns (ReportCommandResultResponse);
 }
 
@@ -101,7 +113,10 @@ message StreamEventsRequest {
 
 message StreamEventsResponse {
   // Highest batch_seq Core has durably accepted, with every batch before it. It
-  // is never above the highest one that the agent sent on this stream.
+  // counts over all streams of the agent, so it can be one of an earlier stream.
+  // It is never above the highest one that the agent has sent since it started.
+  // Core cannot see a restart of the agent, so it answers only after a batch
+  // arrived on this stream.
   uint64 last_batch_seq = 1;
 }
 

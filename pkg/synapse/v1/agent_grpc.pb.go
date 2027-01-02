@@ -32,6 +32,12 @@ const (
 // AgentServiceClient is the client API for AgentService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// AgentService runs over one connection per agent. Core must allow at least 5
+// streams at once (two that stay open and three calls), or a part of the agent
+// waits. It must allow a keepalive ping every 20 s, also without a stream. It
+// answers Unauthenticated if it does not accept the agent itself:
+// PermissionDenied is about one message, and can delete it (see below).
 type AgentServiceClient interface {
 	// Heartbeat reports agent liveness and ruleset versions.
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
@@ -39,17 +45,24 @@ type AgentServiceClient interface {
 	EnrollAgent(ctx context.Context, in *EnrollAgentRequest, opts ...grpc.CallOption) (*EnrollAgentResponse, error)
 	// StreamEvents uploads event batches; Core acknowledges them while the
 	// stream is open. A batch that was not acknowledged comes again on the next
-	// stream, maybe cut in another way, so Core recognizes events by event_id. It
-	// does not refuse a batch for one bad event, or the agent would be stuck.
+	// stream, maybe cut in another way, so Core recognizes duplicates by event_id.
+	// One bad event must not refuse the batch: Core skips and counts it, or the
+	// agent would send the batch for ever. AGENT_STATUS_DISABLED in the answer to a
+	// heartbeat stops events and gaps, but not commands.
 	StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse], error)
 	// ReportGaps reports what the agent has lost, as agent_health events. They are
 	// in no batch and have no batch_seq. Core answers once they are durable. The
-	// same gap has the same event_id if it comes again.
+	// same gap has the same event_id if it comes again. PermissionDenied,
+	// InvalidArgument, NotFound and FailedPrecondition make the agent delete the
+	// gap; after any other error it comes again.
 	ReportGaps(ctx context.Context, in *ReportGapsRequest, opts ...grpc.CallOption) (*ReportGapsResponse, error)
-	// CommandStream delivers signed commands to the agent.
+	// CommandStream delivers signed commands to the agent. One that is sent while
+	// the connection breaks can be lost without a result.
 	CommandStream(ctx context.Context, in *CommandStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CommandStreamResponse], error)
 	// ReportCommandResult reports Turret's outcome for a command. The same result
-	// can come twice.
+	// can come twice. PermissionDenied, InvalidArgument, NotFound,
+	// FailedPrecondition and AlreadyExists make the agent delete the result; after
+	// any other error, or none within 10 s, it comes again for up to 24 hours.
 	ReportCommandResult(ctx context.Context, in *ReportCommandResultRequest, opts ...grpc.CallOption) (*ReportCommandResultResponse, error)
 }
 
@@ -136,6 +149,12 @@ func (c *agentServiceClient) ReportCommandResult(ctx context.Context, in *Report
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
+//
+// AgentService runs over one connection per agent. Core must allow at least 5
+// streams at once (two that stay open and three calls), or a part of the agent
+// waits. It must allow a keepalive ping every 20 s, also without a stream. It
+// answers Unauthenticated if it does not accept the agent itself:
+// PermissionDenied is about one message, and can delete it (see below).
 type AgentServiceServer interface {
 	// Heartbeat reports agent liveness and ruleset versions.
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
@@ -143,17 +162,24 @@ type AgentServiceServer interface {
 	EnrollAgent(context.Context, *EnrollAgentRequest) (*EnrollAgentResponse, error)
 	// StreamEvents uploads event batches; Core acknowledges them while the
 	// stream is open. A batch that was not acknowledged comes again on the next
-	// stream, maybe cut in another way, so Core recognizes events by event_id. It
-	// does not refuse a batch for one bad event, or the agent would be stuck.
+	// stream, maybe cut in another way, so Core recognizes duplicates by event_id.
+	// One bad event must not refuse the batch: Core skips and counts it, or the
+	// agent would send the batch for ever. AGENT_STATUS_DISABLED in the answer to a
+	// heartbeat stops events and gaps, but not commands.
 	StreamEvents(grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]) error
 	// ReportGaps reports what the agent has lost, as agent_health events. They are
 	// in no batch and have no batch_seq. Core answers once they are durable. The
-	// same gap has the same event_id if it comes again.
+	// same gap has the same event_id if it comes again. PermissionDenied,
+	// InvalidArgument, NotFound and FailedPrecondition make the agent delete the
+	// gap; after any other error it comes again.
 	ReportGaps(context.Context, *ReportGapsRequest) (*ReportGapsResponse, error)
-	// CommandStream delivers signed commands to the agent.
+	// CommandStream delivers signed commands to the agent. One that is sent while
+	// the connection breaks can be lost without a result.
 	CommandStream(*CommandStreamRequest, grpc.ServerStreamingServer[CommandStreamResponse]) error
 	// ReportCommandResult reports Turret's outcome for a command. The same result
-	// can come twice.
+	// can come twice. PermissionDenied, InvalidArgument, NotFound,
+	// FailedPrecondition and AlreadyExists make the agent delete the result; after
+	// any other error, or none within 10 s, it comes again for up to 24 hours.
 	ReportCommandResult(context.Context, *ReportCommandResultRequest) (*ReportCommandResultResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
