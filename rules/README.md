@@ -158,7 +158,7 @@ Add a line there for each false alarm that somebody reports.
 | Repeated wrong passwords for sudo | sudo gave up twice in 10 min for a user | medium |
 | Repeated failed runs of sudo | 3 runs with a wrong password in 10 min for a user, if their number is not known | medium |
 | Web path scan | 20 different paths with 404 in 60 s from an address | medium |
-| Request for a known hole | what only scanners ask for, such as `/.env` or `${jndi:`; a list of examples | low |
+| Request for a known hole | what only scanners ask for, such as `/.env` or `${jndi:`; a list of examples; once per address and hour | low |
 | Path traversal | `..` as a part of a path, `/etc/passwd` and the like | medium |
 | Path traversal with a successful answer | the same with the status 200 or 206 | high |
 | SQL injection | `union select`, a comparison that is always true, a delay | medium |

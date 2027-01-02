@@ -1,3 +1,5 @@
+# Counts for "Request for a known hole", and gives no finding of its own.
+#
 # What only scanners and bots ask for. These are examples of what is often seen, no
 # list of all holes, and one request says only that somebody tried.
 #
@@ -8,7 +10,7 @@
 # pages of routers by TP-Link, and old OpenWrt) and "/actuator/env" (Spring Boot
 # Admin). "/boaform/" and "/HNAP1" belong to the web pages of some other routers. Who
 # reaches such a router through the web server of this host gets findings.
-title: Request for a known hole
+title: Path or text of a known hole
 id: 7b1f0c52-6a0e-4d0b-9f6c-2f4a86d3b9e1
 logsource: { category: webserver }
 detection:
@@ -40,4 +42,4 @@ detection:
     - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|contains: '&term=' }
   condition: >-
     web and (path and not stored or agent or (query or thinkphp) and not (nextcloud or 1 of search_* and not php))
-level: low
+level: informational

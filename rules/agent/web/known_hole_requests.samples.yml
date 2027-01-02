@@ -1,0 +1,8 @@
+match:
+  - { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404, src.ip: 203.0.113.7 }
+  - - { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404, src.ip: 203.0.113.7 }
+    - { class: http_activity, http.method: GET, http.path: "/.git/config", http.status: 404, src.ip: 203.0.113.7 }
+no_match:
+  - { class: http_activity, http.method: GET, http.path: "/.env.example", http.status: 404, src.ip: 203.0.113.7 }
+  # Without an address there is nobody to count for.
+  - { class: http_activity, http.method: GET, http.path: "/.env", http.status: 404 }
