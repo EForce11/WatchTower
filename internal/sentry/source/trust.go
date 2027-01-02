@@ -79,6 +79,9 @@ func isLoginProgram(name string) bool {
 func forgeableProgram(f map[string][]byte) string {
 	comm, exe, identifier := string(f["_COMM"]), string(f["_EXE"]), string(f["SYSLOG_IDENTIFIER"])
 	if comm == "" && exe == "" && len(f["_SYSTEMD_CGROUP"]) == 0 {
+		if unit := string(f["_SYSTEMD_UNIT"]); container.InContainer("/" + unit) {
+			return ""
+		}
 		if identifier == "sudo" || identifier == "su" || (isLoginProgram(identifier) && string(f["_UID"]) == "0") {
 			return identifier
 		}
