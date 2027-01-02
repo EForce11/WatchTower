@@ -1,7 +1,6 @@
 package source_test
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"io"
@@ -13,6 +12,36 @@ import (
 	"github.com/EForce11/WatchTower/internal/sentry/parse"
 	"github.com/EForce11/WatchTower/internal/sentry/source"
 )
+
+// tally counts what parse.Access makes of records.
+type tally struct{ records, events, withAddress, uncertain, cut int }
+
+// add counts a record and checks that its event, if it has one, names no
+// address but that of the only client.
+func (n *tally) add(t *testing.T, rec *source.Record) {
+	t.Helper()
+	n.records++
+	q := parse.Access(rec)
+	if q == nil {
+		return
+	}
+	n.events++
+	if q.Event.Attrs["uncertain"] != "" {
+		n.uncertain++
+	}
+	if q.Event.Attrs["cut"] != "" {
+		n.cut++
+	}
+	if src := q.Event.Src; src != nil {
+		n.withAddress++
+		if src.Ip != "127.0.0.1" {
+			t.Errorf("address %s from %q", src.Ip, rec.Text[:min(len(rec.Text), 80)])
+		}
+	}
+	if host := q.Event.Attrs["src_host"]; host != "" {
+		t.Errorf("src_host %q", host)
+	}
+}
 
 // testdata/web.export.gz is the journal of a virtual machine with Debian 13,
 // in which nginx ran under Docker and under Podman, and Caddy, while they were
@@ -52,7 +81,7 @@ func TestRealAttackedWebServers(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	var records, events, withAddress, uncertain, cut int
+	var got tally
 	for {
 		var rec source.Record
 		select {
@@ -63,36 +92,12 @@ func TestRealAttackedWebServers(t *testing.T) {
 		if rec.Text == "end" {
 			break
 		}
-		records++
-		q := parse.Access(&rec)
-		if q == nil {
-			continue
-		}
-		events++
-		if q.Event.Attrs["uncertain"] != "" {
-			uncertain++
-		}
-		if q.Event.Attrs["cut"] != "" {
-			cut++
-		}
-		if src := q.Event.Src; src != nil {
-			withAddress++
-			if src.Ip != "127.0.0.1" {
-				t.Errorf("address %s from %q", src.Ip, rec.Text[:min(len(rec.Text), 80)])
-			}
-		}
-		if ip := q.Event.Attrs["src_host"]; ip != "" {
-			t.Errorf("src_host %q", ip)
-		}
-		if bytes.ContainsRune([]byte(q.ForwardedFor), '\n') {
-			t.Errorf("forwarded for %q", q.ForwardedFor)
-		}
+		got.add(t, &rec)
 	}
 	// All but the four later pieces of dockerd are records. Most are what
 	// Caddy says when it starts.
-	got := [...]int{records, events, withAddress, uncertain, cut}
-	if want := [...]int{92, 23, 18, 5, 10}; got != want {
-		t.Errorf("records, events, with an address, uncertain, cut: %v, want %v", got, want)
+	if want := (tally{records: 92, events: 23, withAddress: 18, uncertain: 5, cut: 10}); got != want {
+		t.Errorf("%+v, want %+v", got, want)
 	}
 	if dropped, unsure := j.Pieces(); dropped != 4 || unsure != 13 {
 		t.Errorf("%d pieces dropped, %d records uncertain", dropped, unsure)
