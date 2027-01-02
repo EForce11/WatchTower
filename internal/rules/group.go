@@ -74,10 +74,10 @@ func (ev *evidence) eventIDs() []string {
 func (e *Engine) add(g *group, m *moment, value string, occurs []bool, ev *evidence) bool {
 	before := g.size()
 	c := g.list.corr
-	w := c.window(m)
+	around := c.around(m)
 	var holds bool
 	if c.kind == temporalOrdered {
-		holds = g.addSteps(m, w, occurs, ev)
+		holds = g.addSteps(m, around, occurs, ev)
 	} else {
 		e.keys = e.keys[:0]
 		switch c.kind {
@@ -92,11 +92,12 @@ func (e *Engine) add(g *group, m *moment, value string, occurs []bool, ev *evide
 				}
 			}
 		}
-		if holds = e.enough(g, w); holds && ev != nil {
+		var w window
+		if w, holds = e.enough(g, m, around); holds && ev != nil {
 			ev.collect(g, m, w)
 		}
 		for _, key := range e.keys {
-			g.store(occurrence{at: m.at, arrived: m.arrived, key: key, id: m.id}, w.alive)
+			g.store(occurrence{at: m.at, arrived: m.arrived, key: key, id: m.id}, around.alive)
 		}
 	}
 	e.account(g, g.size()-before)
@@ -104,29 +105,60 @@ func (e *Engine) add(g *group, m *moment, value string, occurs []bool, ev *evide
 	return holds
 }
 
-// enough decides whether the event, which has e.keys, and those in its window
-// are enough.
-func (e *Engine) enough(g *group, w window) bool {
+// sighting is what enough needs of an event.
+type sighting struct {
+	at  int64
+	key uint64
+}
+
+// enough looks for a window of one timespan that has the event, which has
+// e.keys, and enough others. It returns the first one.
+func (e *Engine) enough(g *group, m *moment, around window) (w window, ok bool) {
 	c := g.list.corr
-	n := len(e.keys)
+	e.near = e.near[:0]
+	later := false
 	for i := range g.entries {
-		if w.has(&g.entries[i]) {
-			n++
+		if o := &g.entries[i]; around.has(o) {
+			e.near = append(e.near, sighting{o.at, o.key})
+			later = later || o.at > m.at
 		}
 	}
-	if n < c.need || c.kind == eventCount {
-		return n >= c.need
+	for _, key := range e.keys {
+		e.near = append(e.near, sighting{m.at, key})
+	}
+	if len(e.near) < c.need {
+		return w, false
+	}
+	// Usually the event is the newest one. Then a single window ends with it,
+	// which has all of them, and their order does not matter.
+	if later {
+		slices.SortFunc(e.near, func(a, b sighting) int { return cmp.Compare(a.at, b.at) })
 	}
 	clear(e.seen)
-	for _, key := range e.keys {
-		e.seen[key] = struct{}{}
-	}
-	for i := range g.entries {
-		if o := &g.entries[i]; w.has(o) {
-			e.seen[o.key] = struct{}{}
+	first, distinct := 0, c.kind != eventCount
+	for i, last := range e.near {
+		if distinct {
+			e.seen[last.key]++
+		}
+		for ; e.near[first].at < last.at-c.span; first++ {
+			if !distinct {
+				continue
+			}
+			key := e.near[first].key
+			e.seen[key]--
+			if e.seen[key] == 0 {
+				delete(e.seen, key)
+			}
+		}
+		n := i - first + 1
+		if distinct {
+			n = len(e.seen)
+		}
+		if last.at >= m.at && n >= c.need {
+			return window{from: last.at - c.span, to: last.at, alive: around.alive}, true
 		}
 	}
-	return len(e.seen) >= c.need
+	return w, false
 }
 
 func (ev *evidence) collect(g *group, m *moment, w window) {

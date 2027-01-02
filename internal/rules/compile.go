@@ -27,7 +27,8 @@ type Engine struct {
 	lists   []*groupList // of all correlations
 	times   int          // that the groups have room for, together
 	keys    []uint64     // for add
-	seen    map[uint64]struct{}
+	near    []sighting   // for enough
+	seen    map[uint64]int
 	evicted uint64
 }
 
@@ -99,7 +100,7 @@ func newEngine(rules []Rule, mapping map[string]string, tier synapsev1.Collector
 		maxGroups: maxGroups,
 		maxTimes:  maxTimes,
 		groups:    map[groupKey]*group{},
-		seen:      map[uint64]struct{}{},
+		seen:      map[uint64]int{},
 	}
 	referenced := referencedIDs(rules)
 	var inactive []Inactive

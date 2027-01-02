@@ -166,6 +166,50 @@ func TestBacklog(t *testing.T) {
 	}
 }
 
+// All that counts together lies within one timespan, not one on each side of the
+// event that arrives.
+func TestWindowIsOneTimespan(t *testing.T) {
+	type ev struct {
+		value string
+		at    int // seconds
+	}
+	for _, tc := range []struct {
+		name, body string
+		evs        []ev
+		want       []int // First and Last of the finding of the last event
+	}{
+		{"event_count", "type: event_count, condition: { gte: 3 }", []ev{{"a", 0}, {"a", 120}, {"a", 60}}, nil},
+		{"event_count", "type: event_count, condition: { gte: 3 }", []ev{{"a", 0}, {"a", 61}, {"a", 60}}, nil},
+		{"event_count", "type: event_count, condition: { gte: 3 }", []ev{{"a", 0}, {"a", 60}, {"a", 30}}, []int{0, 60}},
+		// The second window that has the event is the one that is full.
+		{"event_count", "type: event_count, condition: { gte: 4 }", []ev{{"a", 0}, {"a", 100}, {"a", 90}, {"a", 110}, {"a", 55}}, []int{55, 110}},
+		{"event_count", "type: event_count, condition: { gte: 4 }", []ev{{"a", 0}, {"a", 70}, {"a", 10}, {"a", 40}}, nil},
+		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
+		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"c", 60}, {"b", 30}}, []int{0, 60}},
+		{"value_count", "type: value_count, condition: { field: auth.outcome, gte: 3 }", []ev{{"a", 0}, {"b", 70}, {"c", 80}, {"a", 30}}, []int{30, 80}},
+		{"temporal", "type: temporal", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
+		{"temporal", "type: temporal", []ev{{"c", 0}, {"a", 60}, {"b", 30}}, []int{0, 60}},
+		{"temporal_ordered", "type: temporal_ordered", []ev{{"a", 0}, {"c", 120}, {"b", 60}}, nil},
+		{"temporal_ordered", "type: temporal_ordered", []ev{{"a", 0}, {"c", 60}, {"b", 30}}, []int{0, 60}},
+		// The sequence fits, but not together with the event that arrives.
+		{"temporal_ordered", "type: temporal_ordered", []ev{{"c", 50}, {"b", 40}, {"a", 30}, {"a", 100}}, nil},
+	} {
+		s := feed{e: mustCompile(t, outcome(1, "a"), outcome(2, "b"), outcome(3, "c"),
+			corr(4, tc.body+", group-by: [src.ip], timespan: 60s", 1, 2, 3))}
+		var got []Finding
+		for i, e := range tc.evs {
+			got = s.full(100*sec+time.Duration(i), time.Duration(e.at)*sec, Fields{"auth.outcome": e.value, "src.ip": "i"})
+			checkState(t, s.e)
+		}
+		if tc.want == nil && got == nil {
+			continue
+		}
+		if tc.want == nil || len(got) != 1 || !got[0].First.Equal(t0.Add(time.Duration(tc.want[0])*sec)) || !got[0].Last.Equal(t0.Add(time.Duration(tc.want[1])*sec)) {
+			t.Errorf("%s %v: got %+v, want %v", tc.name, tc.evs, got, tc.want)
+		}
+	}
+}
+
 // Delivery can be slower than the events were, but not for ever.
 func TestArrivalsApart(t *testing.T) {
 	for arrival, want := range map[time.Duration]string{120 * sec: "C2", 121 * sec: ""} {

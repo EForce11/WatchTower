@@ -88,7 +88,8 @@ for values with `?`. The pack may have 4 expressions (a test checks it), and
   not count. `source_trust` is always part of the group, and for the trust
   `container` so is `container.id`, or `container.name` without an ID.
 - The own times of the events decide what is within the timespan, and the order
-  for `temporal_ordered`. For equal times the arrival decides the order.
+  for `temporal_ordered`. All that counts together lies in one timespan, also if
+  the events arrive out of order. For equal times the arrival decides the order.
 - `rules` has the IDs of rules or of other correlations. While the condition of
   a correlation is true, each of its events counts for the one that references
   it.
