@@ -5,6 +5,8 @@
 #     counts only behind a number or at the start of a value
 #   - natural language and lists with line breaks ("dogs; cat food", "html & php 8"):
 #     an argument must look like a file, an option or a host
+#     "get up at 6; sleep 8 hours" and a list with the line "Echo Dot" look so much
+#     like commands that "; sleep" and "echo" behind a line break do not count.
 #   - commands in a search for code or notes
 # A title with `id` in backticks is found, although it is harmless.
 title: Command injection
@@ -23,14 +25,19 @@ detection:
       ";uname", "; uname", "|uname", "| uname", "&&uname", "&& uname", "`uname", "$(uname", "\nuname", "/bin/whoami",
       "/bin/uname", "/bin/id", "/bin/ls", "/bin/cat ", "/bin/cat<", "/bin/cat$", "/bin/nc ",
       "/bin/ping ", "/bin/wget ", "/bin/curl ", "/bin/sh -", "/bin/bash -", "&wget ", "&curl ", "&cat /", "&ping ", "&nslookup ", ";sleep ", "|sleep ",
-      "&&sleep ", "&& sleep ", "`sleep ", "$(sleep "]
+      "&&sleep ", "&& sleep ", "`sleep ", "$(sleep ", ";then sleep ",
+      ";echo ", "|echo ", "&echo ", "`echo ", "$(echo ", "`expr ", "$(expr "]
   alone:
-    - http.query|contains: ["$(id)", "`id`", ";id;", "; id;", ";id|", ";id |", ";id&", ";id#", ";id #", ";id>", "&&id;", "\nid\n", "\nid&",
+    - http.query|contains: ["$(id)", "$(id>", "`id`", ";id;", "; id;", ";id|", ";id |", ";id&", ";id#", ";id #", ";id>", "&&id;", "\nid\n", "\nid&",
       "|id;", "=|id&", "$(ls)", "`ls`", ";ls;", "; ls;", ";ls|", ";ls |", ";ls&", ";ls#", ";ls #", ";ls>", "&&ls;",
       "\nls\n", "\nls&", "|ls;", "=|ls&"]
     - http.query|endswith: [";id", "; id", "&&id", "&& id", "||id", "|| id", "\nid", "=|id", "=| id", ";ls", "; ls", "&&ls", "&& ls",
       "||ls", "|| ls", "\nls", "=|ls", "=| ls", "0|id", "1|id", "2|id", "3|id", "4|id", "5|id", "6|id", "7|id", "8|id",
       "9|id"]
-  search: { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: 'q=' }
-  condition: web and (name or alone or with_argument) and not search
+  # Only a path that is no file of PHP counts: PHP ignores what follows it.
+  search:
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|startswith: 'q=' }
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: '&q=' }
+  php: { http.path|contains: '.php/' }
+  condition: web and (name or alone or with_argument) and not (search and not php)
 level: medium

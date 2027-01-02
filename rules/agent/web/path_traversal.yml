@@ -1,6 +1,8 @@
 # Near it: a folder "Greatest Hits..." ("/Greatest Hits.../01.mp3"), a file
 # "/etc/passwd.md" or "etc/passwd" in a repository, a search for "../../utils" or
-# "/etc/passwd" in code.
+# "/etc/passwd" in code or logs, and the address of the next page ("next=../x"): one
+# step up in a query says too little. Found although harmless: "next=../../x", and a
+# folder "Wait..".
 # "path_traversal_success.yml" has the requests that were answered with 200.
 title: Path traversal
 id: d433c111-818e-4b69-89d2-9d0024b50578
@@ -17,17 +19,31 @@ detection:
     - http.path|endswith: [/etc/passwd, /etc/shadow]
     - http.path|contains: ["/etc/passwd\uFFFD", "/etc/shadow\uFFFD", /proc/self/] # U+FFFD: a zero byte
   # A file of that name in a repository of Gitea, Forgejo or GitLab, or in a backup.
-  stored: { http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/] }
+  stored:
+    http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/, /_edit/, /_new/,
+      /media/, /contents/]
   query_up: { http.query|contains: ['../..', '..\..', '/../', '\..\', '%2e%2e', '..%2f', '..%5c'] }
   query_file: { http.query|contains: [/etc/passwd, /etc/shadow, /proc/self/] }
-  # Somebody looks for such a text in code or notes.
-  search: { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: 'q=' }
+  # Somebody looks for such a text in code or notes, or in the logs with Grafana or
+  # Loki. Only a path that is no file of PHP counts: PHP ignores what follows it.
+  search_code:
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|startswith: 'q=' }
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: '&q=' }
+  search_logs:
+    - { http.path|endswith: /explore, http.query|startswith: ['panes=', 'left='] }
+    - { http.path|endswith: /explore, http.query|contains: ['&panes=', '&left='] }
+    - { http.path|contains: /loki/api/, http.query|startswith: 'query=' }
+    - { http.path|contains: /loki/api/, http.query|contains: '&query=' }
+    - { http.path|endswith: /api/ds/query, http.query|startswith: 'ds_type=' }
+  php: { http.path|contains: '.php/' }
+  # The search of Nextcloud, which is such a file itself.
+  nextcloud:
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|startswith: 'term=' }
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|contains: '&term=' }
   # "/static../secret", against an alias of nginx without a slash at its end.
   alias: { http.path|contains: ['../', '..\'] }
   ellipsis: { http.path|contains: '...' }
-  # One step up can be the address of a page to go to next. So it is never high.
-  query_one: { http.query|contains: ['=../', '=..\', '"../'] }
   condition: >-
-    web and ((path_up or path_file and not stored or (query_up or query_file) and not search) and not ok
-    or (alias and not ellipsis or query_one and not search) and not (path_up or path_file and not stored or (query_up or query_file) and not search))
+    web and ((path_up or path_file and not stored or (query_up or query_file) and not (nextcloud or 1 of search_* and not php)) and not ok
+    or alias and not ellipsis and not (path_up or path_file and not stored or (query_up or query_file) and not (nextcloud or 1 of search_* and not php)))
 level: medium

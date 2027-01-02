@@ -1,28 +1,40 @@
 # A page that does not exist, as a scanner asks for it. Counts for "Web path scan".
 #
 # Ordinary programs also ask for many things that are not there, within seconds:
-#   - WebDAV clients, with PROPFIND: Finder asks for "._x" beside each file x, and
-#     sync clients for folders that are new. Scanners use GET, HEAD or POST.
-#   - pages with pictures, fonts, map tiles or scripts that are gone
-#   - Nextcloud, Immich and Jellyfin for previews that were not made yet
-#   - docker push (each layer), and Maven, Go, pip and apt against a registry or
-#     mirror that does not have all
+#   - WebDAV clients: Finder asks for "._x" beside each file x, and sync clients for
+#     folders that are new. All methods that only WebDAV has are left out, and
+#     HEAD, PUT and DELETE on its paths: Nextcloud on a phone asks with HEAD whether
+#     a file is there. OPTIONS is left out too, because browsers send it by
+#     themselves before a request to another site.
+#   - pages with pictures, videos, fonts, map tiles or scripts that are gone
+#   - Nextcloud, Immich, Jellyfin, Paperless, Audiobookshelf and Gitea for previews,
+#     covers and avatars that are not there
+#   - docker push (each layer), and Maven, Go, pip, apt, pacman and Nix against a
+#     registry, mirror or cache that does not have all
 # These are left out by what they ask for, not by their user agent, which anybody
-# can send. What scanners look for is none of it.
+# can send. What scanners look for is none of it. The list is not complete.
 title: Web page not found
 id: a453652f-b3a0-4eac-93fd-585dc5e3a263
 logsource: { category: webserver }
 detection:
-  sel: { class: http_activity, http.status: 404, http.method: [GET, HEAD, POST] }
+  sel: { class: http_activity, http.status: 404 }
+  unusual_method: { http.method: [PROPFIND, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK, REPORT, SEARCH, ACL, OPTIONS] }
+  usual_dav: { http.method: [HEAD, PUT, DELETE], http.path|contains: /dav/ }
   usual_asset:
     http.path|endswith: [.png, .jpg, .jpeg, .gif, .webp, .avif, .heic, .svg, .ico, .css, .js, .mjs, .map, .woff, .woff2, .ttf,
-      .pbf, .ts, .m4s, .vtt, .srt]
+      .pbf, .ts, .m4s, .vtt, .srt, .mp4, .mov]
   usual_package:
-    http.path|endswith: [.deb, .rpm, .apk, .whl, .pom, .jar, .module, .sha1, .sha256, .md5, .asc]
+    http.path|endswith: [.deb, .rpm, .apk, .whl, .pom, .jar, .module, .sha1, .sha256, .md5, .asc, .narinfo, .pkg.tar.zst]
+  usual_preview: { http.path|endswith: [/thumbnail, /thumb/, /cover] }
   usual_app:
     http.path|contains: [/apps/files/api/v1/thumbnail/, /api/assets/, /images/primary, /images/backdrop, /images/thumb, /images/logo,
-      '/blobs/sha256:', /api/packages/, '/@v/', /simple/]
+      /images/chapter/, /avatars/, '/blobs/sha256:', /api/packages/, '/@v/', /simple/]
   # Such a path names another place than it seems to.
   up: { http.path|contains: '/..' }
-  condition: sel and (up or not 1 of usual_*)
+  # Nothing stands before the dot, so this is no name of a picture or package.
+  no_name:
+    http.path|endswith: [/.png, /.jpg, /.jpeg, /.gif, /.webp, /.avif, /.heic, /.svg, /.ico, /.css, /.js, /.mjs, /.map, /.woff,
+      /.woff2, /.ttf, /.pbf, /.ts, /.m4s, /.vtt, /.srt, /.mp4, /.mov, /.deb, /.rpm, /.apk, /.whl, /.pom, /.jar, /.module,
+      /.sha1, /.sha256, /.md5, /.asc, /.narinfo, /.pkg.tar.zst]
+  condition: sel and not unusual_method and (up or no_name or not 1 of usual_*)
 level: informational

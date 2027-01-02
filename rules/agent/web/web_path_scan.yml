@@ -1,6 +1,8 @@
-# What comes near it: a crawler or link checker after a site was rebuilt, and an
-# app that asks for 20 different documents that are gone. A browser with broken
-# icons, or an app that syncs, does not (see web_not_found.yml).
+# What reaches it without a scan: a crawler or link checker after a site was rebuilt,
+# an app that asks for 20 different things that are gone, and a visitor of a foreign
+# page that has 20 pictures with addresses of this server. So it recommends no ban.
+# A browser with broken icons, or an app that syncs, stays silent (see
+# web_not_found.yml).
 title: Web path scan
 id: 198b8f52-bc0d-43b5-b156-aed4bf673bc3
 correlation:
@@ -10,5 +12,3 @@ correlation:
   timespan: 60s
   condition: { field: http.path, gte: 20 }
 level: medium
-custom:
-  response: { action: BAN_TEMP, ttl: 900s }

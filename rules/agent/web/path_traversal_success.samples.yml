@@ -14,6 +14,23 @@ match:
   - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/view", http.query: "f=/proc/self/environ", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=../../etc/passwd", http.status: 206, src.ip: 203.0.113.7 }
+  # An exclusion holds only for its own parameter, and for no file of PHP.
+  - { class: http_activity, http.method: GET, http.path: "/p.php/search", http.query: "f=/etc/passwd&q=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "f=/etc/passwd&faq=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/p.php/explore", http.query: "f=/etc/passwd&left=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/loki/api/v1/labels", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/p.php/loki/api/x", http.query: "f=/etc/passwd&query=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/ds/query", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/p.php/api/ds/query", http.query: "ds_type=&f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/ocs/v2.php/search/providers/files/search", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "term=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/media/show", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/contents/show", http.query: "f=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/a/b/_edit/../../etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/a/b/_new/../../etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/media/../../etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/contents/../../etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
 no_match:
   - { class: http_activity, http.method: GET, http.path: "/c#--intro", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/music/Greatest Hits.../01.mp3", http.status: 200, src.ip: 203.0.113.7 }
@@ -29,3 +46,33 @@ no_match:
   - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=../../etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/static../.git/config", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/go", http.query: "next=../dashboard", http.status: 200, src.ip: 203.0.113.7 }
+  # The administrator searches logs, and a family its files.
+  - { class: http_activity, http.method: GET, http.path: "/explore", http.query: "schemaVersion=1&panes={\"a\":{\"queries\":[{\"expr\":\"{job=\"nginx\"} |= /etc/passwd\"}]}}", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore", http.query: "panes={\"a\":\"../../x\"}", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore", http.query: "left={\"expr\":\"/etc/passwd\"}", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore", http.query: "orgId=1&left={\"expr\":\"../../x\"}", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/loki/api/v1/query_range", http.query: "query={job=\"nginx\"} |= \"/etc/passwd\"", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/loki/api/v1/query_range", http.query: "limit=9&query={job=\"nginx\"} |= \"../../x\"", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/ds/query", http.query: "ds_type=loki&query={job=\"nginx\"} |= \"/etc/passwd\"", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/ocs/v2.php/search/providers/files/search", http.query: "term=../../x", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/ocs/v2.php/search/providers/files/search", http.query: "cursor=1&term=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "type=&q=../../x", http.status: 200, src.ip: 203.0.113.7 }
+  # More files in repositories.
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/_edit/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/_new/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/media/branch/main/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/v1/repos/alice/image/media/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/v1/repos/alice/image/contents/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  # Each form of a search.
+  - { class: http_activity, http.method: GET, http.path: "/search/", http.query: "q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search/", http.query: "type=&q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore/code", http.query: "type=&q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore/code", http.query: "q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  # Each other form of a path in a repository.
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/src/commit/5d1f/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/src/tag/v1/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/blob/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/blame/branch/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/tree/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/commits/branch/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }

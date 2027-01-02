@@ -5,6 +5,55 @@ match:
   # It asks for /admin.
   - { class: http_activity, http.method: GET, http.path: "/simple/../admin", http.status: 404, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/x.png/../admin", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PUT, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: DELETE, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PATCH, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: other, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  # Near the exclusions.
+  - { class: http_activity, http.method: GET, http.path: "/remote.php/dav/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.png", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.mp4", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.jar", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/cover/1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/thumb/1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/people/1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/avatars1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/images/1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/backup.tar.zst", http.status: 404, src.ip: 203.0.113.7 }
+  # No name before the dot.
+  - { class: http_activity, http.method: GET, http.path: "/admin/.jpg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.jpeg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.gif", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.webp", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.avif", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.heic", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.svg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.ico", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.css", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.js", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.mjs", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.map", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.woff", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.woff2", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.ttf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.pbf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.ts", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.m4s", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.vtt", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.srt", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.mov", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.deb", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.rpm", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.apk", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.whl", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.pom", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.module", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.sha1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.sha256", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.md5", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.asc", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.narinfo", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin/.pkg.tar.zst", http.status: 404, src.ip: 203.0.113.7 }
 no_match:
   - { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/admin", http.status: 403, src.ip: 203.0.113.7 }
@@ -22,3 +71,59 @@ no_match:
   - { class: http_activity, http.method: GET, http.path: "/debian/pool/main/a/a_1_amd64.deb", http.status: 404, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/", http.status: 404, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: PROPFIND, http.path: "/dav/._a.jpg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: HEAD, http.path: "/remote.php/dav/files/alice/InstantUpload/VID_1.raw", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PUT, http.path: "/remote.php/dav/files/alice/Gone/1.pdf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: DELETE, http.path: "/remote.php/dav/addressbooks/users/alice/contacts/1.vcf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PROPPATCH, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: MKCOL, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: MKCALENDAR, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: COPY, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: MOVE, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: LOCK, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: UNLOCK, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: REPORT, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: SEARCH, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: ACL, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: OPTIONS, http.path: "/a", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/gallery/VID_1.mp4", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/gallery/IMG_1.MOV", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/people/5d1f/thumbnail", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/documents/1/thumb/", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/items/li_1/cover", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/Items/1/Images/Chapter/0", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/avatars/5d1f", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/5d1f.narinfo", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/extra/os/x86_64/a-1-1-x86_64.pkg.tar.zst", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/assets/5d1f/original", http.status: 404, src.ip: 203.0.113.7 }
+  # Each other ending of a picture, script or package.
+  - { class: http_activity, http.method: GET, http.path: "/files/a.jpeg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.gif", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.webp", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.avif", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.heic", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.svg", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.ico", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.css", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.mjs", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.map", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.woff", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.woff2", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.ttf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.pbf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.ts", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.m4s", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.vtt", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.srt", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.rpm", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.apk", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.whl", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.pom", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.jar", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.module", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.sha1", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.sha256", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.md5", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/a.asc", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/Items/5d1f/Images/Backdrop/0", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/Items/5d1f/Images/Thumb", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/Items/5d1f/Images/Logo", http.status: 404, src.ip: 203.0.113.7 }

@@ -16,10 +16,26 @@ detection:
     - http.path|endswith: [/etc/passwd, /etc/shadow]
     - http.path|contains: ["/etc/passwd\uFFFD", "/etc/shadow\uFFFD", /proc/self/] # U+FFFD: a zero byte
   # A file of that name in a repository of Gitea, Forgejo or GitLab, or in a backup.
-  stored: { http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/] }
+  stored:
+    http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/, /_edit/, /_new/,
+      /media/, /contents/]
   query_up: { http.query|contains: ['../..', '..\..', '/../', '\..\', '%2e%2e', '..%2f', '..%5c'] }
   query_file: { http.query|contains: [/etc/passwd, /etc/shadow, /proc/self/] }
-  # Somebody looks for such a text in code or notes.
-  search: { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: 'q=' }
-  condition: web and ok and (path_up or path_file and not stored or (query_up or query_file) and not search)
+  # Somebody looks for such a text in code or notes, or in the logs with Grafana or
+  # Loki. Only a path that is no file of PHP counts: PHP ignores what follows it.
+  search_code:
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|startswith: 'q=' }
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: '&q=' }
+  search_logs:
+    - { http.path|endswith: /explore, http.query|startswith: ['panes=', 'left='] }
+    - { http.path|endswith: /explore, http.query|contains: ['&panes=', '&left='] }
+    - { http.path|contains: /loki/api/, http.query|startswith: 'query=' }
+    - { http.path|contains: /loki/api/, http.query|contains: '&query=' }
+    - { http.path|endswith: /api/ds/query, http.query|startswith: 'ds_type=' }
+  php: { http.path|contains: '.php/' }
+  # The search of Nextcloud, which is such a file itself.
+  nextcloud:
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|startswith: 'term=' }
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|contains: '&term=' }
+  condition: web and ok and (path_up or path_file and not stored or (query_up or query_file) and not (nextcloud or 1 of search_* and not php))
 level: high

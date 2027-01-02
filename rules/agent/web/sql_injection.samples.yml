@@ -27,6 +27,11 @@ match:
   - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1;select pg_sleep(5)--", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=BENCHMARK(5000000,MD5(1))", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1;WAITFOR DELAY '0:0:5'--", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1or 1=1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1)or(1=1", http.status: 200, src.ip: 203.0.113.7 }
+  # "sql_query" is an exclusion for phpMyAdmin only.
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1' union select 1,2-- -&sql_query=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/index.php", http.query: "route=/sql&sql_query=SELECT 1 UNION SELECT 1", http.status: 200, src.ip: 203.0.113.7 }
 no_match:
   - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=union of select committees", http.status: 200, src.ip: 203.0.113.7 }
   - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=western union select branch", http.status: 200, src.ip: 203.0.113.7 }
@@ -56,3 +61,12 @@ no_match:
   - { class: http_activity, http.method: GET, http.path: "/phpmyadmin/index.php", http.query: "route=/sql&db=shop&sql_query=SELECT id FROM a UNION SELECT 1 FROM b WHERE x=1 OR 1=1", http.status: 200, src.ip: 203.0.113.7 }
   # Only the query is looked at.
   - { class: http_activity, http.method: GET, http.path: "/wiki/union select 1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/pma/index.php", http.query: "route=/sql&sql_query=SELECT 1 UNION SELECT 1", http.status: 200, src.ip: 203.0.113.7 }
+  # Names that end with "or" or "and".
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "sensor1=21.5&sensor2=40", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "indoor1=20&outdoor1=5", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "color1=255&color2=0", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "author1=3", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "brand1=7", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "var-floor1=2&var-sensor1=20", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/update", http.query: "my_sensor1=3", http.status: 200, src.ip: 203.0.113.7 }
