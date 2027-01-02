@@ -24,6 +24,7 @@ const (
 	AgentService_Heartbeat_FullMethodName           = "/watchtower.synapse.v1.AgentService/Heartbeat"
 	AgentService_EnrollAgent_FullMethodName         = "/watchtower.synapse.v1.AgentService/EnrollAgent"
 	AgentService_StreamEvents_FullMethodName        = "/watchtower.synapse.v1.AgentService/StreamEvents"
+	AgentService_ReportGaps_FullMethodName          = "/watchtower.synapse.v1.AgentService/ReportGaps"
 	AgentService_CommandStream_FullMethodName       = "/watchtower.synapse.v1.AgentService/CommandStream"
 	AgentService_ReportCommandResult_FullMethodName = "/watchtower.synapse.v1.AgentService/ReportCommandResult"
 )
@@ -37,11 +38,18 @@ type AgentServiceClient interface {
 	// EnrollAgent exchanges an enrollment token and CSR for a certificate.
 	EnrollAgent(ctx context.Context, in *EnrollAgentRequest, opts ...grpc.CallOption) (*EnrollAgentResponse, error)
 	// StreamEvents uploads event batches; Core acknowledges them while the
-	// stream is open.
+	// stream is open. A batch that was not acknowledged comes again on the next
+	// stream, maybe cut in another way, so Core recognizes events by event_id. It
+	// does not refuse a batch for one bad event, or the agent would be stuck.
 	StreamEvents(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse], error)
+	// ReportGaps reports what the agent has lost, as agent_health events. They are
+	// in no batch and have no batch_seq. Core answers once they are durable. The
+	// same gap has the same event_id if it comes again.
+	ReportGaps(ctx context.Context, in *ReportGapsRequest, opts ...grpc.CallOption) (*ReportGapsResponse, error)
 	// CommandStream delivers signed commands to the agent.
 	CommandStream(ctx context.Context, in *CommandStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CommandStreamResponse], error)
-	// ReportCommandResult reports Turret's outcome for a command.
+	// ReportCommandResult reports Turret's outcome for a command. The same result
+	// can come twice.
 	ReportCommandResult(ctx context.Context, in *ReportCommandResultRequest, opts ...grpc.CallOption) (*ReportCommandResultResponse, error)
 }
 
@@ -86,6 +94,16 @@ func (c *agentServiceClient) StreamEvents(ctx context.Context, opts ...grpc.Call
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_StreamEventsClient = grpc.BidiStreamingClient[StreamEventsRequest, StreamEventsResponse]
 
+func (c *agentServiceClient) ReportGaps(ctx context.Context, in *ReportGapsRequest, opts ...grpc.CallOption) (*ReportGapsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportGapsResponse)
+	err := c.cc.Invoke(ctx, AgentService_ReportGaps_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *agentServiceClient) CommandStream(ctx context.Context, in *CommandStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CommandStreamResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[1], AgentService_CommandStream_FullMethodName, cOpts...)
@@ -124,11 +142,18 @@ type AgentServiceServer interface {
 	// EnrollAgent exchanges an enrollment token and CSR for a certificate.
 	EnrollAgent(context.Context, *EnrollAgentRequest) (*EnrollAgentResponse, error)
 	// StreamEvents uploads event batches; Core acknowledges them while the
-	// stream is open.
+	// stream is open. A batch that was not acknowledged comes again on the next
+	// stream, maybe cut in another way, so Core recognizes events by event_id. It
+	// does not refuse a batch for one bad event, or the agent would be stuck.
 	StreamEvents(grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]) error
+	// ReportGaps reports what the agent has lost, as agent_health events. They are
+	// in no batch and have no batch_seq. Core answers once they are durable. The
+	// same gap has the same event_id if it comes again.
+	ReportGaps(context.Context, *ReportGapsRequest) (*ReportGapsResponse, error)
 	// CommandStream delivers signed commands to the agent.
 	CommandStream(*CommandStreamRequest, grpc.ServerStreamingServer[CommandStreamResponse]) error
-	// ReportCommandResult reports Turret's outcome for a command.
+	// ReportCommandResult reports Turret's outcome for a command. The same result
+	// can come twice.
 	ReportCommandResult(context.Context, *ReportCommandResultRequest) (*ReportCommandResultResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
@@ -148,6 +173,9 @@ func (UnimplementedAgentServiceServer) EnrollAgent(context.Context, *EnrollAgent
 }
 func (UnimplementedAgentServiceServer) StreamEvents(grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method StreamEvents not implemented")
+}
+func (UnimplementedAgentServiceServer) ReportGaps(context.Context, *ReportGapsRequest) (*ReportGapsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportGaps not implemented")
 }
 func (UnimplementedAgentServiceServer) CommandStream(*CommandStreamRequest, grpc.ServerStreamingServer[CommandStreamResponse]) error {
 	return status.Error(codes.Unimplemented, "method CommandStream not implemented")
@@ -219,6 +247,24 @@ func _AgentService_StreamEvents_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_StreamEventsServer = grpc.BidiStreamingServer[StreamEventsRequest, StreamEventsResponse]
 
+func _AgentService_ReportGaps_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportGapsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).ReportGaps(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_ReportGaps_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).ReportGaps(ctx, req.(*ReportGapsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AgentService_CommandStream_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(CommandStreamRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -262,6 +308,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "EnrollAgent",
 			Handler:    _AgentService_EnrollAgent_Handler,
+		},
+		{
+			MethodName: "ReportGaps",
+			Handler:    _AgentService_ReportGaps_Handler,
 		},
 		{
 			MethodName: "ReportCommandResult",

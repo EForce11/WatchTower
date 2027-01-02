@@ -183,3 +183,17 @@ func TestDown(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHookAndGaps(t *testing.T) {
+	c := Start(t, Options{})
+	ctx := testContext(t)
+	a := client(t, c, "a")
+	gap := &synapsev1.ReportGapsRequest{AgentId: "a", Events: []*synapsev1.Event{{EventId: "1"}}}
+	c.Hook("ReportGaps", func(context.Context) error { return status.Error(codes.Internal, "no") })
+	_, err := a.ReportGaps(ctx, gap)
+	wantCode(t, err, codes.Internal)
+	c.Hook("ReportGaps", nil)
+	if _, err := a.ReportGaps(ctx, gap); err != nil || len(c.Gaps()) != 1 {
+		t.Fatalf("gaps %v, error %v", c.Gaps(), err)
+	}
+}

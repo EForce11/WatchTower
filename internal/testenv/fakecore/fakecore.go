@@ -14,10 +14,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
@@ -34,6 +36,8 @@ type Options struct {
 	MaxTLSVersion uint16
 	// Answer changes the answer to an enrollment. An error is sent instead of it.
 	Answer func(*synapsev1.EnrollAgentRequest, *synapsev1.EnrollAgentResponse) error
+	// Listener replaces the one on 127.0.0.1, for tests without a network.
+	Listener net.Listener
 }
 
 // Core is a running fake Core. Its methods may be called from any goroutine.
@@ -46,12 +50,15 @@ type Core struct {
 	mu          sync.Mutex // protects the fields below
 	changed     chan struct{}
 	noAck       bool
+	acks        func(uint64) []uint64
+	hooks       map[string]func(context.Context) error // by method
 	status      synapsev1.AgentStatus
 	tokens      map[string]bool // not used yet
 	agents      int
 	calls       []string
 	enrollments []*synapsev1.EnrollAgentRequest
 	batches     []*synapsev1.EventBatch
+	gaps        []*synapsev1.ReportGapsRequest
 	heartbeats  []*synapsev1.HeartbeatRequest
 	results     []*synapsev1.ReportCommandResultRequest
 }
@@ -66,14 +73,21 @@ func Start(t testing.TB, o Options) *Core {
 		changed:  make(chan struct{}),
 		status:   synapsev1.AgentStatus_AGENT_STATUS_OK,
 		tokens:   map[string]bool{},
+		hooks:    map[string]func(context.Context) error{},
 	}
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	l := o.Listener
+	if l == nil {
+		var err error
+		if l, err = (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c.listener = &listener{Listener: l, conns: map[net.Conn]bool{}}
 	s := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(c.tlsConfig(t))),
+		// Without this, gRPC cuts a client whose keepalive pings come more often
+		// than every 5 minutes. The real Core needs it too.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, i *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 			if err := c.admit(ctx, i.FullMethod); err != nil {
 				return nil, err
@@ -124,12 +138,17 @@ func (c *Core) admit(ctx context.Context, fullMethod string) error {
 	method := fullMethod[strings.LastIndexByte(fullMethod, '/')+1:]
 	c.mu.Lock()
 	c.calls = append(c.calls, method)
+	hook := c.hooks[method]
 	c.mu.Unlock()
-	if method == "EnrollAgent" {
-		return nil
+	if method != "EnrollAgent" {
+		if _, err := agentOf(ctx); err != nil {
+			return err
+		}
 	}
-	_, err := agentOf(ctx)
-	return err
+	if hook != nil {
+		return hook(ctx)
+	}
+	return nil
 }
 
 // agentOf returns the agent ID in the client certificate of the call.
@@ -178,6 +197,22 @@ func (c *Core) Acknowledge(on bool) {
 	c.changed = make(chan struct{})
 }
 
+// SetAcks replaces the acknowledgement of each batch by what f makes of its
+// batch_seq. nil gives the usual one again.
+func (c *Core) SetAcks(f func(batchSeq uint64) []uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acks = f
+}
+
+// Hook runs f before each call of a method, for example "StreamEvents". Its
+// error is the answer, and it may block. nil removes it.
+func (c *Core) Hook(method string, f func(context.Context) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hooks[method] = f
+}
+
 // SetStatus sets the status that heartbeats are answered with.
 func (c *Core) SetStatus(s synapsev1.AgentStatus) {
 	c.mu.Lock()
@@ -220,6 +255,17 @@ func (c *Core) Events() []*synapsev1.Event {
 	var events []*synapsev1.Event
 	for _, b := range c.Batches() {
 		events = append(events, b.GetEvents()...)
+	}
+	return events
+}
+
+// Gaps returns the events of the gaps that were reported.
+func (c *Core) Gaps() []*synapsev1.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var events []*synapsev1.Event
+	for _, r := range c.gaps {
+		events = append(events, r.GetEvents()...)
 	}
 	return events
 }
