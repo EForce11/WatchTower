@@ -84,6 +84,7 @@ func Start(t testing.TB, o Options) *Core {
 	}
 	c.listener = &listener{Listener: l, conns: map[net.Conn]bool{}}
 	s := grpc.NewServer(
+		grpc.WaitForHandlers(true), // nothing of it runs after the test
 		grpc.Creds(credentials.NewTLS(c.tlsConfig(t))),
 		// Without this, gRPC cuts a client whose keepalive pings come more often
 		// than every 5 minutes. The real Core needs it too.
