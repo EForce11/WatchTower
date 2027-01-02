@@ -7,7 +7,10 @@
 #     ("WHERE a = 1 AND "cpu" = 'x'"). Only a comparison of two literals counts.
 #   - code and manuals: "sleep(3)", "time.sleep(5)", "union select" in quotes. A word or sign of SQL must
 #     come directly before.
-#   - phpMyAdmin, which sends the queries of its owner in "sql_query"
+#   - parameters such as "sensor1=20" and "brand1=7": no letter may stand before
+#     "or" and "and".
+#   - phpMyAdmin, which sends the queries of its owner in "sql_query". Its path must
+#     say so: at the root of a host name of its own it is not recognized.
 title: SQL injection
 id: 0fc2f492-1911-4e80-a3ff-01610f11c47b
 logsource: { category: webserver }
@@ -24,7 +27,7 @@ detection:
       'select(', 'select (', 'select \*', 'select @', "select '", 'select "']
   always_true:
     http.query|contains: [or, and, '||', '&&']
-    http.query|re: '(?i)(?:or|and|\|\||&&)(?:[\s\x{FFFD}(!]|/\*[^*]*\*/|not\b)*(?:''?\d+''?[\s)/*]*(?:=|like)[\s(/*]*''?\d|''[^'']*''[\s)/*]*(?:=|like)[\s(/*]*''|"[^"]*"[\s)/*]*=[\s(/*]*")'
+    http.query|re: '(?i)(?:(?:\b|\d)(?:or|and)|\|\||&&)(?:[\s\x{FFFD}(!]|/\*[^*]*\*/|not\b)*(?:''?\d+''?[\s)/*]*(?:=|like)[\s(/*]*''?\d|''[^'']*''[\s)/*]*(?:=|like)[\s(/*]*''|"[^"]*"[\s)/*]*=[\s(/*]*")'
   wait:
     http.query|contains: ['and sleep(', 'or sleep(', 'and sleep (', 'or sleep (', 'select sleep(', 'then sleep(', 'else sleep(', '(sleep(', ',sleep(',
       '+sleep(', '-sleep(', '\*sleep(', '/sleep(', '|sleep(', "' sleep(", '" sleep(', 'pg_sleep(', 'benchmark(1', 'benchmark(2',
@@ -34,6 +37,6 @@ detection:
   comment:
     - http.query|contains: ['or 1--', 'or 1#', 'or true--', 'or true#', "'--&", "'-- &", "'-- -&", "'#&"]
     - http.query|endswith: ["'--", "'-- ", "'-- -", "'#"]
-  phpmyadmin: { http.query|contains: 'sql_query=' }
+  phpmyadmin: { http.path|contains: [phpmyadmin, /pma/], http.query|contains: 'sql_query=' }
   condition: web and (union and _sql or always_true or wait or wait_mssql or comment) and not phpmyadmin
 level: medium

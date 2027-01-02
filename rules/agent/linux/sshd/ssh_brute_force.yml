@@ -1,3 +1,6 @@
+# Near it: a phone or program with an old saved password. If it tries two methods
+# (keyboard-interactive and password), each connection gives two failures, so three
+# connections in a minute are enough, and the finding recommends a ban.
 title: SSH brute force
 id: 3a2d7e5b-8a8b-4b0e-9a77-6d4f5e1c9b02
 correlation:
