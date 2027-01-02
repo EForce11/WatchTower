@@ -77,6 +77,7 @@ Rules:
 
 - The `CONTAINER_*` fields have no underscore, so any program can write them. Sentry accepts them only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`) or `conmon` with `_UID=0`, both only from a place of the host (§3.1); `conmon` also from its own scope `libpod-conmon-<id>.scope`, if the ID is that of `CONTAINER_ID_FULL`. From rootless Podman they are accepted with `source_trust=forgeable`.
 - The text of a container log belongs to the container. It can produce `http_activity` events, never `authentication` events of the host.
+- An `http_activity` event from a line that a container runtime of the host handed on carries `attrs.source_trust=container`, because a compromised container can write any address into its own log and Core must be able to weigh that (Core's policy for it is decided in v0.7).
 - Parsers are chosen by the format of the lines (common and combined access log), not by name.
 - All containers share journald's rate limit for `docker.service` (by default 10,000 entries in 30 s). A noisy container can therefore push out entries of others. journald reports this ("Suppressed … messages"), and Sentry turns it into a reported gap.
 - Sentry never changes the Docker configuration and is never in the `docker` group, which would amount to root.

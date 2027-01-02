@@ -436,6 +436,7 @@ journalctl does not say when something is missing, so Sentry checks it:
 
 - The `CONTAINER_*` fields have no underscore, so any program can write them. They count only from `dockerd` (`_UID=0`, `_SYSTEMD_UNIT=docker.service`, a place of the host) or from `conmon` with `_UID=0` in a service of the host or in its own scope `libpod-conmon-<id>.scope`, where the ID must be that of the entry. From rootless Podman they are accepted with `source_trust=forgeable`.
 - The text of a container log belongs to the container. It can produce `http_activity` events, never `authentication` events of the host.
+- An `http_activity` event from a line that a container runtime of the host handed on carries `attrs.source_trust=container`, because a compromised container can write any address into its own log and Core must be able to weigh that (Core's policy for it is decided in v0.7).
 - Parsers are chosen by the format of the lines, not by the name of the container.
 - Sentry never changes the Docker configuration.
 
@@ -1450,6 +1451,12 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - Compromise of Core: bounded to reversible network actions, misleading dashboards, and killing programs that run from a temp directory. For the last one it signs both the command and the IOC bundle with the hash, so the check of the hash does not stop it; the check of the path does, and protected programs stay protected. All other destructive actions need the admin signature.
 
 **Out of scope / known limitations:**
+- **Addresses in access logs depend on the format of the server.** Sentry takes the address from the place where nginx, Apache, Caddy, Nginx Proxy Manager and Traefik write the peer. It cannot see more than the line says (§3.3.1):
+  - A custom format that begins with `X-Forwarded-For` looks exactly like the common format, so the client chooses the address.
+  - Traefik's common format writes `X-Forwarded-For` in the place of the address if it trusts the sender (`forwardedHeaders`), and escapes neither the user name of basic authentication nor the quotes of a query. A forged header of one address, or a user name with a line break, cannot be told from a real line, and a request with a quote in its query is not recognized.
+  - Nginx Proxy Manager replaces the address by the header `X-Real-IP` if the sender is in a private network or in the ranges of Cloudflare or CloudFront. A client that reaches it from there, or through them, can choose the address.
+  - Apache with `HostnameLookups` writes the name from the reverse DNS of the client, which its owner can make look like an address.
+  - A line longer than 16 KiB is cut; a JSON line of Caddy is then not recognized, and a client can cause that with large headers.
 - **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
 - **Losses in log files that Sentry cannot see:** lines written to a rotated file after it was given up (§3.3.1); a rotated file that was removed or renamed away from the name of the log before it was read; a file refilled so that the bytes before the saved offset are the same. A file in the log directory whose name begins with that of the log and that is newer is taken for a rotated one.
 - **Some failed logins have no address:** sshd cuts a line at 500 bytes, and a client can send a certificate, name or principal that reads like an address. If the address in a line is not certain, and no earlier line of the connection gave it, the event has none, so such an attempt cannot lead to a ban by itself (§3.3.1).
