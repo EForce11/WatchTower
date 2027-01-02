@@ -13,7 +13,7 @@ const (
 )
 
 var troubleNames = [troubles]string{
-	troubleWrite:  "events cannot be written and are dropped",
+	troubleWrite:  "events cannot be written",
 	troubleSync:   "events cannot be synced, and a power failure would lose them",
 	troubleRead:   "stored events cannot be read",
 	troubleRemove: "old files cannot be removed",
@@ -24,6 +24,7 @@ var errFull = errors.New("the limit is reached")
 
 type trouble struct {
 	logged, failed, worked bool
+	dropped                int // events that were lost meanwhile
 }
 
 // fail notes a trouble. s.mu is held.
@@ -50,8 +51,12 @@ func (s *Spool) review() {
 	for kind := range s.troubles {
 		t := &s.troubles[kind]
 		if t.logged && !t.failed && t.worked {
-			t.logged = false
-			s.log.Info("spool: this is over: " + troubleNames[kind])
+			if kind == troubleWrite { // an event that took another place is not dropped
+				s.log.Info("spool: this is over: "+troubleNames[kind], "dropped", t.dropped)
+			} else {
+				s.log.Info("spool: this is over: " + troubleNames[kind])
+			}
+			t.logged, t.dropped = false, 0
 		}
 		t.failed, t.worked = false, false
 	}

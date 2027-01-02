@@ -120,6 +120,9 @@ func (s *Spool) Append(ev *synapsev1.Event) error {
 		reason, err = s.put(i, rec, at)
 	}
 	if err != nil {
+		if reason == reasonWrite {
+			s.troubles[troubleWrite].dropped++
+		}
 		s.lose(lost(reason, ev.GetClass(), at))
 		return fmt.Errorf("event dropped: %w", err)
 	}
@@ -182,11 +185,11 @@ func queueOf(sev synapsev1.Severity) int {
 	return int(min(max(sev, synapsev1.Severity_SEVERITY_INFO), synapsev1.Severity_SEVERITY_CRITICAL)) - 1
 }
 
-// Next returns the events that follow those of the last call, at most limit
-// and at most 1 MiB, but at least one. It waits until there is one. The batch
+// Next returns the events that follow those of the last call: at most limit, and
+// at most size bytes (never more than 1 MiB), but at least one. It waits until there is one. The batch
 // has no agent ID. After an error that is neither ErrClosed nor that of ctx, the
 // disk could not be read: wait a moment and call it again.
-func (s *Spool) Next(ctx context.Context, limit int) (*synapsev1.EventBatch, error) {
+func (s *Spool) Next(ctx context.Context, limit, size int) (*synapsev1.EventBatch, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -196,7 +199,7 @@ func (s *Spool) Next(ctx context.Context, limit int) (*synapsev1.EventBatch, err
 			s.mu.Unlock()
 			return nil, ErrClosed
 		}
-		batch, err := s.collect(limit)
+		batch, err := s.collect(limit, min(size, maxBatch))
 		if err == nil && batch == nil {
 			s.waiting = true
 		}
@@ -213,7 +216,7 @@ func (s *Spool) Next(ctx context.Context, limit int) (*synapsev1.EventBatch, err
 }
 
 // collect returns the next batch, or nil if there is nothing. s.mu is held.
-func (s *Spool) collect(limit int) (*synapsev1.EventBatch, error) {
+func (s *Spool) collect(limit, most int) (*synapsev1.EventBatch, error) {
 	batch := &synapsev1.EventBatch{}
 	size := batchRoom
 	for len(batch.Events) < max(limit, 1) {
@@ -226,7 +229,7 @@ func (s *Spool) collect(limit int) (*synapsev1.EventBatch, error) {
 		}
 		event := q.cur.rec[headSize:]
 		size += protowire.SizeTag(3) + protowire.SizeBytes(len(event))
-		if size > maxBatch && len(batch.Events) > 0 {
+		if size > most && len(batch.Events) > 0 {
 			break
 		}
 		ev := &synapsev1.Event{}

@@ -240,7 +240,7 @@ func (m *model) watchRemovals(queue int, size int64) func(error) {
 func (m *model) next() {
 	m.s.mu.Lock()
 	defer m.s.mu.Unlock()
-	batch, err := m.s.collect(1 + m.rng.Intn(10))
+	batch, err := m.s.collect(1+m.rng.Intn(10), maxBatch)
 	if err != nil && m.d.failRead == nil {
 		m.t.Errorf("next: %v", err)
 	}
@@ -406,7 +406,7 @@ func (m *model) finish() {
 	m.start()
 	for range 10000 {
 		m.s.mu.Lock()
-		batch, err := m.s.collect(10)
+		batch, err := m.s.collect(10, maxBatch)
 		m.s.mu.Unlock()
 		if err != nil {
 			m.t.Errorf("next: %v", err)

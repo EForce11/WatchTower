@@ -21,7 +21,7 @@ const (
 	// The number is not known for these, so they must not share a gap with
 	// losses that were counted.
 	reasonCut   = "the end of a stored file was damaged; the number of lost events is unknown"
-	reasonPower = "the host stopped suddenly; events of about the last second may be missing, and what a full spool removed then is not counted"
+	reasonPower = "the host stopped suddenly; events of about the last second, or of several on a slow disk, may be missing, and what a full spool removed then is not counted"
 	reasonState = "the state of the spool was lost; earlier gaps are not known, and recent events may be missing"
 )
 

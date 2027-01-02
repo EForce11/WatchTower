@@ -84,7 +84,7 @@ func (s *session) send(ctx context.Context, stream eventStream, open *openBatche
 
 func (s *session) nextBatch(ctx context.Context) (*synapsev1.EventBatch, error) {
 	for {
-		batch, err := s.Spool.Next(ctx, batchSize)
+		batch, err := s.Spool.Next(ctx, batchSize, 1<<20)
 		if err == nil {
 			s.notes.ok("reading the spool")
 			return batch, nil
