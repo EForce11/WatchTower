@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -200,7 +202,7 @@ func TestStateHasRoomForAllGaps(t *testing.T) {
 	late := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 	s.mu.Lock()
 	for class := range synapsev1.EventClass(200) {
-		reasons := []string{reasonFull, reasonWrite, reasonTooLarge, reasonInvalid, reasonDamaged}
+		reasons := []string{reasonFull, reasonDisk, reasonWrite, reasonTooLarge, reasonInvalid, reasonDamaged}
 		if class == 0 { // these never have one
 			reasons = append(reasons, reasonCut, reasonPower, reasonState)
 		}
@@ -374,5 +376,73 @@ func TestLowerLimitWhenRemovingFails(t *testing.T) {
 	}
 	if d.size() > stateSize+10_000 {
 		t.Errorf("%d bytes", d.size())
+	}
+}
+
+// Somebody else fills the disk. Then an event takes the place of lower ones.
+func TestFullDiskRemovesLowerSeverity(t *testing.T) {
+	for _, full := range []error{unix.ENOSPC, unix.EDQUOT} {
+		d := newMemDisk(1)
+		s := memSpool(t, d, mib, 1000, "a", nil)
+		for i := range 20 {
+			appendAll(t, s, event(i, info, 200), event(100+i, low, 200), event(200+i, high, 200))
+		}
+		infos := len(s.queues[0].segs)
+		d.space, d.full = d.size(), full
+		appendAll(t, s, event(300, high, 200))
+		if got := len(s.queues[0].segs); got != infos-1 {
+			t.Errorf("%d info segments, before %d", got, infos)
+		}
+		gaps := gapsOf(t, s)
+		if len(gaps) != 1 || gaps[0].Reason != reasonDisk || gaps[0].Lost == 0 || gaps[0].LostClass != login ||
+			!gaps[0].From.AsTime().Equal(testTime) {
+			t.Errorf("gaps %v", gaps)
+		}
+
+		// With nothing lower left it is dropped, and what is there stays.
+		for len(s.queues[0].segs)+len(s.queues[1].segs) > 0 {
+			d.space = d.size()
+			_ = s.Append(event(400, critical, 200))
+		}
+		gapsOf(t, s)
+		highs := len(s.queues[3].segs)
+		d.space = d.size()
+		err := s.Append(event(500, high, 900))
+		if !errors.Is(err, full) || len(s.queues[3].segs) != highs {
+			t.Errorf("%v; %d segments, before %d", err, len(s.queues[3].segs), highs)
+		}
+		if n, _ := lostIn(gapsOf(t, s), reasonWrite); n != 1 {
+			t.Errorf("%d counted", n)
+		}
+	}
+}
+
+// Another error is no reason to remove anything, and one event removes one
+// segment at most, also if that does not help.
+func TestFullDiskRemovesLittle(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{unix.EIO, 0}, {unix.ENOSPC, 1}} {
+		d := newMemDisk(1)
+		s := memSpool(t, d, mib, 1000, "a", nil)
+		for i := range 20 {
+			appendAll(t, s, event(i, info, 200))
+		}
+		before := len(s.queues[0].segs)
+		d.failWrite = tc.err
+		if s.Append(event(100, critical, 200)) == nil {
+			t.Error("no error")
+		}
+		if got := before - len(s.queues[0].segs); got != tc.want {
+			t.Errorf("%v: %d segments removed, want %d", tc.err, got, tc.want)
+		}
+		d.failWrite, d.failRemove = unix.ENOSPC, errIO
+		for range 3 { // files that cannot be removed make no room
+			_ = s.Append(event(101, critical, 200))
+		}
+		if got := before - len(s.queues[0].segs); got != tc.want+1 {
+			t.Errorf("%v: %d segments given up, want %d", tc.err, got, tc.want+1)
+		}
 	}
 }

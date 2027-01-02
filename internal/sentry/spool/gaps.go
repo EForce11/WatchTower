@@ -13,6 +13,7 @@ import (
 // Why events are missing. A gap has one of these, so there are few gaps.
 const (
 	reasonFull     = "the spool was full"
+	reasonDisk     = "the disk was full, and the space was needed for events of a higher severity"
 	reasonWrite    = "the event could not be written to disk"
 	reasonTooLarge = "the event was too large"
 	reasonInvalid  = "the event could not be encoded"
