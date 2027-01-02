@@ -452,6 +452,15 @@ journalctl does not say when something is missing, so Sentry checks it:
 
 Sentry remembers ID → name, so process, file and network findings get the name once the container has logged through journald. For a container that never did, the name stays empty and the ID identifies it.
 
+**Correlation** (`internal/rules`):
+- **A rule that a correlation references gives no finding of its own**, unless it has `custom.generate: true`. One mistyped SSH password is not a detection.
+- **Trust splits the group.** `attrs.source_trust` is always part of the group, and the finding carries it. So lines that a local user forged neither complete nor taint the count of real events.
+- **Once per window.** A correlation gives a finding when its condition becomes true, and again only after the group had no event for a whole window.
+- **A correlation can reference a correlation.** While the condition of the inner one is true, each of its events counts for the outer one, although the inner one gives only one finding. So "a login after many failures" (`temporal_ordered`) is also found after an attack of hours.
+- **Windows use the time of arrival** on a monotonic clock, so a change of the clock does not matter. An event whose own time is longer ago than the window does not count.
+- **State is bounded:** 50,000 groups over all rules, and one million times over all groups, which is 20 for each. The group used least recently goes first, and evictions are counted. Groups hold hashes of the values, never their text. A full engine uses about 40 MB.
+- **A rule that needs what the machine does not have is inactive**, with the reason, and so is a correlation that references it.
+
 **Events and detections.** Lines are parsed into WES events (`authentication`, `http_activity`) **before** rule evaluation, so rules match fields rather than raw lines. Parsers are pure functions with a fuzz test each; the sshd parser reads the address from the **end** of the line, because the attacker chooses the user name. Agent-side rules with Sigma correlation (`event_count` over a `timespan`) turn noisy single events into detections (e.g. 5 failed SSH logins in 60 s → `ssh_brute_force`). Detections go to Core; Sentry never triggers an action itself.
 
 #### 3.3.2 Read-only FIM + Package Verification (`internal/sentry/fim`)
@@ -924,10 +933,10 @@ message Event {
 
 ### 4.2 Detection-as-Code
 
-- Rules live in `rules/` in the repository, one YAML file per rule, using the **Sigma** format (detection blocks) plus **Sigma correlation rules** (`event_count`, `value_count`, `temporal`) for thresholds and sequences.
-- WatchTower supports a documented subset of Sigma modifiers (`contains`, `startswith`, `endswith`, `re`, `cidr`, `all`). Unsupported features fail the rule at load time, never silently.
+- Rules live in `rules/` in the repository, one YAML file per rule, using the **Sigma** format (detection blocks) plus **Sigma correlation rules** (`event_count`, `value_count`, `temporal`, `temporal_ordered`) for thresholds and sequences.
+- WatchTower supports a documented subset of Sigma modifiers (`contains`, `startswith`, `endswith`, `re`, `cidr`, `all`). Unsupported features, unknown keys and unused selections fail the rule at load time, never silently. `rules/README.md` describes the subset.
 - Field names in rules map to WES fields through a single mapping file (`rules/wes-mapping.yaml`). `http.query` is the exception: it exists only inside Sentry, where rules match it in memory; it is not part of an event and is never sent.
-- Each rule carries WatchTower extensions under `custom`: `scope: agent | core`, `requires: [process_exec]`, optional `response: {action: BAN_TEMP, ttl: 900s}`. This is only a *recommendation* carried in the detection; Core's policy engine decides whether, and how, to act.
+- Each rule carries WatchTower extensions under `custom`: `scope: agent | core`, `requires: [process_exec]`, `generate: true`, optional `response: {action: BAN_TEMP, ttl: 900s}`. This is only a *recommendation* carried in the detection; Core's policy engine decides whether, and how, to act.
 - **Every rule ships with test events**: positive samples that must match and negative samples (the false-positive regression corpus) that must not. `make test-rules` runs them in CI.
 - Core distributes agent rule bundles signed with the Core Automation Key (after v1.0); in v1, agent rules are embedded in the Sentry binary.
 
@@ -1474,6 +1483,12 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Other layouts without an ID** from the cgroup (§3.3.1): a custom cgroup parent with the cgroupfs driver, nerdctl with cgroupfs, a kubelet with its own `--cgroup-root`, mixed cgroup drivers, and a Proxmox host that looks at containers inside a guest. Their processes count as being in a container, but no ID is taken, as the parents could have been named by someone who is not the runtime.
 - **`auth.log` can be forged:** where journald is not available, any local user can write a line that looks like an SSH failure. Such events are marked `source_trust=forgeable` (§3.3.1).
 - **Losses in log files that Sentry cannot see:** lines written to a rotated file after it was given up (§3.3.1); a rotated file that was removed or renamed to another form of name before it was read; a file refilled so that the bytes before the saved offset are the same. A file in the log directory with the name of a rotated one is taken for one, unless it is a copy of the file read just before. If the file of a saved position is lost, rotated files can be read twice (there is a gap then). If numbers grow with time (log4j2 by default) and fewer than three rotated files are there after a restart, one can be read again or skipped without a gap.
+- **Limits of counting** (§4.2). These are ways to stay below a correlation rule, or to weaken it:
+  - **Many addresses:** whoever has an IPv6 `/64` can use a new address for each try, so counting per address does not see it. The same is true for a botnet over IPv4.
+  - **One finding for a long attack:** while an attack goes on without a pause of a whole window, its rule gives no second finding. A second login from the same address in that time gives none either.
+  - **Eviction:** events of more than 50,000 groups within their windows push out the groups used least recently, of every rule and every trust. One IPv6 `/64`, a compromised container or a local user who writes to `auth.log` can do that to hide another attack. Evictions are counted.
+  - **Delay:** events that Sentry reads later than the window after they happened do not count. Whoever can make it fall behind by 60 s, for example with a flood of requests, hides from the rules with a window of 60 s.
+  - **Containers share one trust:** a compromised container can add forged lines to the count of an address that another container sees too. The finding then says `source_trust=container`.
 - **Some failed logins have no address:** sshd cuts a line at 500 bytes, and a client can send a certificate, name or principal that reads like an address. If the address in a line is not certain, and no earlier line of the connection gave it, the event has none, so such an attempt cannot lead to a ban by itself (§3.3.1).
 - **`sudo` and `su` entries can be forged** by a user with a namespace of their own. They are marked `forgeable` and carry no address. The same mark applies to container fields from rootless Podman.
 - **Containers without a journald log driver have no name** unless the configuration names them for a shared folder: other events about them carry only the ID, and Sentry sees their logs only through such a folder (§3.3.1).
