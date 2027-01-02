@@ -26,11 +26,11 @@ type samples struct {
 // sample is one entry of a samples file.
 type sample struct {
 	line  int
-	steps []step
+	steps []sampleStep
 }
 
-// step is an event that is repeated.
-type step struct {
+// sampleStep is an event that is repeated.
+type sampleStep struct {
 	after  time.Duration // pause before the first
 	every  time.Duration // pause between them
 	repeat int
@@ -74,7 +74,7 @@ func RunSamples(fsys fs.FS, rulePath string) error {
 
 // run evaluates the events of a sample. It returns the title of the first rule
 // of the file that gave a finding, or "".
-func (e *Engine) run(rulePath string, steps []step) string {
+func (e *Engine) run(rulePath string, steps []sampleStep) string {
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, s := range steps {
 		now = now.Add(s.after)
@@ -159,14 +159,14 @@ func parseSamples(b []byte, mapping map[string]string) (*samples, error) {
 }
 
 // parseSample reads an event, a step, or a list of these.
-func parseSample(n *yaml.Node, mapping map[string]string) ([]step, error) {
+func parseSample(n *yaml.Node, mapping map[string]string) ([]sampleStep, error) {
 	nodes := []*yaml.Node{n}
 	if n.Kind == yaml.SequenceNode {
 		if nodes = n.Content; len(nodes) == 0 {
 			return nil, errors.New("the list is empty")
 		}
 	}
-	steps := make([]step, 0, len(nodes))
+	steps := make([]sampleStep, 0, len(nodes))
 	for _, n := range nodes {
 		s, err := parseStep(n, mapping)
 		if err != nil {
@@ -179,8 +179,8 @@ func parseSample(n *yaml.Node, mapping map[string]string) ([]step, error) {
 
 // parseStep reads { after: 30s, repeat: 5, every: 2s, event: {…} }, of which
 // only the event is needed, or the event alone.
-func parseStep(n *yaml.Node, mapping map[string]string) (step, error) {
-	s := step{repeat: 1}
+func parseStep(n *yaml.Node, mapping map[string]string) (sampleStep, error) {
+	s := sampleStep{repeat: 1}
 	entries, err := entriesOf(n)
 	if err != nil {
 		return s, err

@@ -16,6 +16,9 @@ const (
 	trustPath   = attrsPrefix + "source_trust"
 	queryPath   = "http.query"
 	httpPath    = "http.path"
+
+	containerID   = "container.id"
+	containerName = "container.name"
 )
 
 // paths has how to read each field that an event has.
@@ -40,8 +43,8 @@ var paths = map[string]func(ev *synapsev1.Event) string{
 		return ""
 	},
 	"http.user_agent": func(ev *synapsev1.Event) string { return ev.GetHttp().GetUserAgent() },
-	"container.id":    func(ev *synapsev1.Event) string { return ev.GetContainer().GetId() },
-	"container.name":  func(ev *synapsev1.Event) string { return ev.GetContainer().GetName() },
+	containerID:       func(ev *synapsev1.Event) string { return ev.GetContainer().GetId() },
+	containerName:     func(ev *synapsev1.Event) string { return ev.GetContainer().GetName() },
 	"container.image": func(ev *synapsev1.Event) string { return ev.GetContainer().GetImage() },
 }
 

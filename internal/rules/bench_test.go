@@ -8,16 +8,29 @@ import (
 	"time"
 )
 
-// thirtyRules is a pack like the one that is planned: web rules that look for
-// several texts and expressions, and counts per address.
-func thirtyRules() []string {
+// expressions are like those that a pack needs against injection.
+var expressions = []string{
+	`(?i)\bunion\s+(all\s+)?select\b`,
+	`(?i)\b(or|and)\s+["]?\w+["]?\s*=\s*["]?\w+`,
+	`(?i)\b(sleep|benchmark|pg_sleep|waitfor)\s*\(`,
+	"(?i)(;|\\||&&|\\$\\(|`)\\s*(cat|id|wget|curl|bash|sh|nc|python3?|perl|whoami|uname|ls|ping)\\b",
+}
+
+// thirtyRules is a pack of web rules that look for texts, of which some also
+// have an expression, and of counts per address.
+func thirtyRules(withExpression int) []string {
 	out := make([]string, 0, 30)
 	for i := range 20 {
-		out = append(out, det(i, fmt.Sprintf(`  web: { class: http_activity }
+		text := fmt.Sprintf(`  web: { class: http_activity }
+  path: { http.path|contains: ['/admin%d', '/.git%d'] }
   text: { http.query|contains: ['union%d', 'sleep(%d', '../etc%d'] }
-  re: { http.query|re: '(?i)\b(select|insert)\b.{0,100}\bfrom%d\b' }
-  ok: { http.status: [301, 302] }
-  condition: web and (text or re) and not ok`, i, i, i, i)))
+`, i, i, i, i, i)
+		found := "path or text"
+		if i < withExpression {
+			text += "  re: { http.query|re: '" + expressions[i%len(expressions)] + "' }\n"
+			found += " or re"
+		}
+		out = append(out, det(i, text+"  ok: { http.status: [301, 302] }\n  condition: web and ("+found+") and not ok"))
 	}
 	out = append(out, det(20, "  sel: { class: http_activity, http.status: 404 }\n  condition: sel"))
 	for i := range 9 {
@@ -35,21 +48,27 @@ func BenchmarkEval(b *testing.B) {
 		return Fields{"class": "http_activity", "http.status": "404", "http.path": path, "http.query": query,
 			"src.ip": fmt.Sprintf("2001:db8::%x", i%100_000), "user.name": "alice"}
 	}
-	long := strings.Repeat("select ", 16<<10/7)
-	for name, event := range map[string]func(i int) Fields{
-		"web":           func(i int) Fields { return request(i, fmt.Sprintf("/p/%d", i), "a=1&b=two&page=3") },
-		"one address":   func(i int) Fields { return request(0, fmt.Sprintf("/p/%d", i), "a=1&b=two&page=3") },
-		"hostile 16K":   func(i int) Fields { return request(i, "/"+long, long) },
-		"no rule (ssh)": func(int) Fields { return failure("203.0.113.7") },
+	// It begins what the expressions look for again and again, and never ends it.
+	hostile := strings.Repeat("; union or a b sleep ", 16<<10/21)
+	normal := func(i int) Fields { return request(i, fmt.Sprintf("/p/%d", i), "a=1&b=two&page=3") }
+	long := func(i int) Fields { return request(i, "/"+hostile, hostile) }
+	for _, tc := range []struct {
+		name        string
+		expressions int
+		event       func(i int) Fields
+	}{
+		{"web", 20, normal},
+		{"one address", 20, func(i int) Fields { return request(0, fmt.Sprintf("/p/%d", i), "a=1&b=two&page=3") }},
+		{"no rule (ssh)", 20, func(int) Fields { return failure("203.0.113.7") }},
+		{"hostile 16K, no expression", 0, long},
+		{"hostile 16K, 4 expressions", 4, long},
+		{"hostile 16K, 20 expressions", 20, long},
 	} {
-		b.Run(name, func(b *testing.B) {
-			s := feed{e: mustCompile(b, thirtyRules()...)}
-			events := make([]Fields, 100_000)
-			if strings.HasPrefix(name, "hostile") {
-				events = events[:100]
-			}
+		b.Run(tc.name, func(b *testing.B) {
+			s := feed{e: mustCompile(b, thirtyRules(tc.expressions)...)}
+			events := make([]Fields, 10_000)
 			for i := range events {
-				events[i] = event(i)
+				events[i] = tc.event(i)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

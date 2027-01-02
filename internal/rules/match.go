@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 
@@ -235,8 +236,29 @@ func parseField(e entry) (*fieldMatcher, error) {
 	return m, nil
 }
 
+// maxProgram is the largest program of an expression, in instructions. RE2 can
+// take time for each instruction at each byte, and a client can send 16 KiB. An
+// ordinary expression has 15 to 80, and .{0,100} alone has 200.
+const maxProgram = 100
+
+// compileRegexp refuses what would be expensive.
+func compileRegexp(s string) (*regexp.Regexp, error) {
+	parsed, err := syntax.Parse(s, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	prog, err := syntax.Compile(parsed.Simplify())
+	if err != nil {
+		return nil, err
+	}
+	if n := len(prog.Inst); n > maxProgram {
+		return nil, fmt.Errorf("the expression is too expensive: it has %d instructions, and %d are allowed", n, maxProgram)
+	}
+	return regexp.Compile(s)
+}
+
 func regexpTest(s string) (test, error) {
-	re, err := regexp.Compile(s)
+	re, err := compileRegexp(s)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +342,7 @@ func parsePattern(s string, before, after bool) (*pattern, error) {
 	}
 	// Without these, the search is faster.
 	re = strings.TrimSuffix(strings.TrimPrefix(re+"$", "^.*"), ".*$")
-	compiled, err := regexp.Compile("(?s)" + re)
+	compiled, err := compileRegexp("(?s)" + re)
 	return &pattern{re: compiled}, err
 }
 

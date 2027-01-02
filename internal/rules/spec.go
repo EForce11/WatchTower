@@ -27,7 +27,7 @@ type Rule struct {
 	Correlates []string // IDs of the rules that a correlation references
 
 	requires []string
-	generate bool
+	generate *bool // nil: not said
 	response *Response
 	// One of the two is set.
 	detection   *detection
@@ -208,9 +208,13 @@ func checkRules(rules []Rule, mapping map[string]string) error {
 	bad := func(r *Rule, format string, a ...any) {
 		errs = append(errs, fmt.Errorf("%s: %q: %s", r.Path, r.Title, fmt.Sprintf(format, a...)))
 	}
+	referenced := referencedIDs(rules)
 	byID := map[string]*Rule{}
 	for i := range rules {
 		r := &rules[i]
+		if err := r.checkGenerate(referenced[r.ID]); err != nil {
+			bad(r, "custom.generate: %v", err)
+		}
 		if !uuidRE.MatchString(r.ID) {
 			bad(r, "id %q is not a uuid in lower case", r.ID)
 		} else if prev := byID[r.ID]; prev != nil {
@@ -243,6 +247,29 @@ func checkRules(rules []Rule, mapping map[string]string) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// referencedIDs returns the IDs of the rules that a correlation references.
+func referencedIDs(rules []Rule) map[string]bool {
+	out := map[string]bool{}
+	for i := range rules {
+		for _, id := range rules[i].Correlates {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// checkGenerate makes sure that nobody is surprised by a rule that is silent, or
+// by one that is not.
+func (r *Rule) checkGenerate(referenced bool) error {
+	if referenced && r.correlation != nil && r.generate == nil {
+		return errors.New("another correlation references this one, so say whether it still gives findings of its own (true or false)")
+	}
+	if !referenced && r.generate != nil && !*r.generate {
+		return errors.New("false silences only a rule that a correlation references")
+	}
+	return nil
 }
 
 // inOrder returns the rules so that what a correlation references comes before
