@@ -149,6 +149,7 @@ func (t *tail) open() bool {
 		return false
 	}
 	t.setState(true, "")
+	t.older = nil
 	t.cur = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
 	switch {
 	case t.saved != nil:

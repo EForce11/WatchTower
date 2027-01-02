@@ -14,20 +14,35 @@ import (
 // compressed are the endings of rotated files that are not read.
 var compressed = []string{".gz", ".bz2", ".xz", ".zst"}
 
-// What stands for "rotated" in a name: after the whole name of the log, or
-// before its extension.
+// What stands for "rotated" in a name, after the whole name of the log or
+// before its extension. A date is year, month and day. Caddy's roller,
+// github.com/DeRuina/timberjack, writes "name-2006-01-02T15-04-05.000-size.log"
+// (backupName; the reason is "size", "time" or "initial", with "_1" and so on
+// if the name is taken), and lumberjack before it the same without a reason.
+// Before the extension only a date or ".N" counts: "access-8080.log" is
+// another log.
 var (
+	datePattern = `^[-._]((?:19|20)\d\d[-._]?(?:0[1-9]|1[0-2])[-._]?(?:0[1-9]|[12]\d|3[01])(?:[-._T]?\d[-._0-9]*(?:T\d[-._0-9]*)?|T\d[-._0-9]*)?)` +
+		`(?:-(?:size|time|initial)(?:_\d+)?)?$`
+	dateMark        = regexp.MustCompile(datePattern)
 	afterName       = regexp.MustCompile(`^([-._]*\d[-._0-9]*|\.old|-old)$`)
-	beforeExtension = regexp.MustCompile(`^[-._]+\d[-._0-9]*$`)
+	beforeExtension = regexp.MustCompile(`^\.\d{1,7}$`)
 	numberMark      = regexp.MustCompile(`^[-._](\d{1,7})$`)
-	dateMark        = regexp.MustCompile(`^[-._]((?:19|20)\d\d[-._]?\d\d[-._]?\d\d.*)$`)
 )
 
 // rotation is what the name of a rotated file says about its age.
 type rotation struct {
-	infix  bool   // the mark is before the extension
-	number int    // 0: none; higher is older
-	date   string // "": none
+	infix    bool // the mark is before the extension
+	numbered bool
+	number   int
+	// The numbers grow with time, as log4j2 gives them; else higher is older.
+	ascending bool
+	date      string // "": none
+}
+
+// sameForm reports whether two names are made the same way.
+func (r rotation) sameForm(o rotation) bool {
+	return r.infix == o.infix && r.numbered == o.numbered && (r.date == "") == (o.date == "")
 }
 
 func isCompressed(name string) bool {
@@ -44,23 +59,48 @@ func rotationOf(base, name string) (rotation, bool) {
 	}
 	var r rotation
 	mark, ok := strings.CutPrefix(name, base)
-	if !ok || !afterName.MatchString(mark) {
+	if !ok || (!afterName.MatchString(mark) && !dateMark.MatchString(mark)) {
 		ext := filepath.Ext(base)
 		mark, ok = strings.CutPrefix(name, strings.TrimSuffix(base, ext))
 		if ext == "" || !ok {
 			return r, false
 		}
-		if mark, ok = strings.CutSuffix(mark, ext); !ok || !beforeExtension.MatchString(mark) {
+		if mark, ok = strings.CutSuffix(mark, ext); !ok || (!beforeExtension.MatchString(mark) && !dateMark.MatchString(mark)) {
 			return r, false
 		}
 		r.infix = true
 	}
 	if m := numberMark.FindStringSubmatch(mark); m != nil {
+		r.numbered = true
 		r.number, _ = strconv.Atoi(m[1]) // at most 7 digits
 	} else if m := dateMark.FindStringSubmatch(mark); m != nil {
 		r.date = m[1]
 	}
 	return r, true
+}
+
+// setDirections finds out whether the numbers of the files grow with time. The
+// names do not say it, so the times of change of neighbors do. A late line can
+// mislead one pair; without a majority the numbers are those of logrotate.
+func setDirections(files []rotatedFile) {
+	for _, infix := range []bool{false, true} {
+		var same []*rotatedFile
+		for i := range files {
+			if f := &files[i]; f.form.numbered && f.form.infix == infix {
+				same = append(same, f)
+			}
+		}
+		slices.SortFunc(same, func(a, b *rotatedFile) int { return cmp.Compare(a.form.number, b.form.number) })
+		up := 0
+		for i := 1; i < len(same); i++ {
+			up += timeOf(same[i].st.Mtim).Compare(timeOf(same[i-1].st.Mtim))
+		}
+		for i := range files {
+			if f := &files[i]; f.form.infix == infix {
+				f.form.ascending = up > 0
+			}
+		}
+	}
 }
 
 // rotatedFile is a file of the log next to it.
@@ -76,7 +116,10 @@ func olderFirst(a, b rotatedFile) int { //nolint:gocritic // the sorting wants v
 	x, y := a.form, b.form
 	if x.infix == y.infix {
 		switch {
-		case x.number > 0 && y.number > 0 && x.number != y.number:
+		case x.numbered && y.numbered && x.number != y.number:
+			if x.ascending {
+				return cmp.Compare(x.number, y.number)
+			}
 			return cmp.Compare(y.number, x.number)
 		case x.date != "" && y.date != "" && x.date != y.date:
 			return strings.Compare(x.date, y.date)
@@ -100,6 +143,12 @@ func (t *tail) listRotated(d *dir) (files []rotatedFile, complete bool) {
 			files = append(files, rotatedFile{name, st, form})
 		}
 	}
-	slices.SortFunc(files, olderFirst)
+	sortRotated(files)
 	return files, !cut && err == nil
+}
+
+// sortRotated orders the files, the oldest first.
+func sortRotated(files []rotatedFile) {
+	setDirections(files)
+	slices.SortFunc(files, olderFirst)
 }

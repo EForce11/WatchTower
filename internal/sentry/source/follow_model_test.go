@@ -17,9 +17,16 @@ import (
 // twice, and none may be missing without a gap. WT_TAIL_SEEDS runs more of
 // them.
 //
+// The names of the rotated files are numbers, dates or numbers that grow, and
+// there can be old files in the folder at the start, whose lines were written
+// before. In some runs the reader is not waited for after each step.
+//
 // What the model does not do, because Sentry documents that it does not see
 // it: it writes late lines only to the newest rotated file, as the writer that
-// has not opened the new one yet does, and only while that file is not
+// has not opened the new one yet does, never to one that was rotated before
+// the first start, not with numbers that grow (the writers that give them,
+// such as log4j2, close the file themselves, and late lines would mislead
+// what the times say about the direction), and only while that file is not
 // compressed (a compressed one is gone). With a short keep time the old file
 // is given up on purpose, so that there are no late lines at all. Truncation
 // is not part of it.
@@ -52,11 +59,15 @@ type tailModel struct {
 	s    *sink
 	stop func() // nil: Sentry is stopped
 
-	dated     bool
+	naming    int
 	compress  int
 	shortKeep bool
+	eager     bool // wait for the reader only now and then
+
+	before map[string]bool // lines that were there before the start
 
 	rotations int
+	atStart   int             // rotations before the first start
 	clock     time.Time       // the time of change of the next write
 	written   []string        // all lines
 	pending   map[string]bool // missing and no gap yet
@@ -71,10 +82,14 @@ func newTailModel(t *testing.T, seed uint64) *tailModel {
 	must(t, os.Mkdir(dir, 0o700))
 	m := &tailModel{
 		t: t, rng: rng, dir: dir, path: filepath.Join(dir, "access.log"), s: &sink{},
-		dated: rng.IntN(2) == 0, compress: rng.IntN(3), shortKeep: rng.IntN(4) == 0,
-		clock: time.Now().Add(-time.Hour), pending: map[string]bool{}, accounted: map[string]bool{},
+		naming: rng.IntN(3), compress: rng.IntN(3), shortKeep: rng.IntN(4) == 0, eager: rng.IntN(3) == 0,
+		before: map[string]bool{},
+		clock:  time.Now().Add(-time.Hour), pending: map[string]bool{}, accounted: map[string]bool{},
 	}
 	must(t, os.WriteFile(m.path, nil, 0o600))
+	m.tick(m.path)
+	m.oldFiles()
+	m.atStart = m.rotations
 	m.f = testFile(t, m.path)
 	m.f.interval, m.f.linger, m.f.quiet = time.Millisecond, time.Millisecond, time.Nanosecond
 	if m.shortKeep {
@@ -101,14 +116,40 @@ func (m *tailModel) append(path string, n int) {
 	}
 	m.note("write %s: %d lines up to l%d", filepath.Base(path), n, len(m.written)-1)
 	write(m.t, path, b.String())
+	m.tick(path)
+}
+
+const (
+	namesNumbered = iota // the newest is 1
+	namesDated
+	namesAscending // the newest has the highest number
+)
+
+// oldFiles fills the folder with what was rotated before the first start.
+func (m *tailModel) oldFiles() {
+	for range m.rng.IntN(4) {
+		line := "before" + strconv.Itoa(len(m.before))
+		m.before[line] = true
+		write(m.t, m.path, line+"\n")
+		m.tick(m.path)
+		m.rotate()
+	}
+	if m.rng.IntN(2) == 0 {
+		m.before["before"] = true
+		write(m.t, m.path, "before\n")
+		m.tick(m.path)
+	}
+}
+
+func (m *tailModel) tick(path string) {
 	m.clock = m.clock.Add(time.Second)
 	must(m.t, os.Chtimes(path, m.clock, m.clock))
 }
 
 // name is that of the rotated file with this age, 1 the newest, or of the
-// rotation with this number if the names have dates.
+// rotation with this number if the names have dates or grow.
 func (m *tailModel) name(n int) string {
-	if m.dated {
+	if m.naming == namesDated {
 		return m.path + "-" + time.Date(2027, 1, n, 0, 0, 0, 0, time.UTC).Format("20060102")
 	}
 	return m.path + "." + strconv.Itoa(n)
@@ -116,11 +157,11 @@ func (m *tailModel) name(n int) string {
 
 // newest is the newest rotated file if it is not compressed, or "".
 func (m *tailModel) newest() string {
-	if m.rotations == 0 || m.compress == keepCompressed {
+	if m.rotations == m.atStart || m.compress == keepCompressed || m.naming == namesAscending {
 		return ""
 	}
 	name := m.name(1)
-	if m.dated {
+	if m.naming != namesNumbered {
 		name = m.name(m.rotations)
 	}
 	return name
@@ -130,7 +171,7 @@ func (m *tailModel) newest() string {
 func (m *tailModel) rotate() {
 	t := m.t
 	m.rotations++
-	if !m.dated {
+	if m.naming == namesNumbered {
 		for n := m.rotations - 1; n >= 1; n-- {
 			for _, end := range []string{"", ".gz"} {
 				if _, err := os.Lstat(m.name(n) + end); err == nil {
@@ -140,12 +181,11 @@ func (m *tailModel) rotate() {
 		}
 	}
 	to, before := m.name(1), m.name(2)
-	if m.dated {
+	if m.naming != namesNumbered {
 		to, before = m.name(m.rotations), m.name(m.rotations-1)
 	}
 	must(t, os.Rename(m.path, to), os.WriteFile(m.path, nil, 0o600))
-	m.clock = m.clock.Add(time.Second)
-	must(t, os.Chtimes(m.path, m.clock, m.clock))
+	m.tick(m.path)
 	m.note("rotate to %s", filepath.Base(to))
 	switch m.compress {
 	case keepCompressed:
@@ -183,6 +223,10 @@ func (m *tailModel) check() {
 		if seen[text] {
 			m.fail("%s was passed on twice", text)
 		}
+		// Old files are only read again if the position is lost, with a gap.
+		if m.before[text] && len(m.s.allGaps()) == 0 {
+			m.fail("%s was written before the start", text)
+		}
 		seen[text] = true
 	}
 	for _, line := range m.written {
@@ -209,8 +253,8 @@ func (m *tailModel) fail(format string, args ...any) {
 	for _, g := range m.s.allGaps() {
 		gaps = append(gaps, g.Reason)
 	}
-	m.t.Fatalf(format+"\ndated %v, compress %d, short keep %v\n%s\ngot %q\ngaps %q",
-		append(args, m.dated, m.compress, m.shortKeep, strings.Join(m.trace, "\n"), texts(m.s), gaps)...)
+	m.t.Fatalf(format+"\nnaming %d, compress %d, short keep %v, eager %v\n%s\ngot %q\ngaps %q",
+		append(args, m.naming, m.compress, m.shortKeep, m.eager, strings.Join(m.trace, "\n"), texts(m.s), gaps)...)
 }
 
 func (m *tailModel) step() {
@@ -268,8 +312,11 @@ func (m *tailModel) step() {
 func (m *tailModel) run(steps int) {
 	for range steps {
 		m.step()
-		m.settle()
+		if !m.eager || m.rng.IntN(8) == 0 {
+			m.settle()
+		}
 	}
+	m.settle()
 	if m.stop == nil {
 		m.start()
 		m.settle()
