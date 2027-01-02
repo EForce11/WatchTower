@@ -509,7 +509,14 @@ Canary files (fake `.env`, fake SSH private key, fake cloud credentials) watched
 
 #### 3.3.6 Event Spool (`internal/sentry/spool`)
 
-While Core is unreachable, Sentry writes events to a bounded spool on disk (default 256 MB) and sends them in order after reconnecting. When the spool is full, the oldest events of the lowest severity are dropped first. Sentry counts what it dropped and reports the gap (time range, class, count), so missing data is never mistaken for a quiet period. The spool is synced to disk once a second. Events keep their original time, and Core does not start an automated response from events older than the incident window.
+While Core is unreachable, Sentry writes events to a bounded spool on disk (default 256 MB) and sends them in order after reconnecting. Events keep their original time, and Core does not start an automated response from events older than the incident window.
+
+- **Files:** segments of at most 1 MiB in one folder per severity, and a checksum per event. One sequence number over all severities gives the order, whatever the clock says. A number is never used for two events, because Core drops a number that it has seen.
+- **Full spool:** the oldest segment of the lowest severity is removed first. An event never removes one of a higher severity; if there is no room without that, the new event is dropped.
+- **Gaps:** Sentry counts what was removed, dropped or damaged, and reports it with the reason, the class, the time range and the number, so missing data is never mistaken for a quiet period. Gaps are kept on disk until they are reported. A number of 0 means that it is not known.
+- **Delivery:** at least once. Core acknowledges a sequence number; what was sent without an answer is sent again on the next connection.
+- **Crash and power failure:** the spool is synced to disk once a second, and storing an event does not wait for that. If only Sentry is killed, no stored event is lost. A power failure can take about the last second; the next start reports that something may be missing, but not how much. Half-written events are cut off.
+- **Full or broken disk:** new events are dropped and counted, and it goes on by itself when the disk works again. What is stored can still be sent if it can be read.
 
 #### 3.3.7 Services Behind a Proxy
 
@@ -1515,7 +1522,9 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Unusual unit layouts:** SSH events count only if `sshd` runs in `system.slice` or in a login session. A host that starts it elsewhere gives none (§3.3.1).
 - **Podman with `--cgroups=disabled`** gives a container no cgroup of its own. Seen on Debian 13: with the log socket of the host mounted, root in such a container appears with `_UID=0` in the login session of its caller, so it passes for a program of the host. Only someone who may start rootful containers, and so is root already, can set this up (§3.3.1).
 - **Containers share one journald rate limit** (that of `docker.service`, by default 10,000 entries in 30 s). A noisy container can push out entries of others. journald reports it, and Sentry reports the gap.
-- **The spool can lose up to one second** at a power failure, because it is synced once a second (§3.3.6).
+- **The spool can lose up to one second** at a power failure, because it is synced once a second (§3.3.6). The gap says so, but not which events or how many. If the spool was full at that moment, the older events that it removed in this second are not counted either.
+- **Many events of one severity push out others:** who can cause many events of one severity, for example with failed logins or web requests, fills the spool while Core is unreachable. Then the oldest events of this severity and of all lower ones are removed, so an attacker can remove earlier traces of the same or a lower severity. Events of a higher severity stay. The gap shows the class, the time range and the number of what was removed, but not its content (§3.3.6).
+- **A broken disk can hide losses:** if the disk takes no writes at all and Sentry ends before it works again, the gaps since then are lost too. The log of Sentry says that the disk failed (§3.3.6).
 - **Root on a protected host** can stop Sentry and Turret, edit their config and remove the nftables table for good. WatchTower turns this into a signal (heartbeat loss, FIM on `/etc/watchtower`, `DEAD` agent alert) but cannot prevent it.
 - **Clock jumps:** a backward wall-clock jump past a command's `expires_at` can revive already-pruned replay ids, so an old signed command could be accepted again if it is still within its (clock-relative) validity window.
 - **Clock set back while Turret is stopped:** the kernel still counts down the old timeouts and can end a ban early. The next start puts it back from `bans.json`. While Turret runs this does not happen, unless rewriting the set fails (§3.4.2).
