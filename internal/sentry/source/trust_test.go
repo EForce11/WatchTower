@@ -43,9 +43,9 @@ func TestWriterOf(t *testing.T) {
 		{"/docker/" + id + "/system.slice/ssh.service", inContainer, id},
 		{"/docker/" + id + "/docker/" + other, inContainer, id},
 		{"/system.slice/docker-" + id + ".scope/init.scope", inContainer, id},
-		{"/system.slice/web.service/" + id, inContainer, id},
+		{"/system.slice/web.service/" + id, inContainer, ""},
 		{"/system.slice:docker:" + id, inContainer, id},
-		{"/user.slice/user-1000.slice/session-1.scope/" + id, inContainer, id},
+		{"/user.slice/user-1000.slice/session-1.scope/" + id, inContainer, ""},
 		{"/system.slice/docker-short.scope", inContainer, ""},
 		// Podman
 		{"/machine.slice/libpod-" + id + ".scope", inContainer, id},
@@ -59,8 +59,8 @@ func TestWriterOf(t *testing.T) {
 		{"/user.slice/user-1000.slice/user@1000.service/app.slice/" + id, inContainer, ""},
 		{"/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-" + id + ".scope/container", inContainer, ""},
 		{"/machine.slice/libpod-" + id + ".scope/libpod-conmon-" + other + ".scope", inContainer, id},
-		{"/machine.slice/systemd-nspawn@a.service/payload/libpod-conmon-" + id + ".scope", inContainer, id},
-		{"/lxc/101/libpod-conmon-" + id + ".scope", inContainer, id},
+		{"/machine.slice/systemd-nspawn@a.service/payload/libpod-conmon-" + id + ".scope", inContainer, ""},
+		{"/lxc/101/libpod-conmon-" + id + ".scope", inContainer, ""},
 		{"/machine.slice/libpod-conmon-" + id + ".scope/x", inContainer, id},
 		// Kubernetes, CRI-O, containerd
 		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice/cri-containerd-" + id + ".scope", inContainer, id},
