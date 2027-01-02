@@ -235,7 +235,7 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 | Source → Destination | Transport | Authentication | Purpose |
 |---|---|---|---|
 | `wt-sentry` → `wt-turret` | Unix socket | File mode `0660` + `SO_PEERCRED` UID check | Forwarding opaque `SignedCommand` bytes (Sentry cannot originate actions) |
-| `wt-sentry` → `wt-core` | gRPC :50051 | mTLS (agent cert from CSR enrollment) | Event batches (`StreamEvents`, both directions: Core acknowledges while the stream is open), heartbeat (incl. collector tier and source states), `CommandStream`, IOC/rule bundle sync |
+| `wt-sentry` → `wt-core` | gRPC :50051 | mTLS (agent cert from CSR enrollment) | Event batches (`StreamEvents`, both directions: Core acknowledges while the stream is open), lost events (`ReportGaps`), heartbeat (incl. collector tier and source states), `CommandStream` and `ReportCommandResult`, IOC/rule bundle sync |
 | `wt-core` → `wt-frontal` | gRPC 127.0.0.1:50052 | Loopback + shared secret (mTLS optional) | `IncidentContext` → `Assessment` |
 | `wt-frontal` → LLM | HTTPS | API key | Schema-constrained inference |
 | `wt-core` → ntfy / webhook | HTTPS | Access token | Notifications with deep links |
@@ -246,6 +246,15 @@ WatchTower XDR is a self-hosted, open-source detection and response platform for
 | Router and other devices → network sensor | Syslog | Source address allow-list | DHCP and firewall logs |
 
 The agent always initiates the connection to Core. Agents need no inbound ports, except the syslog port on a host where the network sensor role receives router logs.
+
+**Connection of Sentry to Core (`internal/sentry/link`):**
+
+- There is one connection. Events, gaps, commands, results and heartbeats work on it independently: if one of them fails, the others go on. A new identity (`enroll --force`) is used within about 5 seconds, without a restart.
+- After an error Sentry waits 1 s, then twice as long each time, up to 5 minutes (±20 %). After a minute of work the delay starts again at 1 s. If Core does not accept the sensor, Sentry waits 5 minutes at once.
+- Sentry pings after 30 s without traffic and gives the connection up after another 20 s. Core must allow this (gRPC `EnforcementPolicy` with a `MinTime` of at most 20 s and `PermitWithoutStream`), because gRPC otherwise cuts clients that ping more than once in 5 minutes.
+- A message of Core may have 1 MiB. What Core writes is logged only quoted and cut.
+- **Commands:** Sentry gives each one to Turret once, in the order of arrival and one at a time, and never looks at more than the `command_id`. It sends nothing unless root listens on the socket. At most 64 commands wait; further ones are `FAILED` ("busy"). If Turret cannot be reached for 5 s, the result is `FAILED` and nothing was done. If Turret has the command but does not answer within 45 s, the result is `FAILED` with "the action may have been taken". Results wait for the next connection in memory, at most 256.
+- `AGENT_STATUS_DISABLED` stops events and gaps, which stay in the spool. Commands and heartbeats go on.
 
 ### 2.3 Module Codenames
 
@@ -514,7 +523,7 @@ While Core is unreachable, Sentry writes events to a bounded spool on disk (defa
 - **Files:** segments of at most 1 MiB in one folder per severity, and a checksum per event. One sequence number over all severities gives the order, whatever the clock says. A number is never used for two events, because Core drops a number that it has seen.
 - **Full spool:** the oldest segment of the lowest severity is removed first. An event never removes one of a higher severity; if there is no room without that, the new event is dropped.
 - **Gaps:** Sentry counts what was removed, dropped or damaged, and reports it with the reason, the class, the time range and the number, so missing data is never mistaken for a quiet period. Gaps are kept on disk until they are reported. A number of 0 means that it is not known.
-- **Delivery:** at least once. Core acknowledges a sequence number; what was sent without an answer is sent again on the next connection.
+- **Delivery:** at least once. Batches have at most 500 events, and at most 4 are sent without an acknowledgement. Core acknowledges a sequence number; what was sent without an answer is sent again on the next stream, maybe in other batches, so Core recognizes events by `event_id`. If Core acknowledges nothing for 60 s, or a number that was never sent, Sentry starts a new stream. Gaps have no sequence number and go by a call of their own, `ReportGaps`; a gap is forgotten only after Core has answered.
 - **Crash and power failure:** the spool is synced to disk once a second, and storing an event does not wait for that. If only Sentry is killed, no stored event is lost. A power failure can take about the last second; the next start reports that something may be missing, but not how much. Half-written events are cut off.
 - **Full or broken disk:** if the disk is full, an event can take the place of the oldest segment of a lower severity, which is counted as a gap; one event removes at most one segment. Otherwise new events are dropped and counted. It goes on by itself when the disk works again. What is stored can still be sent if it can be read.
 
@@ -937,7 +946,7 @@ message Event {
 }
 ```
 
-`via`, `device`, the two device-related classes (`dns_activity`, `device_inventory`), `host_inventory`, `agent_health`, `Container` and `package_status = UNKNOWN` are added in Phase 2, before events are stored in volume, even though some of their producers arrive later. The additions to messages are backward compatible. `StreamEvents` became bidirectional, so that Core can acknowledge while the stream is open; no release had used it. The heartbeat carries the state of each source.
+`via`, `device`, the two device-related classes (`dns_activity`, `device_inventory`), `host_inventory`, `agent_health`, `Container` and `package_status = UNKNOWN` are added in Phase 2, before events are stored in volume, even though some of their producers arrive later. The additions to messages are backward compatible. `StreamEvents` became bidirectional, so that Core can acknowledge while the stream is open; no release had used it. The heartbeat carries the state of each source. `ReportGaps` is new too, because the sequence numbers belong to the spool and a gap has none (§3.3.6).
 
 ### 4.2 Detection-as-Code
 
@@ -1526,6 +1535,9 @@ README roadmap and CHANGELOG must be updated in the same change that starts Phas
 - **Many events of one severity push out others:** who can cause many events of one severity, for example with failed logins or web requests, fills the spool while Core is unreachable. Then the oldest events of this severity and of all lower ones are removed, so an attacker can remove earlier traces of the same or a lower severity. Events of a higher severity stay. The gap shows the class, the time range and the number of what was removed, but not its content (§3.3.6).
 - **A local user can fill the disk:** then new events are dropped and counted. Before that, an event removes stored events of a lower severity to make room, so critical events are lost only when nothing lower is stored, or when the user takes the freed space faster than Sentry. Such a user can therefore make the spool give up its lower events (§3.3.6).
 - **A broken disk can hide losses:** if the disk takes no writes at all and Sentry ends before it works again, the gaps since then are lost too. The log of Sentry says that the disk failed (§3.3.6).
+- **The result of a command can be missing:** if Sentry ends while Turret works on a command or before Core has the result, or if more than 256 results wait, Core never gets it. Commands that still wait in Sentry are then not carried out. So Core must treat a command without a result as unknown. It may send it again: Turret answers `REFUSED_REPLAY` if the `command_id` was used (§2.2, §5.2).
+- **A slow kill delays the commands behind it:** Sentry waits for each answer before it sends the next command, so a kill that hangs for 30 s holds back a ban for that time. Who can make kills hang (§3.4.4) can delay bans that way, and the ban of an automation is valid for 120 s only (§2.2).
+- **A Core that acknowledges events without storing them** makes Sentry delete them. Sentry can only notice a number that it never sent (§3.3.6).
 - **Root on a protected host** can stop Sentry and Turret, edit their config and remove the nftables table for good. WatchTower turns this into a signal (heartbeat loss, FIM on `/etc/watchtower`, `DEAD` agent alert) but cannot prevent it.
 - **Clock jumps:** a backward wall-clock jump past a command's `expires_at` can revive already-pruned replay ids, so an old signed command could be accepted again if it is still within its (clock-relative) validity window.
 - **Clock set back while Turret is stopped:** the kernel still counts down the old timeouts and can end a ban early. The next start puts it back from `bans.json`. While Turret runs this does not happen, unless rewriting the set fails (§3.4.2).
