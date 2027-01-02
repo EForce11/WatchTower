@@ -1,6 +1,7 @@
 package spool
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"io/fs"
@@ -26,6 +27,8 @@ type memDisk struct {
 	rng   *rand.Rand
 
 	failWrite, failSync, failRead, failRemove, failTruncate error
+	full                                                    error            // when space is used up; nil: ENOSPC
+	space                                                   int64            // bytes of all files that fit; 0: any
 	killIn                                                  int              // operations until the kill; 0: none
 	onWrite                                                 func(rec []byte) // sees what goes to segments
 }
@@ -193,6 +196,11 @@ func (h *memHandle) WriteAt(p []byte, off int64) (int, error) {
 	n, err := len(p), h.d.failWrite
 	if err != nil {
 		n = h.d.rng.Intn(len(p)) // a short write
+	}
+	if grows := off + int64(n) - int64(len(h.f.data)); err == nil && h.d.space > 0 && grows > 0 {
+		if over := h.d.size() + grows - h.d.space; over > 0 {
+			n, err = max(0, n-int(over)), cmp.Or(h.d.full, error(errFullD))
+		}
 	}
 	if h.d.killIn == 1 { // dies in the middle
 		n = h.d.rng.Intn(n + 1)

@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
@@ -38,9 +40,31 @@ func (s *Spool) makeRoom(i int, need int64) bool {
 		if q == nil {
 			return false
 		}
-		s.evict(q)
+		if q.segs[0].last > s.acked {
+			s.fail(troubleFull, errFull)
+		}
+		s.evict(q, reasonFull)
 	}
 	return true
+}
+
+func isFull(err error) bool { return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) }
+
+// giveWay makes room on a full disk for an event of queue i. It removes one
+// segment, the oldest of the lowest severity, but none of severity i or higher.
+// It returns whether a file is gone. Without this, a local user who fills the
+// disk could make the spool drop critical events while it is full of others.
+func (s *Spool) giveWay(i int) bool {
+	if len(s.trash) > 0 {
+		return s.emptyTrash() // or every event would give up one more segment
+	}
+	for j := range i {
+		if q := &s.queues[j]; len(q.segs) > 0 {
+			s.evict(q, reasonDisk)
+			return len(s.trash) == 0
+		}
+	}
+	return false
 }
 
 // canFit returns whether need bytes fit if everything goes that may go.
@@ -67,17 +91,16 @@ func (s *Spool) acknowledged() *queue {
 }
 
 // evict removes the oldest segment of q and counts what was not acknowledged.
-func (s *Spool) evict(q *queue) {
+func (s *Spool) evict(q *queue, reason string) {
 	seg := q.segs[0]
 	if seg.last > s.acked {
-		s.fail(troubleFull, errFull)
-		s.lose(s.tally(seg)...)
+		s.lose(s.tally(seg, reason)...)
 	}
 	s.discard(q, 0)
 }
 
 // tally counts the events of seg that were not acknowledged, by class.
-func (s *Spool) tally(seg *segment) []gap {
+func (s *Spool) tally(seg *segment, reason string) []gap {
 	var gaps []gap
 	sc := scanner{r: reader{s.d, seg.name}, end: seg.size, mem: s.window()}
 	whole := uint64(0)
@@ -91,7 +114,7 @@ func (s *Spool) tally(seg *segment) []gap {
 			continue
 		}
 		class, at := describe(rec[headSize:])
-		g := gap{Reason: reasonFull, Class: class, Lost: 1, From: at, To: at}
+		g := gap{Reason: reason, Class: class, Lost: 1, From: at, To: at}
 		if at.IsZero() {
 			g.From, g.To = seg.from, seg.to
 		}

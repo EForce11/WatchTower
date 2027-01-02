@@ -194,11 +194,46 @@ func (m *model) append() {
 		ev.Time, at = nil, m.now
 	}
 	m.events = append(m.events, modelEvent{class: ev.Class, at: at, unsure: true})
+	check := m.watchRemovals(queueOf(ev.Severity), int64(proto.Size(ev)+headSize))
 	err := m.s.Append(ev)
+	check(err)
 	e := &m.events[id]
 	e.unsure, e.stored = false, err == nil
 	if err != nil {
 		m.dropped[ev.Class]++
+	}
+}
+
+// watchRemovals returns a check of what an Append removed because the disk was
+// full: at most one segment, and only of a lower severity.
+func (m *model) watchRemovals(queue int, size int64) func(error) {
+	if m.d.space == 0 || m.s.used+size > m.maxBytes || len(m.s.trash) > 0 {
+		return func(error) {}
+	}
+	var before [queues]int
+	lower := 0
+	for i := range m.s.queues {
+		before[i] = len(m.s.queues[i].segs)
+		if i < queue {
+			lower += before[i]
+		}
+	}
+	return func(err error) {
+		removed := 0
+		for i := range m.s.queues {
+			gone := before[i] - len(m.s.queues[i].segs)
+			if i < queue {
+				removed += gone
+			} else if gone > 0 {
+				m.t.Errorf("an event of queue %d removed a segment of queue %d", queue, i)
+			}
+		}
+		if removed > 1 {
+			m.t.Errorf("one event removed %d segments", removed)
+		}
+		if err != nil && errors.Is(err, errFullD) && lower > 0 && removed == 0 {
+			m.t.Errorf("an event of queue %d was dropped, and %d segments of lower ones are there", queue, lower)
+		}
 	}
 }
 
@@ -258,7 +293,7 @@ func (m *model) ack() {
 
 func (m *model) sync() {
 	if m.s.sync() != nil {
-		if m.d.failSync == nil && m.d.failWrite == nil && m.d.failRemove == nil {
+		if m.d.failSync == nil && m.d.space == 0 && m.d.failWrite == nil && m.d.failRemove == nil {
 			m.t.Error("sync failed on a good disk")
 		}
 		return
@@ -279,7 +314,7 @@ func (m *model) counted() (n uint64) {
 
 func (m *model) nowSynced() {
 	m.countSynced = m.counted()
-	m.failed = m.d.failWrite != nil || m.d.failSync != nil
+	m.failed = m.d.failWrite != nil || m.d.failSync != nil || m.d.space != 0
 	for i := range m.events {
 		m.events[i].synced = m.events[i].stored
 	}
@@ -300,7 +335,7 @@ func (m *model) report() {
 
 func (m *model) close() {
 	if err := m.s.Close(); err != nil {
-		if m.d.failSync == nil && m.d.failWrite == nil {
+		if m.d.failSync == nil && m.d.space == 0 && m.d.failWrite == nil {
 			m.t.Errorf("close: %v", err)
 		}
 		m.again = true
@@ -327,7 +362,7 @@ func (m *model) cutPower() {
 func (m *model) fault() {
 	m.heal()
 	m.failed = true
-	switch m.rng.Intn(6) {
+	switch m.rng.Intn(8) {
 	case 0:
 		m.d.failWrite = errFullD
 	case 1:
@@ -338,10 +373,13 @@ func (m *model) fault() {
 		m.d.failRead = errIO
 	case 4:
 		m.d.failRemove = errIO
+	case 5, 6: // somebody else fills the disk
+		m.d.space = m.d.size() + m.rng.Int63n(2000)
 	}
 }
 
 func (m *model) heal() {
+	m.d.space = 0
 	m.d.failWrite, m.d.failSync, m.d.failRead, m.d.failRemove, m.d.failTruncate = nil, nil, nil, nil, nil
 }
 
@@ -456,7 +494,7 @@ func (m *model) sum() *reported {
 			m.t.Errorf("gap %v", g)
 		}
 		switch g.Reason {
-		case reasonFull, reasonWrite:
+		case reasonFull, reasonDisk, reasonWrite:
 			r.counted[g.LostClass] += g.Lost
 			span(&r.from[g.LostClass], &r.to[g.LostClass], g.From.AsTime())
 			span(&r.from[g.LostClass], &r.to[g.LostClass], g.To.AsTime())

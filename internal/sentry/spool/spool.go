@@ -153,17 +153,29 @@ func (s *Spool) put(i int, rec []byte, at time.Time) (reason string, err error) 
 		s.fail(troubleFull, errFull)
 		return reasonFull, errFull
 	}
-	// The number is used up even if writing fails, because it may be on disk.
-	seq := s.next
-	s.next++
-	seal(rec, seq)
-	if err := s.write(&s.queues[i], seq, rec, at); err != nil {
-		s.fail(troubleWrite, err)
+	err = s.writeNext(i, rec, at)
+	if isFull(err) && s.next <= s.usable && s.giveWay(i) {
+		err = s.writeNext(i, rec, at)
+	}
+	if err != nil {
 		return reasonWrite, err
 	}
 	s.succeed(troubleWrite)
 	s.kick()
 	return "", nil
+}
+
+// writeNext writes a record with the next sequence. The number is used up even
+// if that fails, because it may be on disk.
+func (s *Spool) writeNext(i int, rec []byte, at time.Time) error {
+	seq := s.next
+	s.next++
+	seal(rec, seq)
+	err := s.write(&s.queues[i], seq, rec, at)
+	if err != nil {
+		s.fail(troubleWrite, err)
+	}
+	return err
 }
 
 func queueOf(sev synapsev1.Severity) int {
