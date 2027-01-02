@@ -113,3 +113,31 @@ func BenchmarkFullEngine(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkExpression measures what one expression can cost on 16 KiB of the text
+// that is worst for it: the ordinary ones, and the worst that the limit accepts.
+func BenchmarkExpression(b *testing.B) {
+	for _, tc := range []struct{ name, re, text string }{
+		{"union", expressions[0], "union all "},
+		{"or", expressions[1], "a "},
+		{"sleep", expressions[2], "a "},
+		{"command", expressions[3], "&"},
+		{"repeated word", `\w{20}!`, "u"},
+		{"optional parts", `(\w?\s?){15}!`, "a b "},
+		{"letters", `(?i)[\pL ;]{0,45}!`, "u"},
+		{"worst", `(?i)[\pL ;]{90}!`, "u"},
+	} {
+		match, err := regexpTest(tc.re)
+		if err != nil {
+			b.Fatal(err)
+		}
+		v := &value{text: strings.Repeat(tc.text, 16<<10/len(tc.text))}
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				if match(v) {
+					b.Fatal("it matches, so the rest of the text costs nothing")
+				}
+			}
+		})
+	}
+}

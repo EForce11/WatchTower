@@ -61,13 +61,18 @@ which events are meant, for example `class: authentication, auth.service: sshd`.
   separates parameters and what they hold cannot be told apart any more.
 - In `contains` and the like a `*` of SQL or a comment must be written `\*`.
 
-**Cost.** A client can send paths and queries of up to 16 KiB. An expression
-takes 0.3 to 1 ms for that on a fast machine, and `contains` almost nothing. So
-use `contains` where it is enough, and put `class` into the same selection as
-`re`, so that other events do not reach it. An expression that compiles to more
-than 100 instructions is an error. Ordinary ones have 15 to 80, but each
-counted repetition multiplies: `.{0,100}` alone has 200. The same limit holds
-for values with `?`. The pack may have 4 expressions (a test checks it), and
+**Cost.** A client can send paths and queries of up to 16 KiB. If the text is
+made for it, an ordinary expression takes 1 to 6 ms on a fast machine, a long
+list of alternatives the most, and `contains` almost nothing. So use `contains`
+where it is enough, and put `class` into the same selection as `re`, so that
+other events do not reach it.
+
+An expression that compiles to more than 100 instructions is an error. Ordinary
+ones have 15 to 80, but each counted repetition multiplies: `.{0,100}` alone has
+200. The same limit holds for values with `?`. It is no promise of speed:
+`[\pL ;]{90}` is accepted and takes 30 ms. Avoid repetitions of wide classes,
+and measure a new expression with `BenchmarkExpression`. The pack may have 4
+expressions (a test checks it), and
 `go test ./internal/rules -run '^$' -bench Pack` shows what it costs.
 
 ## Correlation
