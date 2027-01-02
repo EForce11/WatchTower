@@ -1,191 +1,173 @@
+// Package integration tests the parts of Sentry together, over real sockets.
 package integration
 
 import (
-	"bufio"
 	"context"
+	"fmt"
+	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/EForce11/WatchTower/internal/sentry/enroll"
+	"github.com/EForce11/WatchTower/internal/sentry/link"
+	"github.com/EForce11/WatchTower/internal/sentry/spool"
+	"github.com/EForce11/WatchTower/internal/testenv"
+	"github.com/EForce11/WatchTower/internal/testenv/fakecore"
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
 )
 
-// heartbeatWait derives the observation window from WT_HEARTBEAT_INTERVAL:
-// 1 immediate heartbeat + 7 ticks, plus slack. Defaults to 65s (10s interval).
-func heartbeatWait() time.Duration {
-	if v := os.Getenv("WT_HEARTBEAT_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d*7 + 2*time.Second
+func private(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil { // whatever the umask is
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func until(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); !done(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s: not within 30 s", what)
 		}
 	}
-	return 65 * time.Second
 }
 
-// buildBinary compiles ./cmd/<name> into dir and returns the binary path.
-// Building up front keeps compile time (slow on a cold CI cache) out of the
-// heartbeat observation window, and lets the test kill the real process
-// rather than a `go run` wrapper.
-func buildBinary(t *testing.T, dir, name string) string {
+// turret answers every command with APPLIED, like the real one on its socket.
+func turret(t *testing.T, path string) {
 	t.Helper()
-	out := filepath.Join(dir, name)
-	cmd := exec.Command("go", "build", "-o", out, "../../cmd/"+name)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build %s: %v\n%s", name, err, b)
-	}
-	return out
-}
-
-// waitForPort polls addr until it accepts TCP connections or timeout elapses.
-func waitForPort(t *testing.T, addr string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatalf("Core did not start listening on %s within %v", addr, timeout)
-}
-
-// hasVersionAndTier reports whether a Core heartbeat log line carries the
-// agent version and collector tier fields.
-func hasVersionAndTier(line string) bool {
-	return strings.Contains(line, "version=") && strings.Contains(line, "tier=")
-}
-
-// TestHeartbeatFlow tests end-to-end gRPC communication between
-// wt-core (server) and wt-sentry (client).
-//
-// Run with:
-//
-//	go test -v -timeout 90s ./test/integration/
-func TestHeartbeatFlow(t *testing.T) {
-	// Child processes inherit this; must be set before the wait is computed.
-	t.Setenv("WT_HEARTBEAT_INTERVAL", "1s")
-
-	waitDuration := heartbeatWait()
-
-	binDir := t.TempDir()
-	coreBin := buildBinary(t, binDir, "wt-core")
-	sentryBin := buildBinary(t, binDir, "wt-sentry")
-
-	// Overall test budget: waitDuration + 10 s buffer for startup/shutdown.
-	ctx, cancel := context.WithTimeout(context.Background(), waitDuration+10*time.Second)
-	defer cancel()
-
-	// Thread-safe heartbeat counter.
-	var mu sync.Mutex
-	heartbeatCount := 0
-	richCount := 0 // heartbeat lines carrying version= and tier=
-
-	// -------------------------------------------------------------------------
-	// 1. Start wt-core
-	// -------------------------------------------------------------------------
-	t.Log("Starting Core...")
-	coreCmd := exec.CommandContext(ctx, coreBin)
-
-	// Go's log package writes to stderr, so heartbeat lines appear on stderr.
-	coreStderr, err := coreCmd.StderrPipe()
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
-		t.Fatalf("Failed to get Core stderr pipe: %v", err)
+		t.Fatal(err)
 	}
-
-	if err := coreCmd.Start(); err != nil {
-		t.Fatalf("Failed to start Core: %v", err)
-	}
-	defer func() {
-		if coreCmd.Process != nil {
-			_ = coreCmd.Process.Kill()
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			var req synapsev1.TurretRequest
+			if synapsev1.ReadFrame(c, &req) == nil {
+				_ = synapsev1.WriteFrame(c, &synapsev1.TurretResponse{Result: synapsev1.TurretResult_TURRET_RESULT_APPLIED})
+			}
+			_ = c.Close()
 		}
 	}()
+}
 
-	t.Logf("Core PID: %d", coreCmd.Process.Pid)
+// TestDelivery enrolls a sensor at a fake Core and delivers events, heartbeats
+// and a command while the connection breaks and the sensor restarts. wt-core
+// takes the place of the fake one in v0.7, when it learns mTLS.
+func TestDelivery(t *testing.T) {
+	log := &testenv.LogBuffer{}
+	logger := slog.New(slog.NewTextHandler(log, nil))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(log.String())
+		}
+	})
+	core := fakecore.Start(t, fakecore.Options{})
+	stateDir, spoolDir := private(t), private(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	id, err := enroll.Enroll(ctx, enroll.Options{
+		Address: core.Address(), Token: core.Token(), CAFingerprint: core.Fingerprint(), StateDir: stateDir, Version: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(private(t), "turret.sock")
+	turret(t, socket)
 
-	// Scan Core's stderr for heartbeat log lines in the background.
-	go func() {
-		scanner := bufio.NewScanner(coreStderr)
-		for scanner.Scan() {
-			line := scanner.Text()
-			t.Log("[core]", line)
-			if strings.Contains(line, "Heartbeat from") {
-				mu.Lock()
-				heartbeatCount++
-				if hasVersionAndTier(line) {
-					richCount++
-				}
-				count := heartbeatCount
-				mu.Unlock()
-				t.Logf("Heartbeat received (count: %d)", count)
+	// start runs a sensor and returns what ends it.
+	start := func() (*spool.Spool, func()) {
+		s, err := spool.Open(spoolDir, 16<<20, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		l := &link.Link{Address: core.Address(), StateDir: stateDir, Version: "test", Spool: s, Turret: socket, Log: logger}
+		go func() { done <- l.Run(ctx) }()
+		return s, func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Error(err)
 			}
 		}
-	}()
+	}
+	total := 0
+	add := func(s *spool.Spool, n int) {
+		t.Helper()
+		for range n {
+			total++
+			if err := s.Append(&synapsev1.Event{EventId: fmt.Sprint(total), Time: timestamppb.Now(), Severity: synapsev1.Severity_SEVERITY_LOW}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	all := func() bool {
+		seen := map[string]bool{}
+		for _, ev := range core.Events() {
+			seen[ev.GetEventId()] = true
+		}
+		return len(seen) == total
+	}
 
-	// Wait until Core accepts connections before starting Sentry.
-	waitForPort(t, "127.0.0.1:50051", 10*time.Second)
+	s, stop := start()
+	until(t, "a heartbeat", func() bool { return len(core.Heartbeats()) > 0 })
+	if h := core.Heartbeats()[0]; h.GetAgentId() != id.AgentID || h.GetAgentVersion() != "test" {
+		t.Fatalf("heartbeat %v", h)
+	}
+	add(s, 3000)
+	until(t, "the first events", all)
+	core.CloseConnections()
+	add(s, 3000)
+	until(t, "the events after a break", all)
+	core.Acknowledge(false)
+	n := len(core.Batches())
+	add(s, 100)
+	until(t, "batches without an acknowledgement", func() bool { return len(core.Batches()) > n })
+	stop()
+	core.Acknowledge(true)
+	s, stop = start()
+	defer stop()
+	add(s, 3000)
+	until(t, "the events after a restart", all)
 
-	// -------------------------------------------------------------------------
-	// 2. Start wt-sentry
-	// -------------------------------------------------------------------------
-	t.Log("Starting Sentry...")
-	sentryCmd := exec.CommandContext(ctx, sentryBin)
+	deliverCommand(t, core)
+}
 
-	// Capture Sentry stderr for visibility (optional but helpful for debugging).
-	sentryStderr, err := sentryCmd.StderrPipe()
+func deliverCommand(t *testing.T, core *fakecore.Core) {
+	t.Helper()
+	payload, err := proto.Marshal(&synapsev1.CommandPayload{CommandId: "command-1"})
 	if err != nil {
-		t.Fatalf("Failed to get Sentry stderr pipe: %v", err)
+		t.Fatal(err)
 	}
-
-	if err := sentryCmd.Start(); err != nil {
-		t.Fatalf("Failed to start Sentry: %v", err)
+	core.SendCommand(&synapsev1.SignedCommand{Payload: payload})
+	until(t, "the result", func() bool { return len(core.Results()) > 0 })
+	r := core.Results()[0]
+	if r.GetCommandId() != "command-1" {
+		t.Fatalf("result %v", r)
 	}
-	defer func() {
-		if sentryCmd.Process != nil {
-			_ = sentryCmd.Process.Kill()
+	// Only root may be Turret, and a test normally is not root.
+	if os.Geteuid() == 0 {
+		if r.GetResult() != synapsev1.TurretResult_TURRET_RESULT_APPLIED {
+			t.Fatalf("result %v", r)
 		}
-	}()
-
-	t.Logf("Sentry PID: %d", sentryCmd.Process.Pid)
-
-	go func() {
-		scanner := bufio.NewScanner(sentryStderr)
-		for scanner.Scan() {
-			t.Log("[sentry]", scanner.Text())
-		}
-	}()
-
-	// -------------------------------------------------------------------------
-	// 3. Wait for heartbeats
-	// -------------------------------------------------------------------------
-	// Sentry sends 1 immediate heartbeat + 1 per interval.
-	// With 1s interval: 1 + 7 ticks in 8 s = 8 heartbeats. We assert ≥ 6 for variance.
-	t.Logf("Waiting %v for heartbeats...", waitDuration)
-	time.Sleep(waitDuration)
-
-	// -------------------------------------------------------------------------
-	// 4. Verify heartbeat count
-	// -------------------------------------------------------------------------
-	mu.Lock()
-	count := heartbeatCount
-	rich := richCount
-	mu.Unlock()
-
-	t.Logf("Final heartbeat count: %d", count)
-
-	if count < 6 {
-		t.Errorf("Expected at least 6 heartbeats, got %d", count)
-	}
-	if rich != count {
-		t.Errorf("Expected every heartbeat log line to contain version= and tier=, got %d of %d", rich, count)
-	}
-
-	// Shutdown happens in the deferred Kill calls above.
-	if !t.Failed() {
-		t.Log("✅ Integration test passed")
+	} else if r.GetResult() != synapsev1.TurretResult_TURRET_RESULT_FAILED || !strings.Contains(r.GetDetail(), "was not sent") {
+		t.Fatalf("result %v", r)
 	}
 }
