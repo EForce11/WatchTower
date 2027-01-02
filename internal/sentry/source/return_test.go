@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -359,4 +360,38 @@ func TestFileRotatedWhileAway(t *testing.T) {
 	must(t, os.Rename(dir+".away", dir))
 	wantTexts(t, s, "one", "two", "three")
 	noGap(t, s)
+}
+
+// A file that is given up is older than what comes, also when its entry in
+// done is gone.
+func TestMoveOnRemembersWhatItGivesUp(t *testing.T) {
+	path := newLog(t, "one\n")
+	tl := testFile(t, path).newTail(&sink{})
+	d, err := openDir(filepath.Dir(path), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	f, st, err := d.open(filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl.cur = &reader{f: f, id: idOf(&st), key: path, changed: timeOf(st.Mtim)}
+	tl.older = map[fileID]time.Time{}
+	defer tl.close()
+	must(t, os.Rename(path, path+".1"))
+	write(t, path, "new\n")
+	at, err := d.stat(filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tl.moveOn(context.Background(), d, &at, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := tl.older[idOf(&st)]; tl.cur.id == idOf(&st) || !ok || !got.Equal(timeOf(st.Mtim)) {
+		t.Errorf("older %v, want the file that was left", tl.older)
+	}
+	if err := f.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the file that was left is still open: %v", err)
+	}
 }

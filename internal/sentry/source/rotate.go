@@ -312,7 +312,6 @@ func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (
 		err = t.retire(ctx)
 	} else {
 		t.remember(t.cur)
-		_ = t.cur.f.Close()
 	}
 	if err != nil {
 		_ = next.f.Close()
@@ -325,6 +324,9 @@ func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (
 			t.older[left.id] = timeOf(st.Mtim)
 		}
 		t.olderAsOf = time.Time{}
+	}
+	if !keep {
+		_ = left.f.Close()
 	}
 	next.form = left.form
 	t.cur, t.rotatedAt = next, time.Time{}
