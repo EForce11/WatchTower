@@ -30,7 +30,7 @@ const (
 	idB = "3a2d7e5b-8a8b-4b0e-9a77-6d4f5e1c9b02"
 )
 
-const samples = "match: []\nno_match: []\n"
+const noSamples = "match: []\nno_match: []\n"
 
 func detRule(id, level, scope, field string) string {
 	s := "title: T\nid: " + id + "\nlevel: " + level + "\ndetection:\n  sel:\n    " + field + ": x\n  condition: sel\n"
@@ -41,7 +41,7 @@ func detRule(id, level, scope, field string) string {
 }
 
 func corrRule(id, target string) string {
-	return "title: C\nid: " + id + "\nlevel: low\ncorrelation:\n  type: event_count\n  rules: [" + target + "]\n"
+	return "title: C\nid: " + id + "\nlevel: low\ncorrelation:\n  type: event_count\n  rules: [" + target + "]\n  group-by: [src.ip]\n  timespan: 60s\n  condition: { gte: 5 }\n"
 }
 
 var testMapping = map[string]string{"class": "class", "src.ip": "src.ip"}
@@ -53,27 +53,27 @@ func TestValidateRules(t *testing.T) {
 		wantErr string // empty: no error
 	}{
 		{"valid", map[string]string{
-			"a.yml": detRule(idA, "low", "agent", "class"), "a.samples.yml": samples,
-			"b.yml": corrRule(idB, idA), "b.samples.yml": samples,
+			"a.yml": detRule(idA, "low", "agent", "class"), "a.samples.yml": noSamples,
+			"b.yml": corrRule(idB, idA), "b.samples.yml": noSamples,
 		}, ""},
 		{"duplicate id", map[string]string{
-			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": samples,
-			"b.yml": detRule(idA, "low", "", "class"), "b.samples.yml": samples,
+			"a.yml": detRule(idA, "low", "", "class"), "a.samples.yml": noSamples,
+			"b.yml": detRule(idA, "low", "", "class"), "b.samples.yml": noSamples,
 		}, "a.yml"},
 		{"bad uuid", map[string]string{
-			"a.yml": detRule("not-a-uuid", "low", "", "class"), "a.samples.yml": samples,
+			"a.yml": detRule("not-a-uuid", "low", "", "class"), "a.samples.yml": noSamples,
 		}, "uuid"},
 		{"bad level", map[string]string{
-			"a.yml": detRule(idA, "severe", "", "class"), "a.samples.yml": samples,
+			"a.yml": detRule(idA, "severe", "", "class"), "a.samples.yml": noSamples,
 		}, "level"},
 		{"bad scope", map[string]string{
-			"a.yml": detRule(idA, "low", "cloud", "class"), "a.samples.yml": samples,
+			"a.yml": detRule(idA, "low", "cloud", "class"), "a.samples.yml": noSamples,
 		}, "scope"},
 		{"unmapped field", map[string]string{
-			"a.yml": detRule(idA, "low", "", "bogus.field|contains"), "a.samples.yml": samples,
+			"a.yml": detRule(idA, "low", "", "bogus.field|contains"), "a.samples.yml": noSamples,
 		}, "bogus.field"},
 		{"unknown correlation target", map[string]string{
-			"b.yml": corrRule(idB, idA), "b.samples.yml": samples,
+			"b.yml": corrRule(idB, idA), "b.samples.yml": noSamples,
 		}, idA},
 		{"missing samples", map[string]string{
 			"a.yml": detRule(idA, "low", "", "class"),
@@ -95,10 +95,9 @@ func TestValidateRules(t *testing.T) {
 				fsys[k] = &fstest.MapFile{Data: []byte(v)}
 			}
 			rs, err := LoadDir(fsys)
-			if err != nil {
-				t.Fatalf("LoadDir: %v", err)
+			if err == nil {
+				err = ValidateRules(rs, testMapping, fsys)
 			}
-			err = ValidateRules(rs, testMapping, fsys)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
