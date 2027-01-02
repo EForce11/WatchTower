@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,8 +40,9 @@ type sampleStep struct {
 
 // RunSamples evaluates the samples of a rule file and returns all problems
 // joined. Each entry runs on an engine of its own. A rule without a finding of
-// its own must match instead. Rules of Core run too. If a file has several
-// rules, one of them is enough.
+// its own must match instead. If a file has several rules, each of them needs an
+// entry that it matches. Rules of Core run here too, and the tier has all that a
+// rule can require, so no rule is left out.
 func RunSamples(fsys fs.FS, rulePath string) error {
 	rules, mapping, err := load(fsys)
 	if err != nil {
@@ -51,6 +53,7 @@ func RunSamples(fsys fs.FS, rulePath string) error {
 		return err
 	}
 	var errs []error
+	matched := map[string]bool{} // by ID
 	for _, section := range []struct {
 		samples []sample
 		want    bool
@@ -60,21 +63,30 @@ func RunSamples(fsys fs.FS, rulePath string) error {
 			if err != nil {
 				return err
 			}
-			title := e.run(rulePath, entry.steps)
-			if section.want && title == "" {
+			found := e.run(rulePath, entry.steps)
+			if section.want && len(found) == 0 {
 				errs = append(errs, fmt.Errorf("%s: line %d: no finding", samplesPath(rulePath), entry.line))
 			}
-			if !section.want && title != "" {
-				errs = append(errs, fmt.Errorf("%s: line %d: a finding of %q", samplesPath(rulePath), entry.line, title))
+			for _, r := range found {
+				if section.want {
+					matched[r.ID] = true
+				} else {
+					errs = append(errs, fmt.Errorf("%s: line %d: a finding of %q", samplesPath(rulePath), entry.line, r.Title))
+				}
 			}
+		}
+	}
+	for i := range rules {
+		if r := &rules[i]; r.Path == rulePath && !matched[r.ID] {
+			errs = append(errs, fmt.Errorf("%s: %q: no entry of \"match\" gives a finding of this rule", samplesPath(rulePath), r.Title))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// run evaluates the events of a sample. It returns the title of the first rule
-// of the file that gave a finding, or "".
-func (e *Engine) run(rulePath string, steps []sampleStep) string {
+// run evaluates the events of a sample. It returns the rules of the file that
+// gave a finding, or that matched if they are silent.
+func (e *Engine) run(rulePath string, steps []sampleStep) (found []*activeRule) {
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, s := range steps {
 		now = now.Add(s.after)
@@ -84,21 +96,16 @@ func (e *Engine) run(rulePath string, steps []sampleStep) string {
 			}
 			findings, occurs := e.eval(now, now, "", s.event)
 			for j, r := range e.rules {
-				if r.Path != rulePath {
+				if r.Path != rulePath || slices.Contains(found, r) {
 					continue
 				}
-				if r.silent && occurs[j] {
-					return r.Title
-				}
-				for k := range findings {
-					if findings[k].RuleID == r.ID {
-						return r.Title
-					}
+				if r.silent && occurs[j] || slices.ContainsFunc(findings, func(f Finding) bool { return f.RuleID == r.ID }) {
+					found = append(found, r)
 				}
 			}
 		}
 	}
-	return ""
+	return found
 }
 
 func samplesPath(rulePath string) string {
