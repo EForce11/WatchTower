@@ -317,7 +317,7 @@ var (
 // line is refused; a header that holds one address cannot be told apart.
 func parseCLF(line string, cut bool) (a access, ok bool) {
 	peer, user, ok := clfPeer(line)
-	if !ok {
+	if !ok || user > len(line) { // nothing follows ident "-"
 		return a, false
 	}
 	a.peer = peer
