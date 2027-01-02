@@ -18,9 +18,12 @@ var (
 
 // IDFromCgroup returns the ID of the container in which a process with this
 // cgroup path runs, or "" if it runs in none or the ID is not known. A conmon
-// that watches a container does not run in it. An ID is taken only from outside
-// user@N.service: below it the cgroups belong to the user, who can give them
-// any name.
+// that watches a container does not run in it.
+//
+// An ID is taken only from where a container runtime of the host puts it. Root
+// in a guest, the owner of a delegated service and a user below
+// user@N.service name the cgroups below their own as they like, and could give
+// them the ID of another container.
 func IDFromCgroup(path string) string {
 	if !InContainer(path) {
 		return ""
@@ -28,10 +31,44 @@ func IDFromCgroup(path string) string {
 	if _, ok := Conmon(path); ok {
 		return ""
 	}
-	if m := anyID.FindStringSubmatch(path); m != nil && !ofUser(strings.Split(path[1:], "/")) {
-		return m[1]
+	parts := strings.Split(path[1:], "/")
+	for i, p := range parts {
+		if m := anyID.FindStringSubmatch(p); m != nil {
+			if !placedByRuntime(parts[:i], p) {
+				return ""
+			}
+			return m[1]
+		}
 	}
 	return ""
+}
+
+// placedByRuntime reports whether a runtime of the host made the cgroup name
+// below these parents: slices and the parents that runtimes make.
+func placedByRuntime(parents []string, name string) bool {
+	// Quadlet of Podman puts the container below the service.
+	if n := len(parents); n > 1 && strings.HasPrefix(name, "libpod-payload-") &&
+		strings.HasSuffix(parents[n-1], ".service") {
+		return parents[0] == "system.slice" && !slices.ContainsFunc(parents[:n-1], func(p string) bool { return !isSlice(p) })
+	}
+	kubernetes := len(parents) > 0 && strings.HasPrefix(parents[0], "kubepods")
+	for _, p := range parents {
+		plain := !strings.Contains(p, ".")
+		switch {
+		case isSlice(p):
+		case p == "docker" || p == "libpod_parent":
+		case plain && (strings.HasPrefix(p, "kubepods") || strings.HasPrefix(p, "pod")):
+		case kubernetes && (p == "besteffort" || p == "burstable"):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isSlice reports whether p is a slice of the host: not one of a guest.
+func isSlice(p string) bool {
+	return strings.HasSuffix(p, ".slice") && !strings.HasPrefix(p, "lxc") && !strings.HasPrefix(p, "machine-")
 }
 
 // InContainer reports whether a part of the cgroup path belongs to a container.
@@ -56,7 +93,7 @@ func Conmon(path string) (id string, ok bool) {
 	if m == nil || !conmonParents(parts[:len(parts)-1]) {
 		return "", false
 	}
-	if ofUser(parts) {
+	if slices.ContainsFunc(parts, userManager.MatchString) {
 		return "", true
 	}
 	return m[1], true
@@ -79,8 +116,4 @@ func conmonParents(parts []string) bool {
 
 func ofContainer(part string) bool {
 	return containerPart.MatchString(part) || anyID.MatchString(part)
-}
-
-func ofUser(parts []string) bool {
-	return slices.ContainsFunc(parts, userManager.MatchString)
 }
