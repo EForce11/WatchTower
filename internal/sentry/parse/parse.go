@@ -38,9 +38,12 @@ func NewID(t time.Time, agentID, sourceName, pos string, n int) string {
 
 // clean makes text of a log valid UTF-8 of at most limit bytes without control
 // characters.
-func clean(s string, limit int) string {
+func clean(s string, limit int) string { return cleanBut(s, utf8.RuneError, limit) }
+
+// cleanBut is clean, but keeps one control character.
+func cleanBut(s string, keep rune, limit int) string {
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) && r != keep {
 			return utf8.RuneError
 		}
 		return r
