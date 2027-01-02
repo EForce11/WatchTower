@@ -268,8 +268,8 @@ func TestFileEmptyRotatedIsFollowed(t *testing.T) {
 	noGap(t, s)
 }
 
-// logrotate without delaycompress: the compressed file is still written and
-// does not have its time yet.
+// logrotate without delaycompress: while the compressed file is written, the
+// original is still there, so reading goes on. Later only the copy is left.
 func TestFileGzipStillWritten(t *testing.T) {
 	path := newLog(t, "")
 	f, s := testFile(t, path), &sink{}
@@ -284,11 +284,12 @@ func TestFileGzipStillWritten(t *testing.T) {
 	write(t, path+".1.gz", "half of a gzip file")
 	write(t, path, "new\n")
 	release()
-	looked(t, f, 10)
-	wantTexts(t, s, "one")
-	noGap(t, s)
-	aged(t, path+".1.gz", 1) // done: it gets the time of the original
 	wantTexts(t, s, "one", "new")
+	aged(t, path+".1.gz", 1) // done: it gets the time of the original
+	must(t, os.Remove(path+".1"))
+	looked(t, f, 10)
+	write(t, path, "more\n")
+	wantTexts(t, s, "one", "new", "more")
 	noGap(t, s)
 }
 
