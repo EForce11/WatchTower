@@ -25,6 +25,7 @@ const (
 var paths = map[string]func(ev *synapsev1.Event) string{
 	"class":        func(ev *synapsev1.Event) string { return word(ev.GetClass().String(), "EVENT_CLASS_") },
 	"auth.service": func(ev *synapsev1.Event) string { return ev.GetAuth().GetService() },
+	"auth.method":  func(ev *synapsev1.Event) string { return ev.GetAuth().GetMethod() },
 	"auth.outcome": func(ev *synapsev1.Event) string {
 		return word(ev.GetAuth().GetOutcome().String(), "AUTH_OUTCOME_")
 	},

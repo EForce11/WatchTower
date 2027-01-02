@@ -3,6 +3,9 @@
 class: class
 auth.service: auth.service
 auth.outcome: auth.outcome
+auth.method: auth.method
+# Only of summaries of sudo ("3 incorrect password attempts").
+auth.attempts: attrs.attempts
 src.ip: src.ip
 user.name: user.name
 process.exe: process.exe
