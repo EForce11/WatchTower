@@ -525,7 +525,10 @@ func (x *StreamEventsRequest) GetBatch() *EventBatch {
 type StreamEventsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Highest batch_seq Core has durably accepted, with every batch before it. It
-	// is never above the highest one that the agent sent on this stream.
+	// counts over all streams of the agent, so it can be one of an earlier stream.
+	// It is never above the highest one that the agent has sent since it started.
+	// Core cannot see a restart of the agent, so it answers only after a batch
+	// arrived on this stream.
 	LastBatchSeq  uint64 `protobuf:"varint,1,opt,name=last_batch_seq,json=lastBatchSeq,proto3" json:"last_batch_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
