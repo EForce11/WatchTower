@@ -170,7 +170,7 @@ func (t *tail) isDone(d *dir, name string, id fileID) bool {
 // doneAt returns how far the file f was read, if it was read before.
 func (t *tail) doneAt(id fileID, f *os.File) (int64, bool) {
 	for i := len(t.done) - 1; i >= 0; i-- {
-		if t.done[i].id == id && t.done[i].at.matches(f) {
+		if t.done[i].id == id && t.done[i].at.isFile(f) {
 			return t.done[i].at.off, true
 		}
 	}
@@ -181,8 +181,7 @@ func (t *tail) doneAt(id fileID, f *os.File) (int64, bool) {
 // file can come back to Path.
 func (t *tail) goOn(r *reader) {
 	if t.old != nil && t.old.id == r.id {
-		p := filePosition{t.old.id.ino, t.old.off, hashOf(t.old.last)}
-		if p.matches(r.f) {
+		if p := t.old.position(); p.matches(r.f) {
 			r.moveTo(p.off)
 			_ = t.old.f.Close()
 			t.old = nil
@@ -445,7 +444,7 @@ func (t *tail) dropOld(ctx context.Context) error {
 
 // forgetOld closes the old file.
 func (t *tail) forgetOld() {
-	t.Positions.Set(t.old.key, donePrefix+t.old.position())
+	t.Positions.Set(t.old.key, donePrefix+t.old.position().String())
 	_ = t.old.f.Close()
 	t.old = nil
 }
@@ -464,7 +463,7 @@ func (t *tail) remember(r *reader) {
 	if unix.Fstat(int(r.f.Fd()), &st) != nil { //nolint:gosec // a descriptor fits
 		return
 	}
-	f := readFile{id: r.id, at: filePosition{r.id.ino, r.off, hashOf(r.last)}, changed: timeOf(st.Mtim)}
+	f := readFile{id: r.id, at: *r.position(), changed: timeOf(st.Mtim)}
 	t.done = append(t.done, f)
 	t.done = t.done[max(0, len(t.done)-maxDone):]
 }
@@ -483,7 +482,7 @@ func (t *tail) missing(ctx context.Context, more bool) error {
 	t.remember(t.cur)
 	// What comes back is treated as after a restart: the log may have been
 	// rotated meanwhile.
-	t.saved = &filePosition{t.cur.id.ino, t.cur.off, hashOf(t.cur.last)}
+	t.saved = t.cur.position()
 	_ = t.cur.f.Close()
 	t.cur, t.missingAt = nil, time.Time{}
 	return nil

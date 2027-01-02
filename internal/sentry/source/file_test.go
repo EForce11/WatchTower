@@ -96,7 +96,10 @@ func posOf(t *testing.T, path string, off int) string {
 	data, err := os.ReadFile(path)
 	must(t, err)
 	sum := sha256.Sum256(data[max(0, off-64):off])
-	return fmt.Sprintf("%d:%d:%x", inodeOf(t, path), off, sum[:4])
+	f, err := os.Open(path)
+	must(t, err)
+	defer func() { _ = f.Close() }()
+	return fmt.Sprintf("%d:%d:%x:%d", inodeOf(t, path), off, sum[:4], birthOf(f))
 }
 
 func texts(s *sink) []string {

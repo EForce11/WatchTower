@@ -395,3 +395,38 @@ func TestMoveOnRemembersWhatItGivesUp(t *testing.T) {
 		t.Errorf("the file that was left is still open: %v", err)
 	}
 }
+
+// On ext4 a new file can get the inode of one that was removed. At offset 0
+// there is no content to compare.
+func TestFileInodeUsedAgain(t *testing.T) {
+	for name, birth := range map[string]int64{"another file": 1, "time unknown": 0} {
+		t.Run(name, func(t *testing.T) {
+			path := newLog(t, "new\n")
+			f, s := testFile(t, path), &sink{}
+			f.Positions.Set(path, (&filePosition{ino: inodeOf(t, path), hash: hashOf(nil), birth: birth}).String())
+			followFile(t, f, s)
+			wantTexts(t, s, "new")
+			wantGap(t, s, path, "no longer there")
+		})
+	}
+}
+
+// The same for a file that was finished while it was empty.
+func TestDoneInodeUsedAgain(t *testing.T) {
+	path := newLog(t, "new\n")
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	id := fileID{ino: inodeOf(t, path)}
+	tl := testFile(t, path).newTail(&sink{})
+	tl.done = []readFile{{id: id, at: filePosition{ino: id.ino, hash: hashOf(nil), birth: 1}}}
+	if _, ok := tl.doneAt(id, f); ok {
+		t.Error("another file counts as read")
+	}
+	tl.done[0].at.birth = birthOf(f)
+	if _, ok := tl.doneAt(id, f); !ok && birthOf(f) != 0 {
+		t.Error("the same file does not count as read")
+	}
+}

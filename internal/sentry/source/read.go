@@ -33,6 +33,9 @@ type reader struct {
 	head, last []byte
 	discarding bool // in the rest of a line that was cut
 
+	birth     int64 // see birthOf
+	birthRead bool
+
 	// Whether a writer still uses the file: its size, and when that grew.
 	size     int64
 	grownAt  time.Time
@@ -232,7 +235,7 @@ func (t *tail) emit(ctx context.Context, r *reader, line []byte) error {
 	if !ok {
 		return nil
 	}
-	rec.Pos, rec.Cut = r.position(), r.discarding
+	rec.Pos, rec.Cut = r.position().String(), r.discarding
 	start := t.now()
 	err := t.out.Record(ctx, rec)
 	t.blocked += t.now().Sub(start)
