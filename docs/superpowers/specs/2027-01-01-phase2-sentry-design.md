@@ -135,7 +135,7 @@ source → parser → WES event → rules → detection
 
 ## 6. Connection to Core
 
-- **Enrollment client:** creates an ECDSA P-256 key (`/var/lib/watchtower-sentry/agent.key`, `0600`), sends a CSR with the one-time token and checks Core by the CA fingerprint that comes with the token. Without a matching fingerprint it does not send the token.
+- **Enrollment client:** creates an ECDSA P-256 key, sends a CSR with the one-time token and checks Core by the CA fingerprint that comes with the token. Without a matching fingerprint it does not send the token. The token comes from standard input or a file, never from an argument. The identity is a folder `identity-<number>/` (`0700`) in `/var/lib/watchtower-sentry` with `agent.key`, `agent.crt`, `ca.crt`, `agent.id` and `server.name` (`0600`); the symbolic link `identity` names the current one and is replaced in one step. The enrollment runs only as the owner of the state folder.
 - **mTLS only** (TLS 1.3). The unencrypted connection of today is removed, also as an option.
 - **Spool** (`internal/sentry/spool`): segment files of 1 MiB with a checksum per record, one queue per severity, and one sequence number over all. Sending merges the queues by sequence. When 256 MB are reached, the oldest segment of the lowest severity is removed, and time range, class and count are kept and reported. A damaged tail after a crash is cut off and counted. Data is synced every second, so a power failure can lose the last second.
 - **Delivery** is at least once; Core removes duplicates by `event_id`. Reconnection waits 1 s to 5 min with jitter.
