@@ -81,6 +81,7 @@ func TestFileOldEnds(t *testing.T) {
 	path, f, s, _ := moved(t, func(f *File) { f.keep = 500 * time.Millisecond })
 	write(t, path+".1", "half")
 	wantTexts(t, s, "one", "new", "half")
+	wantCut(t, s, false, false, true)
 	waitFor(t, func() bool { return openDescriptors(t, path) == 1 })
 	if got := f.Positions.Get(path + "#old"); !strings.HasPrefix(got, "done:") {
 		t.Errorf("position of the old file %q", got)

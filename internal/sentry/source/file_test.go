@@ -235,6 +235,18 @@ func TestFileLongLine(t *testing.T) {
 		t.Errorf("cut %d, skipped %d", cut, skipped)
 	}
 	noGap(t, s)
+	wantCut(t, s, true, false, false)
+}
+
+func wantCut(t *testing.T, s *sink, want ...bool) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.records {
+		if s.records[i].Cut != want[i] {
+			t.Errorf("record %d %.20q: Cut %v", i, s.records[i].Text, s.records[i].Cut)
+		}
+	}
 }
 
 // A line that never ends is one cut record, also across a restart.

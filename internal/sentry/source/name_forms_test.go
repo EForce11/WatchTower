@@ -25,7 +25,9 @@ func TestRotationForms(t *testing.T) {
 		{"lumberjack", "access.log", []string{"access-2027-01-02T10-15-40.456.log", "access-2027-01-02T10-15-40.457.log.gz"}},
 		{"caddy after the extension", "access.log", []string{"access.log-2027-01-02T10-15-40.456-size", "access.log-2027-01-03T10-15-40.456-size"}},
 		{"log4j2, ascending", "access.log", []string{"access.log.1@1", "access.log.2@2", "access.log.3@3"}},
-		{"ascending, two", "access.log", []string{"access.log.9@1", "access.log.10@2"}},
+		{"two prove nothing", "access.log", []string{"access.log.10@2", "access.log.9@1"}},
+		{"logrotate, late line in the older one", "access.log", []string{"access.log.2@9", "access.log.1@7"}},
+		{"one pair of three against it", "access.log", []string{"access.log.3@9", "access.log.2@8", "access.log.1@8"}},
 		{"late line", "access.log", []string{"access.log.3@5", "access.log.2@9", "access.log.1@7"}},
 		{"old", "messages", []string{"messages-old@1", "messages.old@2"}},
 	} {

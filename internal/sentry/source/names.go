@@ -80,8 +80,9 @@ func rotationOf(base, name string) (rotation, bool) {
 }
 
 // setDirections finds out whether the numbers of the files grow with time. The
-// names do not say it, so the times of change of neighbors do. A late line can
-// mislead one pair; without a majority the numbers are those of logrotate.
+// names do not say it, so the times of change do. Only if at least three files
+// all say so: with two, a late line in the older one of logrotate, by far the
+// most common, would turn the order around.
 func setDirections(files []rotatedFile) {
 	for _, infix := range []bool{false, true} {
 		var same []*rotatedFile
@@ -91,13 +92,13 @@ func setDirections(files []rotatedFile) {
 			}
 		}
 		slices.SortFunc(same, func(a, b *rotatedFile) int { return cmp.Compare(a.form.number, b.form.number) })
-		up := 0
+		ascending := len(same) >= 3
 		for i := 1; i < len(same); i++ {
-			up += timeOf(same[i].st.Mtim).Compare(timeOf(same[i-1].st.Mtim))
+			ascending = ascending && timeOf(same[i].st.Mtim).After(timeOf(same[i-1].st.Mtim))
 		}
 		for i := range files {
 			if f := &files[i]; f.form.infix == infix {
-				f.form.ascending = up > 0
+				f.form.ascending = ascending
 			}
 		}
 	}
