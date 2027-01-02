@@ -1,0 +1,43 @@
+# What only scanners and bots ask for. These are examples of what is often seen, no
+# list of all holes, and one request says only that somebody tried.
+#
+# Ordinary requests that come near it, and what keeps them out:
+#   - files of these names in a repository, in WebDAV or in File Browser
+#   - a search for such a text in code, notes, logs or Nextcloud
+# Left out, because ordinary programs ask for it: "/cgi-bin/luci/;stok=" (the web
+# pages of routers by TP-Link, and old OpenWrt) and "/actuator/env" (Spring Boot
+# Admin). "/boaform/" and "/HNAP1" belong to the web pages of some other routers. Who
+# reaches such a router through the web server of this host gets findings.
+title: Request for a known hole
+id: 7b1f0c52-6a0e-4d0b-9f6c-2f4a86d3b9e1
+logsource: { category: webserver }
+detection:
+  web: { class: http_activity }
+  path:
+    - http.path|endswith: /.env
+    - http.path|contains: [/.git/config, /.git/HEAD, /.aws/credentials, eval-stdin.php, /boaform/, /HNAP1, /wp-config.php., /.ssh/id_, '${jndi:']
+  stored:
+    http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/, /_edit/, /_new/,
+      /media/, /contents/, /files/, /api/resources/]
+  agent: { http.user_agent|contains: '${jndi:' }
+  query: { http.query|contains: ['${jndi:', 'php://input', 'php://filter', auto_prepend_file] }
+  thinkphp: { http.query|contains|all: [invokefunction, think] }
+  # Somebody looks for such a text in code or notes, or in the logs with Grafana or
+  # Loki. Only a path that is no file of PHP counts: PHP ignores what follows it.
+  search_code:
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|startswith: 'q=' }
+    - { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: '&q=' }
+  search_logs:
+    - { http.path|endswith: /explore, http.query|startswith: ['panes=', 'left='] }
+    - { http.path|endswith: /explore, http.query|contains: ['&panes=', '&left='] }
+    - { http.path|contains: /loki/api/, http.query|startswith: 'query=' }
+    - { http.path|contains: /loki/api/, http.query|contains: '&query=' }
+    - { http.path|endswith: /api/ds/query, http.query|startswith: 'ds_type=' }
+  php: { http.path|contains: '.php/' }
+  # The search of Nextcloud, which is such a file itself.
+  nextcloud:
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|startswith: 'term=' }
+    - { http.path|contains: /ocs/v2.php/search/providers/, http.path|endswith: /search, http.query|contains: '&term=' }
+  condition: >-
+    web and (path and not stored or agent or (query or thinkphp) and not (nextcloud or 1 of search_* and not php))
+level: low
