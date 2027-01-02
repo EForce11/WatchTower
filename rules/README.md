@@ -51,10 +51,12 @@ which events are meant, for example `class: authentication, auth.service: sshd`.
   `1 of them`, `all of them`. `them` leaves out names that begin with `_`.
 
 **Cost.** A client can send paths and queries of up to 16 KiB. An expression
-takes about 0.3 ms for that on a fast machine, and several times that with a
-counted repetition such as `.{0,100}`. Use `contains` where it is enough,
-avoid counted repetitions, and put `class` into the same selection as `re`, so
-that other events do not reach it.
+takes 0.3 to 1 ms for that on a fast machine, and `contains` almost nothing. So
+use `contains` where it is enough, and put `class` into the same selection as
+`re`, so that other events do not reach it. An expression that compiles to more
+than 100 instructions is an error. Ordinary ones have 15 to 80, but each
+counted repetition multiplies: `.{0,100}` alone has 200. The same limit holds
+for values with `?`.
 
 ## Correlation
 
@@ -76,14 +78,19 @@ that other events do not reach it.
   types have none.
 - `timespan` is from `1s` to `24h`, with `s`, `m`, `h` or `d`.
 - `group-by` needs at least one field. An event without one of the fields does
-  not count. `source_trust` is always part of the group.
+  not count. `source_trust` is always part of the group, and for the trust
+  `container` so is `container.id`, or `container.name` without an ID.
+- The own times of the events decide what is within the timespan, and the order
+  for `temporal_ordered`. For equal times the arrival decides the order.
 - `rules` has the IDs of rules or of other correlations. While the condition of
   a correlation is true, each of its events counts for the one that references
   it.
-- **A referenced rule gives no finding of its own**, also if it is a correlation
-  itself, unless it has `custom.generate: true`.
-- A finding comes once, when the condition becomes true, and again only after
-  the group had no event for a whole timespan.
+- **A referenced rule gives no finding of its own**, unless it has
+  `custom.generate: true`. A correlation that is referenced must say `true` or
+  `false`.
+- A finding comes when the condition becomes true. The next one comes after the
+  group had no event for a whole timespan, or when the condition is still true
+  an hour later.
 
 ## Extensions
 
@@ -91,7 +98,7 @@ that other events do not reach it.
 |---|---|
 | `scope` | `agent` (default) or `core`. Rules of Core are checked, but not loaded by the agent, and rules of the agent cannot reference them |
 | `requires` | list of what the rule needs. `process_exec`: Tier A or B. Elsewhere the rule is inactive, and so is a correlation that references it |
-| `generate` | `true`: the rule gives findings although a correlation references it |
+| `generate` | only for a rule that a correlation references. `true`: it gives findings of its own; `false`: it does not, which is the default for a detection |
 | `response` | recommendation to Core: `{ action: BAN_TEMP, ttl: 900s }` (at most 7 days) or `RATE_LIMIT` (at most 15 minutes) |
 
 ## Samples file
