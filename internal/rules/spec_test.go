@@ -25,6 +25,33 @@ func TestRepositoryRulesAreValid(t *testing.T) {
 	}
 }
 
+// An expression costs about a millisecond for a long request, so the pack must
+// do with few. BenchmarkPack shows what they cost together.
+func TestPackHasFewExpressions(t *testing.T) {
+	rules, err := LoadDir(os.DirFS("../../rules"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withExpression []string
+	expressions := 0
+	for i := range rules {
+		n := 0
+		if d := rules[i].detection; d != nil {
+			for _, f := range d.fields {
+				if f.slow {
+					n += len(f.tests)
+				}
+			}
+		}
+		if expressions += n; n > 0 {
+			withExpression = append(withExpression, rules[i].Path)
+		}
+	}
+	if len(withExpression) > 4 || expressions > 4 {
+		t.Errorf("%d expressions in %q, at most 4 are allowed", expressions, withExpression)
+	}
+}
+
 const (
 	idA = "8f0c6c1e-1f6b-4c3e-9a3e-0b5f8e6b2a11"
 	idB = "3a2d7e5b-8a8b-4b0e-9a77-6d4f5e1c9b02"

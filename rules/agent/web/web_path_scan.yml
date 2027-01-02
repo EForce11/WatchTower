@@ -1,0 +1,14 @@
+# What comes near it: a crawler or link checker after a site was rebuilt, and an
+# app that asks for 20 different documents that are gone. A browser with broken
+# icons, or an app that syncs, does not (see web_not_found.yml).
+title: Web path scan
+id: 198b8f52-bc0d-43b5-b156-aed4bf673bc3
+correlation:
+  type: value_count
+  rules: [a453652f-b3a0-4eac-93fd-585dc5e3a263]
+  group-by: [src.ip]
+  timespan: 60s
+  condition: { field: http.path, gte: 20 }
+level: medium
+custom:
+  response: { action: BAN_TEMP, ttl: 900s }

@@ -1,0 +1,24 @@
+match:
+  - { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: HEAD, http.path: "/backup.zip", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: POST, http.path: "/login", http.status: 404, src.ip: 203.0.113.7 }
+  # It asks for /admin.
+  - { class: http_activity, http.method: GET, http.path: "/simple/../admin", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/x.png/../admin", http.status: 404, src.ip: 203.0.113.7 }
+no_match:
+  - { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/admin", http.status: 403, src.ip: 203.0.113.7 }
+  # What ordinary programs miss.
+  - { class: http_activity, http.method: GET, http.path: "/apple-touch-icon.png", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/IMG_1.JPG", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/frontend_latest/chunk.1.js", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/index.php/apps/files/api/v1/thumbnail/256/256/a.pdf", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/assets/5d1f0c1e-0000-4000-8000-000000000001/thumbnail", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/Items/5d1f/Images/Primary", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/v2/alice/app/blobs/sha256:5d1f", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/api/packages/alice/maven/org/example/maven-metadata.xml", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/example.org/m/@v/list", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/simple/requests/", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/debian/pool/main/a/a_1_amd64.deb", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PROPFIND, http.path: "/remote.php/dav/files/alice/New/", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: PROPFIND, http.path: "/dav/._a.jpg", http.status: 404, src.ip: 203.0.113.7 }

@@ -1,0 +1,58 @@
+match:
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=-1 UNION ALL SELECT NULL,NULL,CONCAT(0x71)-- -", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1/**/uNiOn/**/SeLeCt/**/password/**/from/**/users", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 UNION SELECT password FROM users", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1/*!50000union*//*!50000select*/1,2", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1\nunion\nselect 1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 union--x\nselect 2", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=(1)union(select(1))", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1\ufffdunion\ufffdselect\ufffd1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1) AND 5821=5821 AND (4423=4423", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "q=1%' AND 5821=5821 AND 'Ab%'='Ab", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=admin' OR '1'='1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=' or ''='", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=\" or \"\"=\"", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1'or'1'='1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1||1=1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 or not 1=1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 or/**/1/**/=/**/1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 or 1 like 1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=x' or 1-- -&p=1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=admin'--&password=x", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "user=admin'#", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 AND (SELECT 4211 FROM (SELECT(SLEEP(5)))a)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1 and sleep(5)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1-sleep(5)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id='+sleep(5)+'", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1;select pg_sleep(5)--", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=BENCHMARK(5000000,MD5(1))", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/item", http.query: "id=1;WAITFOR DELAY '0:0:5'--", http.status: 200, src.ip: 203.0.113.7 }
+no_match:
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=union of select committees", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=western union select branch", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=students union select a new board", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=\"union select\"", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=credit union - select a branch", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=trade unions", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=select your union", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=cats and dogs or 2 birds", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=O'Reilly and sons", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=rock 'n' roll or jazz", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=rock 'n' roll --live", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=sleep(3)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=time.sleep(5) and more", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=usleep(1)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=benchmark(BM_Sort)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=sleep and dreams", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "text=buy 2 or 3 -- maybe 4", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "text=2 or 3 #eggs", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "query=up == 1 and on(instance) rate(http_requests_total[5m]) > 0 or vector(0)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "query=a or b == 1", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "db=telegraf&q=SELECT mean(\"usage_idle\") FROM \"cpu\" WHERE (\"host\" =~ /^nas$/ AND \"cpu\" = 'cpu-total') AND time >= now() - 6h GROUP BY time(30s)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "a=1;b=2", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "filter=(a eq 1) and (b eq 2)", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "SortBy=SortName&Fields=PrimaryImageAspectRatio", http.status: 200, src.ip: 203.0.113.7 }
+  # The owner of phpMyAdmin.
+  - { class: http_activity, http.method: GET, http.path: "/phpmyadmin/index.php", http.query: "route=/sql&db=shop&sql_query=SELECT id FROM a UNION SELECT 1 FROM b WHERE x=1 OR 1=1", http.status: 200, src.ip: 203.0.113.7 }
+  # Only the query is looked at.
+  - { class: http_activity, http.method: GET, http.path: "/wiki/union select 1", http.status: 200, src.ip: 203.0.113.7 }

@@ -1,0 +1,40 @@
+match:
+  - { class: http_activity, http.method: GET, http.path: "/../../etc/passwd", http.status: 400, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/static/../../etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/..", http.status: 400, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/a/..\\..\\windows/win.ini", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/app/..;/manager/html", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/static/..%2f..%2fetc/hosts", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files/etc/passwd\ufffd.png", http.status: 403, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/@fs/etc/shadow", http.status: 403, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=../../../etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=..\\..\\boot.ini", http.status: 500, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=%2e%2e%2fconfig", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=/etc/passwd", http.status: 302, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "f=/proc/self/environ", http.status: 403, src.ip: 203.0.113.7 }
+  # Weaker signs are never high.
+  - { class: http_activity, http.method: GET, http.path: "/static../.git/config", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/go", http.query: "next=../config.php", http.status: 200, src.ip: 203.0.113.7 }
+no_match:
+  - { class: http_activity, http.method: GET, http.path: "/c#--intro", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/music/Greatest Hits.../01.mp3", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/notes/src/branch/main/docs/etc/passwd.md", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/src/branch/main/rootfs/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/notes/raw/branch/main/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/remote.php/dav/files/alice/backup/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/app/search", http.query: "q=\"../../utils\"&t=", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore/code", http.query: "q=/etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=how to read /etc/passwd", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/files", http.query: "name=to be continued...", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/wp-login.php", http.status: 200, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/music/Greatest Hits.../01.mp3", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/notes/src/branch/main/docs/etc/passwd.md", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/image/src/branch/main/rootfs/etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/notes/raw/branch/main/etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/remote.php/dav/files/alice/backup/etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/alice/app/search", http.query: "q=\"../../utils\"&t=", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/explore/code", http.query: "q=/etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  - { class: http_activity, http.method: GET, http.path: "/search", http.query: "q=how to read /etc/passwd", http.status: 404, src.ip: 203.0.113.7 }
+  # A finding of path_traversal_success.yml instead.
+  - { class: http_activity, http.method: GET, http.path: "/view", http.query: "page=../../etc/passwd", http.status: 200, src.ip: 203.0.113.7 }

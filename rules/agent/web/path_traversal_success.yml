@@ -1,0 +1,25 @@
+# The same as path_traversal.yml, where the cases that come near it are, with the
+# answer 200 or 206. It does not prove that the file was sent: an application that
+# answers every path with its start page does so too.
+title: Path traversal with a successful answer
+id: 3e6fdf54-b58c-4a16-b60d-07011e75ea88
+logsource: { category: webserver }
+detection:
+  web: { class: http_activity }
+  ok: { http.status: [200, 206] }
+  # Browsers and curl resolve ".." before they send. Some servers take "\" or "..;"
+  # for it. The forms with "%" were encoded twice.
+  path_up:
+    - http.path|contains: ['/../', '/..\', '\..\', '/..;', '%2e%2e', '..%2f', '..%5c']
+    - http.path|endswith: '/..'
+  path_file:
+    - http.path|endswith: [/etc/passwd, /etc/shadow]
+    - http.path|contains: ["/etc/passwd\uFFFD", "/etc/shadow\uFFFD", /proc/self/] # U+FFFD: a zero byte
+  # A file of that name in a repository of Gitea, Forgejo or GitLab, or in a backup.
+  stored: { http.path|contains: [/src/branch/, /src/commit/, /src/tag/, /raw/, /blob/, /blame/, /tree/, /commits/, /dav/] }
+  query_up: { http.query|contains: ['../..', '..\..', '/../', '\..\', '%2e%2e', '..%2f', '..%5c'] }
+  query_file: { http.query|contains: [/etc/passwd, /etc/shadow, /proc/self/] }
+  # Somebody looks for such a text in code or notes.
+  search: { http.path|endswith: [/search, /search/, /explore/code], http.query|contains: 'q=' }
+  condition: web and ok and (path_up or path_file and not stored or (query_up or query_file) and not search)
+level: high
