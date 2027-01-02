@@ -297,7 +297,8 @@ func TestAuthState(t *testing.T) {
 		"no PID": {{0, 0, invalid, true}, {0, 0, failed, true}, {0, 0, closed, true}},
 		"ambiguous close": {
 			{0, 7, "Failed publickey for a from 203.0.113.9 port 4711 ssh2: RSA-CERT SHA256:AbCd ID x from 198.51.100.1 port 5 ssh2: RSA SHA256:q (serial 0) CA RSA SHA256:EfGh", true},
-			{0, 7, "Connection closed by authenticating user a 203.0.113.9 port 4711 [preauth]", false},
+			// No event named the address, so the close gives one more.
+			{0, 7, "Connection closed by authenticating user a 203.0.113.9 port 4711 [preauth]", true},
 		},
 	}
 	for name, lines := range tests {

@@ -42,10 +42,12 @@ const (
 // with each other, so that old records are read as new ones are.
 //
 // An address is remembered with the process. It fills in for a later line of the
-// same user that gives none. A different address in a later line, with no
-// "Connection from" in between, is a new connection only if the line cannot be
-// wrong about it (see attempt.certain); otherwise it is reported without an
-// address, and the remembered one is dropped.
+// same user that gives none; the address of "Connection from" for any user. A
+// different address in a later line is a new connection only if the line cannot
+// be wrong about it (see attempt.certain); otherwise it is reported without an
+// address, and the remembered one is dropped. A line about the end of a
+// connection ends what is remembered. If no event of the connection had an
+// address, that line gives one more that has it.
 type Auth struct {
 	mu    sync.Mutex
 	byKey map[processKey]*list.Element // of *process
@@ -73,6 +75,8 @@ type process struct {
 	user       string
 	seen       time.Time
 	reported   bool // a failure was reported
+	addressed  bool // a reported failure had an address
+	anyUser    bool // the address is that of "Connection from"
 	// invalid: the attempt was reported by a line before "Failed", so the first
 	// "Failed" line for an unknown user is the same attempt.
 	invalid bool
@@ -96,6 +100,7 @@ type attempt struct {
 	kind         lineKind
 	method, user string
 	host, port   string // empty: none, or not certain
+	caller       string // of sudo and su: who ran the program, if the line says
 	// certain: no text of the client can be taken for the address of this line.
 	certain          bool
 	invalid          bool    // there is no such user
@@ -187,7 +192,7 @@ func (p *process) elsewhere(l *attempt) bool {
 
 func (a *Auth) repeatsSSHD(k processKey, l *attempt, at time.Time) bool {
 	if l.kind == lineNewConnection {
-		a.forget(k)
+		a.connected(k, l, at)
 		return true
 	}
 	p := a.peer(k, l, at)
@@ -197,9 +202,15 @@ func (a *Auth) repeatsSSHD(k processKey, l *attempt, at time.Time) bool {
 		return false
 	case lineEnd:
 		a.forget(k)
-		return p != nil && p.reported
+		// One more event if no event had an address and this line has one.
+		return p != nil && (p.addressed || l.host == "")
 	}
-	p = a.remember(k, at)
+	return a.failed(k, l, at)
+}
+
+// failed remembers a failure, and says whether it was reported already.
+func (a *Auth) failed(k processKey, l *attempt, at time.Time) bool {
+	p := a.remember(k, at)
 	if l.host != "" {
 		// Copies, so that the line is not kept.
 		p.host, p.port = strings.Clone(clean(l.host, maxHost)), strings.Clone(l.port)
@@ -212,7 +223,16 @@ func (a *Auth) repeatsSSHD(k processKey, l *attempt, at time.Time) bool {
 	}
 	same := l.kind == lineFailure && l.invalid && p.invalid
 	p.reported, p.invalid = true, l.kind == lineInvalidUser || none
+	p.addressed = p.addressed || !same && l.host != ""
 	return same
+}
+
+// connected starts a new connection of a PID with its address. The line that
+// says so holds no text of the client.
+func (a *Auth) connected(k processKey, l *attempt, at time.Time) {
+	a.forget(k)
+	p := a.remember(k, at)
+	p.host, p.port, p.anyUser = strings.Clone(clean(l.host, maxHost)), strings.Clone(l.port), true
 }
 
 // peer compares the address of the line with the remembered one. It returns
@@ -231,7 +251,7 @@ func (a *Auth) peer(k processKey, l *attempt, at time.Time) *process {
 		}
 		return nil
 	}
-	if l.host == "" && p.user == clean(l.user, maxUser) {
+	if l.host == "" && (p.anyUser || p.user == clean(l.user, maxUser)) {
 		l.host, l.port = p.host, p.port
 	}
 	return p
@@ -239,7 +259,13 @@ func (a *Auth) peer(k processKey, l *attempt, at time.Time) *process {
 
 // repeatsLocal is for sudo, su and login, which have no address.
 func (a *Auth) repeatsLocal(k processKey, l *attempt, at time.Time) bool {
-	byUser := processKey{service: k.service, user: clean(l.user, maxUser), forgeable: k.forgeable}
+	// With rootpw or targetpw, PAM names whose password it asked for, and the
+	// summary of sudo names who ran it: the caller is what both have.
+	name := l.caller
+	if name == "" {
+		name = l.user
+	}
+	byUser := processKey{service: k.service, user: clean(name, maxUser), forgeable: k.forgeable}
 	switch l.kind {
 	case lineSuccess:
 		a.forget(byUser)
@@ -360,7 +386,14 @@ var (
 	sshInvalid = regexp.MustCompile(`^Invalid user (.*) from (\S+) port (\d{1,5})$`)
 	sshClosed  = regexp.MustCompile(`^(?:Connection (?:closed|reset) by|Disconnected from) (invalid|authenticating) user (.*) (\S+) port (\d{1,5})$`)
 	sshTimeout = regexp.MustCompile(`^Connection from (invalid|authenticating) user (.*) (\S+) port (\d{1,5}) timed out$`)
-	sshNew     = regexp.MustCompile(`^Connection from (\S+) port \d{1,5} on `)
+	sshNew     = regexp.MustCompile(`^Connection from (\S+) port (\d{1,5}) on `)
+	// sshd gives up. Only for a user who exists: the same line says why sshd
+	// disconnects, and one reason quotes the client ("Change of username or
+	// service not allowed: (,) -> (…"). With an empty user name and service
+	// that leaves exactly 49 bytes for its text, enough for an address and
+	// these words. A user who exists has a name, and the service
+	// "ssh-connection", which leaves too little.
+	sshTooMany = regexp.MustCompile(`^Disconnecting (authenticating) user (.*) (\S+) port (\d{1,5}): Too many authentication failures$`)
 	methodName = regexp.MustCompile(`^[a-z0-9@.,/_-]+$`)
 )
 
@@ -378,19 +411,22 @@ func parseSSHD(text string) (attempt, bool) {
 	if m := sshInvalid.FindStringSubmatch(text); m != nil {
 		return attempt{kind: lineInvalidUser, method: "none", user: m[1], host: m[2], port: m[3], certain: true, invalid: true}, true
 	}
-	m := sshClosed.FindStringSubmatch(text)
-	if m == nil {
-		m = sshTimeout.FindStringSubmatch(text)
+	var m []string
+	for _, end := range []*regexp.Regexp{sshClosed, sshTimeout, sshTooMany} {
+		if m == nil {
+			m = end.FindStringSubmatch(text)
+		}
 	}
 	if m != nil {
 		l := attempt{kind: lineEnd, method: "none", user: m[2], invalid: m[1] == "invalid"}
 		if length <= maxEndLine {
-			l.host, l.port = m[3], m[4]
+			// Short enough that nothing was cut: the address is the last one.
+			l.host, l.port, l.certain = m[3], m[4], true
 		}
 		return l, true
 	}
-	if sshNew.MatchString(text) {
-		return attempt{kind: lineNewConnection}, true
+	if m := sshNew.FindStringSubmatch(text); m != nil {
+		return attempt{kind: lineNewConnection, host: m[1], port: m[2]}, true
 	}
 	return attempt{}, false
 }
@@ -469,31 +505,31 @@ var (
 	pamUser    = regexp.MustCompile(` user=(.*)$`)
 	pamLogin   = regexp.MustCompile(`^pam_unix\(login:session\): session opened for user ([^ (]+)(?:\(uid=(\d{1,10})\))? by `)
 	sudoEntry  = regexp.MustCompile(`^ *([^:]+?) : +(?:(\d{1,9}) incorrect password attempts? ;|(?:HOST|TTY|PWD|USER)=)`)
-	suEntry    = regexp.MustCompile(`^(FAILED SU )?\(to (\S+)\) \S* on \S+$`)
+	suEntry    = regexp.MustCompile(`^(FAILED SU )?\(to (\S+)\) (\S*) on \S+$`)
 )
 
 // parsePAM reads the failure that a module of PAM logs for a service. pam_unix
 // logs only the first one of a run of the program.
-func parsePAM(text, service string) (l attempt, caller string, uid *uint32, ok bool) {
+func parsePAM(text, service string) (l attempt, uid *uint32, ok bool) {
 	m := pamFailure.FindStringSubmatch(text)
 	if m == nil {
-		return attempt{}, "", nil, false
+		return attempt{}, nil, false
 	}
 	// "sudo-i" and "su-l" are the services of login shells.
 	if name, _, _ := strings.Cut(m[2], "-"); name != service {
-		return attempt{}, "", nil, false
+		return attempt{}, nil, false
 	}
 	l = attempt{kind: lineFailure, method: "password", module: m[1]}
 	if f := pamUser.FindStringSubmatch(m[3]); f != nil {
 		l.user = f[1]
 	}
 	if f := pamRUser.FindStringSubmatch(m[3]); f != nil {
-		caller = f[1]
+		l.caller = f[1]
 	}
 	if f := pamUID.FindStringSubmatch(m[3]); f != nil {
 		uid = number(f[1])
 	}
-	return l, caller, uid, true
+	return l, uid, true
 }
 
 // number returns nil if s is no uid.
@@ -507,10 +543,10 @@ func number(s string) *uint32 {
 }
 
 func parseSudo(text string) (attempt, bool) {
-	if l, caller, uid, ok := parsePAM(text, "sudo"); ok {
+	if l, uid, ok := parsePAM(text, "sudo"); ok {
 		// The uid is that of the caller, who need not be asked for their own
 		// password (rootpw, targetpw).
-		if l.user == caller {
+		if l.user == l.caller {
 			l.uid = uid
 		}
 		return l, true
@@ -526,7 +562,7 @@ func parseSudo(text string) (attempt, bool) {
 }
 
 func parseSu(text string) (attempt, bool) {
-	if l, _, _, ok := parsePAM(text, "su"); ok {
+	if l, _, ok := parsePAM(text, "su"); ok {
 		return l, true
 	}
 	m := suEntry.FindStringSubmatch(text)
@@ -534,15 +570,15 @@ func parseSu(text string) (attempt, bool) {
 	case m == nil:
 		return attempt{}, false
 	case m[1] != "":
-		return attempt{kind: lineSummary, method: "none", user: m[2]}, true
+		return attempt{kind: lineSummary, method: "none", user: m[2], caller: m[3]}, true
 	}
-	return attempt{kind: lineSuccess, method: "none", user: m[2]}, true
+	return attempt{kind: lineSuccess, method: "none", user: m[2], caller: m[3]}, true
 }
 
 // parseLogin reads the lines of PAM only: those of login itself ("FAILED
 // LOGIN", "LOGIN ON") repeat them.
 func parseLogin(text string) (attempt, bool) {
-	if l, _, _, ok := parsePAM(text, "login"); ok {
+	if l, _, ok := parsePAM(text, "login"); ok {
 		return l, true
 	}
 	if m := pamLogin.FindStringSubmatch(text); m != nil {
