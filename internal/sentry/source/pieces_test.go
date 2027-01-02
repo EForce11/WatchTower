@@ -144,6 +144,28 @@ func TestPieces(t *testing.T) {
 	}
 }
 
+// A state that begins inside a cut line, whose next piece claims "<0>", and then
+// a client that sends a long line every 9 s: the lines between them get their
+// address back.
+func TestPiecesPendingEnds(t *testing.T) {
+	var p pieces
+	p.see(at(0, conmon("a", "0", true)))
+	certain, lines := 0, 0
+	for s := 9.0; s < 3600; s += 9 {
+		p.see(at(s, conmon("a", "6", true)))
+		p.see(at(s+0.01, conmon("a", "6", false)))
+		for n := range 20 {
+			lines++
+			if _, _, uncertain := p.see(at(s+0.1+float64(n)*0.1, conmon("a", "6", false))); !uncertain {
+				certain++
+			}
+		}
+	}
+	if certain < lines*9/10 {
+		t.Errorf("%d of %d lines are certain", certain, lines)
+	}
+}
+
 func TestPiecesAfterGap(t *testing.T) {
 	var p pieces
 	all := func() string {
