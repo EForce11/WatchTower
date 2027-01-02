@@ -31,6 +31,12 @@ func seen(p *pieces, entries ...map[string][]byte) string {
 	return b.String()
 }
 
+// at gives an entry the time at which journald received it, in seconds.
+func at(seconds float64, f map[string][]byte) map[string][]byte {
+	f["__REALTIME_TIMESTAMP"] = fmt.Appendf(nil, "%d", int64((t0+seconds)*1e6))
+	return f
+}
+
 // dockerd: Copier.copySrc and journald.Log of moby.
 func docker(ordinal int, last bool) map[string][]byte {
 	f := fields("_COMM", "dockerd", "CONTAINER_ID_FULL", "a", "CONTAINER_PARTIAL_ID", "x",
@@ -88,19 +94,36 @@ func TestPieces(t *testing.T) {
 		"conmon":                         {m{c("6", full), c("6", full), c("6", part), c("6", part), c("6", full), c("6", full)}, "u.cUu."},
 		"conmon, first is a piece":       {m{c("6", part), c("6", full), c("6", full)}, "Uu."},
 		// The rest of the cut line begins with "<3>" or "<0>", which conmon
-		// reads as its priority.
+		// reads as its priority. What is pending is the priority of the first
+		// piece.
 		"conmon, other stream between":   {m{c("6", full), c("3", full), c("6", part), c("3", full), c("6", full), c("6", full)}, "uucuu."},
 		"conmon, rest claims a priority": {m{c("6", full), c("3", full), c("6", part), c("3", full), c("3", full)}, "uucuu"},
-		"conmon, a claim that stays":     {m{c("6", full), c("6", part), c("0", part), c("6", full), c("6", full), c("0", full), c("6", full)}, "ucUuuu."},
+		"conmon, a claim does not stay":  {m{c("6", full), c("6", part), c("0", part), c("6", full), c("6", full), c("0", full), c("6", full)}, "ucUu.u."},
 		"conmon, another container":      {m{c("6", full), conmon("b", "6", full), c("6", part), conmon("b", "6", full), c("6", full)}, "uuc.u"},
-		"conmon, odd priority":           {m{c("x", full), c("x", full), c("", part), c("x", full)}, "u.cu"},
-		// The two cases that the rule does not see: the last entry is the rest of
-		// a line and passes as certain. The state began inside a line of stdout,
-		// and the rest claims the priority that stderr made known.
-		"conmon, not seen: began inside a line": {m{c("3", full), c("3", full)}, "u."},
-		// Both streams had a cut line, and the rest of that of stderr claimed
-		// "<6>".
-		"conmon, not seen: both streams": {m{c("6", full), c("3", full), c("6", part), c("3", part), c("6", full), c("3", full), c("6", full)}, "uucUuu."},
+		"conmon, odd priority":           {m{c("6", full), c("x", full), c("x", full), c("", part), c("x", full), c("x", full)}, "uu.cu."},
+		// Without a line of stdout, nothing says that stdout is not in the
+		// middle of one, until time has passed.
+		"conmon, stderr only": {m{at(0, c("3", full)), at(1, c("3", full)), at(9.9, c("3", full)), at(10, c("3", full))}, "uuu."},
+		// A piece whose rest does not come is given up after 10 s, with all
+		// that was known.
+		"conmon, pending too long":             {m{at(0, c("6", full)), at(1, c("3", part)), at(11.1, c("6", full)), at(12, c("6", full))}, "uUu."},
+		"conmon, pieces that keep coming":      {m{at(0, c("6", full)), at(1, c("6", part)), at(9, c("6", part)), at(18, c("6", part)), at(27, c("6", full)), at(28, c("6", full))}, "ucUUu."},
+		"conmon, clock went back":              {m{at(100, c("6", full)), at(101, c("6", part)), at(50, c("6", full)), at(51, c("6", full))}, "ucu."},
+		"conmon, clock went back, stderr only": {m{at(100, c("3", full)), at(50, c("3", full)), at(60, c("3", full))}, "uu."},
+		// The rest of a line of stdout after a start claims the priority that
+		// stderr made known.
+		"conmon, began inside a line": {m{c("3", full), c("3", full)}, "uu"},
+		// Not seen: the state began inside a line of stderr, then came a line
+		// of stdout, and the rest of that of stderr claimed "<6>".
+		"conmon, not seen: began inside a line of stderr": {m{c("6", full), c("6", full)}, "u."},
+		// Not seen either, though the cut lines were not open at the same time:
+		// the last piece of a line of stdout claimed "<3>", so 6 stayed pending
+		// when a cut line of stderr began, and a line of stdout ended that. The
+		// rest of the line of stderr, the last entry, passes as certain.
+		"conmon, not seen: a priority that stayed": {m{c("6", full), c("3", full), c("6", part), c("3", full), c("3", part), c("6", full), c("3", full)}, "uucuUu."},
+		// Accepted: both streams had a cut line at the same moment, and the
+		// rest of that of stderr claimed "<6>".
+		"conmon, not seen: both streams": {m{c("6", full), c("3", full), c("6", part), c("3", part), c("6", full), c("3", full), c("6", full)}, "uucUu.."},
 		// A user cannot speak for the container of root.
 		"rootless": {m{rootless("a", "6", full), rootless("a", "6", full), c("6", full), rootless("a", "6", part), c("6", full), c("6", full)}, "u.uc.."},
 		// A conmon that is not where the host runs one.
