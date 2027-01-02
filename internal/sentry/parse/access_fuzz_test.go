@@ -280,6 +280,15 @@ func FuzzAccess(f *testing.F) {
 		text, cut := asCut(text)
 		r := line(text)
 		r.Cut = cut
+		// A record that may begin inside a line has no address.
+		r.Uncertain = true
+		if u := Access(r); u != nil {
+			validRequest(t, u)
+			if u.Event.Src != nil || u.Event.Attrs["src_host"] != "" || u.ForwardedFor != "" || u.Event.Attrs["uncertain"] != "true" {
+				t.Fatalf("uncertain %q: %v %q", text, u.Event, u.ForwardedFor)
+			}
+		}
+		r.Uncertain = false
 		q := Access(r)
 		inPlace := strings.HasPrefix(text, asRecord(peerField))
 		if q == nil {

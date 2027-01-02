@@ -30,7 +30,7 @@ func request(q *Request) string {
 	}
 	for _, f := range []struct{ name, value string }{
 		{"ua", e.GetHttp().GetUserAgent()}, {"query", q.Query}, {"xff", q.ForwardedFor},
-		{"src_host", e.Attrs["src_host"]}, {"trust", e.Attrs["source_trust"]}, {"cut", e.Attrs["cut"]},
+		{"src_host", e.Attrs["src_host"]}, {"trust", e.Attrs["source_trust"]}, {"cut", e.Attrs["cut"]}, {"uncertain", e.Attrs["uncertain"]},
 	} {
 		if f.value != "" {
 			s += fmt.Sprintf(" %s=%q", f.name, f.value)
@@ -517,5 +517,44 @@ func TestAccessEndsBeforeTheUser(t *testing.T) {
 			r.Cut = cut
 			validRequest(t, Access(r))
 		}
+	}
+}
+
+// A record that may begin in the middle of a line has no address to offer, and
+// says something only if it holds a whole request.
+func TestAccessUncertain(t *testing.T) {
+	const unsure = ` uncertain="true"`
+	for name, tc := range map[string]struct{ line, want string }{
+		"whole":     {before + `"GET /a?b HTTP/1.1" 200 1 "-" "ua" "198.51.100.1"`, `GET "/a" 200 ua="ua" query="b"` + unsure},
+		"host name": {`client.example - - ` + stamp + ` "GET /a HTTP/1.1" 200 1`, `GET "/a" 200` + unsure},
+		"scan":      {before + `"\x16\x03" 400 1`, "-"},
+		"NPM":       {stamp + ` 200 - GET https h "/a" [Client 203.0.113.7] [Length 1] [Gzip -] "ua" "-"`, `GET "/a" 200 ua="ua"` + unsure},
+		"Caddy": {`{"logger":"http.log.access","status":200,"request":{"remote_ip":"203.0.113.7","method":"GET","uri":"/a","headers":{"X-Forwarded-For":["198.51.100.1"]}}}`,
+			`GET "/a" 200` + unsure},
+		"no status":         {before + `"GET /a HTTP/1.1"`, "-"},
+		"request cut":       {before + `"GET /a`, "-"},
+		"status 000":        {before + `"GET /a HTTP/1.1" 000 0`, "-"},
+		"only a peer":       {`203.0.113.7 - ` + strings.Repeat("a", 100), "-"},
+		"no request":        {before + `"" 400 0`, "-"},
+		"the end of a line": {`a HTTP/1.1" 200 1 "-" "ua"`, "-"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, cut := range []bool{false, true} {
+				if cut && strings.HasPrefix(name, "only") {
+					continue
+				}
+				r := line(tc.line)
+				r.Uncertain, r.Cut = true, cut
+				q := Access(r)
+				want := tc.want
+				if cut && want != "-" {
+					want = strings.Replace(want, unsure, ` cut="true"`+unsure, 1)
+				}
+				if got := request(q); got != want {
+					t.Errorf("Access(%q), cut %v\n got %s\nwant %s", tc.line, cut, got, want)
+				}
+				validRequest(t, q)
+			}
+		})
 	}
 }

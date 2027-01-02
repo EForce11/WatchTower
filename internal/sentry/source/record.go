@@ -39,6 +39,9 @@ type Record struct {
 	// Cut: the line went on, and the rest of it is not in Text, nor in another
 	// record.
 	Cut bool
+	// Uncertain: Text may begin in the middle of a line, so what stands at its
+	// beginning can be text of a client.
+	Uncertain bool
 }
 
 // Gap says that records are missing. The zero time and a Lost of 0 mean that

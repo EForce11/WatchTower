@@ -80,9 +80,10 @@ type Journald struct {
 	Positions *Positions
 	Log       *slog.Logger
 
-	counts  exportCounts
-	pieces  pieces
-	dropped atomic.Uint64 // entries that are later pieces of a line
+	counts    exportCounts
+	pieces    pieces
+	dropped   atomic.Uint64 // later pieces of a line, which are no record
+	uncertain atomic.Uint64 // records that may begin inside a line
 
 	// mu protects gaps, and that saved positions only go forward.
 	mu   sync.Mutex
@@ -176,9 +177,12 @@ func (j *Journald) Run(ctx context.Context, out Sink) error {
 	}
 }
 
-// Pieces returns how many entries were dropped because they are, or may be,
-// the rest of a line that a logger cut.
-func (j *Journald) Pieces() uint64 { return j.dropped.Load() }
+// Pieces returns what loggers that cut long lines did. dropped: entries that
+// are surely the rest of a line and were not passed on. uncertain: records that
+// were passed on with Uncertain, so that no address is taken from them.
+func (j *Journald) Pieces() (dropped, uncertain uint64) {
+	return j.dropped.Load(), j.uncertain.Load()
+}
 
 // forgetting is a Sink that tells the pieces of each gap.
 type forgetting struct {
@@ -389,15 +393,18 @@ func (j *Journald) deliver(ctx context.Context, f map[string][]byte, pos string,
 	if string(f["_SYSTEMD_UNIT"]) == ownUnit {
 		return false, nil
 	}
-	drop, cut := j.pieces.see(f)
+	drop, cut, uncertain := j.pieces.see(f)
 	if drop {
 		j.dropped.Add(1)
 		return false, nil
 	}
 	r, ok := recordOf(f)
-	r.Cut = r.Cut || cut
 	if !ok {
 		return false, nil
+	}
+	r.Cut = r.Cut || cut
+	if r.Uncertain = uncertain; uncertain {
+		j.uncertain.Add(1)
 	}
 	r.Pos = pos
 	if err := out.Record(ctx, r); err != nil {

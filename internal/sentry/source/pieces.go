@@ -1,143 +1,184 @@
 package source
 
-import "sync"
+import (
+	"container/list"
+	"strconv"
+	"sync"
+)
 
 // Loggers cut long lines and send each piece as an entry of its own. A piece
 // that is not the first begins with whatever the writer of the line put at that
-// place, such as an address of a client's choice, so none of them is a record.
+// place, such as an address of a client's choice.
 //
-//   - dockerd numbers the pieces (moby: daemon/logger/copier.go and journald).
+//   - dockerd numbers the pieces (moby: daemon/logger/copier.go and journald),
+//     so a later one is surely one and is no record.
 //   - conmon marks only the pieces that are not the last (conmon:
-//     src/ctr_logging.c, write_journald), so the entry that follows one of a
-//     container is a piece too. Its other stream can come in between, and the
-//     rest of the line can claim any priority, so all entries of the container
-//     are dropped up to one of the priority of the piece.
-//   - journald marks the entry that it broke, of a stream of stdout or stderr
-//     (systemd: src/journal/journald-stream.c), and the next entry of the same
-//     stream continues it.
+//     src/ctr_logging.c, write_journald), and journald marks the entry that it
+//     broke, of a stream of stdout or stderr (systemd:
+//     src/journal/journald-stream.c). Whether the next entry is the rest of
+//     that line is not said, so nothing is dropped: an entry that may be one is
+//     passed on as Uncertain.
 //
-// What is not seen: a first piece that conmon or journald sent and that the
-// journal never stored.
+// conmon has one partial line for stdout and one for stderr, and reads a
+// priority such as "<3>" at the beginning of any piece, which hides which
+// stream it is from. So an entry of a container is certain only if no priority
+// has a piece to come and its own priority was seen since the state began.
+//
+// What this does not see: a piece that the journal never stored; and, for
+// conmon, a claimed priority that the other stream made known, if the state
+// began inside the line, or that clears it, if both streams had a cut line.
 type pieces struct {
-	mu         sync.Mutex
-	streams    map[string]bool             // those whose last entry was broken
-	containers map[string]*containerPieces // of conmon, that an entry was seen of
-}
-
-type containerPieces struct {
-	cut      bool // the rest of a line is to come
-	priority string
-	dropped  int
+	mu                            sync.Mutex
+	streams, containers, rootless lastSeen
+	limit                         int // tests lower the sizes to this
 }
 
 const (
-	maxPieces = 4096 // streams, and containers
-	// maxAfterPiece is how many entries of a container are dropped at most
-	// while none of the priority of its piece comes.
-	maxAfterPiece = 64
-	maxKey        = 128 // bytes of an ID
+	maxStreams    = 4096
+	maxContainers = 4096 // of the conmon of root
+	maxRootless   = 256  // of users, who choose the IDs
+	maxKey        = 128  // bytes of an ID
 )
 
-func ofStream(f map[string][]byte) (id string, broken, ok bool) {
-	id = string(f["_STREAM_ID"])
-	_, broken = f["_LINE_BREAK"]
-	return id, broken, id != "" && len(id) <= maxKey
+// lineState is what is known about one stream of journald, or one container of
+// conmon: for each priority a bit.
+type lineState struct {
+	known   uint16 // an entry that ends a line was seen
+	pending uint16 // the rest of a line is to come
 }
 
-// ofConmon returns the key of the container of an entry of conmon. It has the
-// writer in it, so that a user's conmon says nothing about that of root.
-func ofConmon(f map[string][]byte) (key string, partial, ok bool) {
-	id := f["CONTAINER_ID_FULL"]
-	_, partial = f["CONTAINER_PARTIAL_MESSAGE"]
-	if string(f["_COMM"]) != "conmon" || len(id) == 0 || len(id) > maxKey {
-		return "", partial, false
+// next notes an entry and reports whether it certainly begins a line.
+func (s *lineState) next(bit uint16, partial bool) (certain bool) {
+	certain = s.pending == 0 && s.known&bit != 0
+	if partial {
+		s.pending |= bit
+	} else {
+		s.pending &^= bit
+		s.known |= bit
 	}
-	return string(f["_UID"]) + "/" + string(id), partial, true
+	return certain
 }
 
-// see notes an entry. drop: it is, or may be, a later piece of a line. cut: it
-// is the first piece of a cut line.
-func (p *pieces) see(f map[string][]byte) (drop, cut bool) {
+// lastSeen keeps the states of those seen last.
+type lastSeen struct {
+	byKey map[string]*list.Element // of *keyed
+	order list.List
+}
+
+type keyed struct {
+	key string
+	lineState
+}
+
+func (l *lastSeen) len() int { return len(l.byKey) }
+
+// get returns the state of key, a new one if it is not known.
+func (l *lastSeen) get(key string, size int) *lineState {
+	if el := l.byKey[key]; el != nil {
+		l.order.MoveToFront(el)
+		return &el.Value.(*keyed).lineState
+	}
+	if l.byKey == nil {
+		l.byKey = map[string]*list.Element{}
+	}
+	if len(l.byKey) >= size {
+		oldest := l.order.Back()
+		delete(l.byKey, oldest.Value.(*keyed).key)
+		l.order.Remove(oldest)
+	}
+	k := &keyed{key: key}
+	l.byKey[key] = l.order.PushFront(k)
+	return &k.lineState
+}
+
+func (l *lastSeen) remove(key string) {
+	if el := l.byKey[key]; el != nil {
+		delete(l.byKey, key)
+		l.order.Remove(el)
+	}
+}
+
+func (p *pieces) size(of int) int {
+	if p.limit > 0 {
+		return p.limit
+	}
+	return of
+}
+
+// see notes an entry. drop: it is a later piece of a line. cut: the line goes
+// on. uncertain: its text may begin in the middle of a line.
+func (p *pieces) see(f map[string][]byte) (drop, cut, uncertain bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, partial := f["CONTAINER_PARTIAL_MESSAGE"]; partial {
-		cut = true
+	_, partial := f["CONTAINER_PARTIAL_MESSAGE"]
+	if fromConmon(f) {
+		state, bit := p.ofContainer(f)
+		return false, partial, state == nil || !state.next(bit, partial)
 	}
 	if n, ok := f["CONTAINER_PARTIAL_ORDINAL"]; ok {
-		return string(n) != "1", cut
+		number, err := strconv.ParseUint(string(n), 10, 32)
+		return err == nil && number > 1, partial, string(n) != "1"
 	}
-	if id, broken, ok := ofStream(f); ok {
-		drop = p.streams[id]
-		p.noteStream(id, broken)
-		cut = cut || broken
+	if id := string(f["_STREAM_ID"]); id != "" && len(id) <= maxKey {
+		reason := string(f["_LINE_BREAK"])
+		broken := reason == "line-max" || reason == "nul"
+		certain := p.streams.get(id, p.size(maxStreams)).next(1, broken)
+		if reason == "eof" {
+			p.streams.remove(id)
+		}
+		return false, reason != "", !certain
 	}
-	if key, partial, ok := ofConmon(f); ok {
-		drop = p.noteConmon(key, string(f["PRIORITY"]), partial) || drop
+	// dockerd before it numbered the pieces.
+	return false, partial, partial
+}
+
+func fromConmon(f map[string][]byte) bool {
+	return string(f["_COMM"]) == "conmon" &&
+		(f["CONTAINER_ID_FULL"] != nil || f["CONTAINER_ID"] != nil || f["CONTAINER_NAME"] != nil)
+}
+
+// ofContainer returns the state of the container of an entry of conmon, and the
+// bit of its priority. The state is nil if the entry is not from where the
+// conmon of root or of a user runs.
+func (p *pieces) ofContainer(f map[string][]byte) (state *lineState, bit uint16) {
+	bit = 1 << 8 // not a priority
+	if s := f["PRIORITY"]; len(s) == 1 && s[0] >= '0' && s[0] <= '7' {
+		bit = 1 << (s[0] - '0')
 	}
-	return drop, cut && !drop
+	id := string(f["CONTAINER_ID_FULL"])
+	if id == "" || len(id) > maxKey {
+		return nil, bit
+	}
+	switch trust, _, c := trustOf(f); {
+	case trust == TrustContainer:
+		return p.containers.get("0/"+id, p.size(maxContainers)), bit
+	case c != nil && string(f["_UID"]) != "0": // rootless
+		return p.rootless.get(string(f["_UID"])+"/"+id, p.size(maxRootless)), bit
+	}
+	return nil, bit
 }
 
 // observe notes an entry that was read before the start, so its record was
-// passed on then. It only says that a piece follows.
+// passed on then. Of a container it only says that a piece may follow, as
+// nothing is known of its other stream.
 func (p *pieces) observe(f map[string][]byte) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if id, broken, ok := ofStream(f); ok && broken {
-		p.noteStream(id, true)
+	if !fromConmon(f) {
+		p.see(f)
+		return
 	}
-	if key, partial, ok := ofConmon(f); ok && partial {
-		p.container(key).cut = true
-		p.container(key).priority = string(f["PRIORITY"])
+	if _, partial := f["CONTAINER_PARTIAL_MESSAGE"]; partial {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if state, bit := p.ofContainer(f); state != nil {
+			state.pending |= bit
+		}
 	}
 }
 
-// forget is called when entries are missing: the next one of each container of
-// conmon is uncertain.
+// forget is called when entries are missing: nothing is certain of what was
+// known.
 func (p *pieces) forget() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.containers = nil
-}
-
-func (p *pieces) noteStream(id string, broken bool) {
-	if !broken {
-		delete(p.streams, id)
-		return
-	}
-	if p.streams == nil || len(p.streams) >= maxPieces {
-		p.streams = map[string]bool{}
-	}
-	p.streams[id] = true
-}
-
-// container returns what is known of a container. When there are too many, all
-// are forgotten, which only drops more.
-func (p *pieces) container(key string) *containerPieces {
-	c := p.containers[key]
-	if c == nil {
-		if p.containers == nil || len(p.containers) >= maxPieces {
-			p.containers = map[string]*containerPieces{}
-		}
-		c = &containerPieces{}
-		p.containers[key] = c
-	}
-	return c
-}
-
-func (p *pieces) noteConmon(key, priority string, partial bool) (drop bool) {
-	_, known := p.containers[key]
-	c := p.container(key)
-	if c.cut {
-		if c.dropped < maxAfterPiece {
-			c.dropped++
-			c.cut = partial || priority != c.priority
-			return true
-		}
-		c.cut = false
-	}
-	if partial {
-		c.cut, c.priority, c.dropped = true, priority, 0
-	}
-	// The first entry after a start or a gap can be the rest of a line.
-	return !known
+	p.streams, p.containers, p.rootless = lastSeen{}, lastSeen{}, lastSeen{}
 }
