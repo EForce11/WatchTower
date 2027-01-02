@@ -21,7 +21,8 @@ import (
 
 const (
 	maxEntries = 4096
-	keptFor    = time.Hour // after a container is seen to have ended
+	keptFor    = time.Hour        // after a container is seen to have ended
+	mainFor    = 30 * time.Second // how long a main process is kept
 
 	maxDepth = 12
 	maxDirs  = 20_000
@@ -42,6 +43,12 @@ type Registry struct {
 	mu    sync.Mutex
 	byID  map[string]*list.Element // of *entry
 	order list.List                // the most recently seen first
+	mains map[string]mainProcess
+}
+
+type mainProcess struct {
+	comm string
+	at   time.Time
 }
 
 type entry struct {
@@ -102,6 +109,25 @@ func (r *Registry) entity(id, mainProcess string) *synapsev1.Container {
 	return c
 }
 
+func (r *Registry) keptMain(id string) (comm string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m, ok := r.mains[id]
+	age := r.now().Sub(m.at)
+	return m.comm, ok && age >= 0 && age < mainFor
+}
+
+// keepMain remembers a main process. When there are too many, all are
+// forgotten.
+func (r *Registry) keepMain(id, comm string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.mains == nil || len(r.mains) >= maxEntries {
+		r.mains = map[string]mainProcess{}
+	}
+	r.mains[id] = mainProcess{comm, r.now()}
+}
+
 // OfPID returns the container of a process, or nil if it runs in none, has
 // ended, or its PID went to another process while it was read.
 func (r *Registry) OfPID(pid int) *synapsev1.Container {
@@ -119,25 +145,31 @@ func (r *Registry) OfPID(pid int) *synapsev1.Container {
 	if id == "" {
 		return nil
 	}
-	// The cgroup of the container is the shortest part of the path with its ID.
-	parts := strings.Split(cgroup[1:], "/")
-	top := cgroup
-	for i := range parts {
-		if p := "/" + strings.Join(parts[:i+1], "/"); IDFromCgroup(p) == id {
-			top = p
-			break
+	main, kept := r.keptMain(id)
+	if !kept {
+		// The cgroup of the container is the shortest part of the path with
+		// its ID.
+		parts := strings.Split(cgroup[1:], "/")
+		top := cgroup
+		for i := range parts {
+			if p := "/" + strings.Join(parts[:i+1], "/"); IDFromCgroup(p) == id {
+				top = p
+				break
+			}
 		}
+		found := map[string]int{}
+		_ = r.walk(hierarchy, top, found) // what was found is enough for a name
+		main = r.comm(found[id])
+		r.keepMain(id, main)
 	}
-	found := map[string]int{}
-	_ = r.walk(hierarchy, top, found) // what was found is enough for a name
-	main := r.comm(found[id])
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.entity(id, main)
 }
 
-// Running returns the containers that have a process, sorted by ID. If the tree
-// cannot be read completely, it returns what was found and an error. Containers
+// Running returns the containers that have a process, sorted by ID. It does not
+// look into the cgroups of the service managers of users. If the tree cannot be
+// read completely, it returns what was found and an error. Containers
 // that a complete walk no longer finds are forgotten an hour later.
 func (r *Registry) Running() ([]*synapsev1.Container, error) {
 	hierarchy, _ := r.hierarchy()
@@ -151,6 +183,7 @@ func (r *Registry) Running() ([]*synapsev1.Container, error) {
 	mains := make([]string, len(ids))
 	for i, id := range ids {
 		mains[i] = r.comm(found[id])
+		r.keepMain(id, mains[i])
 	}
 
 	r.mu.Lock()
@@ -163,8 +196,10 @@ func (r *Registry) Running() ([]*synapsev1.Container, error) {
 		now := r.now()
 		for el := r.order.Front(); el != nil; {
 			next := el.Next()
-			switch e := el.Value.(*entry); {
-			case found[e.id] > 0:
+			e := el.Value.(*entry)
+			_, running := found[e.id]
+			switch {
+			case running:
 			case e.ended.IsZero():
 				e.ended = now
 			case now.Sub(e.ended) >= keptFor:
@@ -208,8 +243,8 @@ func containerOf(file, controller string) (id, cgroup string) {
 }
 
 // walk goes through the cgroup top and those below it, level by level, and
-// notes for each container the lowest PID. It opens no symbolic link below
-// base.
+// notes each container that has a process with its lowest PID, or 0 if none was
+// seen. It opens no symbolic link below base.
 func (r *Registry) walk(base, top string, found map[string]int) error {
 	type dir struct {
 		path  string // as in /proc/<pid>/cgroup
@@ -230,12 +265,11 @@ func (r *Registry) walk(base, top string, found map[string]int) error {
 			continue
 		}
 		if id := IDFromCgroup(d.path); id != "" {
-			if pid := r.lowestPID(filepath.Join(full, "cgroup.procs")); pid > 0 && (found[id] == 0 || pid < found[id]) {
-				found[id] = pid
-			}
+			r.note(found, id, full)
 		}
 		for _, e := range entries {
-			if !e.IsDir() { // a symbolic link is none
+			// A symbolic link is no directory.
+			if !e.IsDir() || userManager.MatchString(e.Name()) {
 				continue
 			}
 			if d.depth >= maxDepth || dirs >= maxDirs {
@@ -247,6 +281,25 @@ func (r *Registry) walk(base, top string, found map[string]int) error {
 		}
 	}
 	return complete
+}
+
+// note notes a cgroup of the container id.
+func (r *Registry) note(found map[string]int, id, dir string) {
+	pid := r.lowestPID(filepath.Join(dir, "cgroup.procs"))
+	lowest, seen := found[id]
+	switch {
+	case pid > 0 && (lowest == 0 || pid < lowest):
+		found[id] = pid
+	case !seen && r.populated(dir):
+		found[id] = 0
+	}
+}
+
+// populated reports whether a cgroup of v2 says that a process is in it or
+// below it. One of v1 says nothing.
+func (r *Registry) populated(dir string) bool {
+	b, err := r.read(filepath.Join(dir, "cgroup.events"), 4<<10)
+	return err == nil && slices.Contains(strings.Split(string(b), "\n"), "populated 1")
 }
 
 func (r *Registry) lowestPID(procs string) int {

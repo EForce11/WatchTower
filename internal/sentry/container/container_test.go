@@ -286,7 +286,7 @@ func TestLimits(t *testing.T) {
 	t.Run("depth", func(t *testing.T) {
 		f := newFake(t)
 		f.group("docker/"+idA, 7)
-		f.group(strings.Repeat("d/", maxDepth-2)+"docker/"+idB, 8) // at the limit
+		f.group(strings.Repeat("d.slice/", maxDepth-2)+"docker/"+idB, 8) // at the limit
 		r := New(f.cgroups, f.proc)
 		if got, err := r.Running(); err != nil || len(got) != 2 {
 			t.Errorf("Running = %d, %v", len(got), err)
@@ -360,5 +360,147 @@ func TestConcurrent(t *testing.T) {
 	}
 	for range 4 {
 		<-done
+	}
+}
+
+func (f *fake) events(path, populated string) {
+	f.t.Helper()
+	f.write(filepath.Join(f.cgroups, path, "cgroup.events"), "populated "+populated+"\nfrozen 0\n")
+}
+
+// The lowest PID counts, whether it is in the container's cgroup or below, and
+// OfPID looks at the whole container from any of them.
+func TestLowestPIDAnywhere(t *testing.T) {
+	for name, pids := range map[string]struct{ top, child int }{"in the top": {5, 50}, "below": {50, 5}} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			dir := "system.slice/docker-" + idA + ".scope"
+			f.group(dir, pids.top)
+			f.group(dir+"/sub", pids.child)
+			f.process(5, "first", "0::/"+dir+"\n")
+			f.process(50, "later", "0::/"+dir+"/sub\n")
+			if pids.child == 5 {
+				f.process(5, "first", "0::/"+dir+"/sub\n")
+				f.process(50, "later", "0::/"+dir+"\n")
+			}
+			r := New(f.cgroups, f.proc)
+			for _, pid := range []int{5, 50} {
+				if got, w := show(r.OfPID(pid)), want(idA, "", "", "first"); got != w {
+					t.Errorf("OfPID(%d) = %s, want %s", pid, got, w)
+				}
+				r.mains = nil
+			}
+			if got, err := r.Running(); err != nil || !slices.Equal(shown(got), []string{want(idA, "", "", "first")}) {
+				t.Errorf("Running = %q, %v", shown(got), err)
+			}
+		})
+	}
+}
+
+// A hierarchy of cgroup v1 that is a link is not followed.
+func TestHierarchyIsNoSymlink(t *testing.T) {
+	f, other := newFake(t), newFake(t)
+	other.group("docker/"+idB, 8)
+	f.group("docker/"+idA, 7)
+	if err := os.Symlink(other.cgroups, filepath.Join(f.cgroups, "pids")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(f.cgroups, f.proc).Running()
+	if err != nil || len(got) != 1 || got[0].Id != idA {
+		t.Errorf("Running = %q, %v", shown(got), err)
+	}
+}
+
+// The cgroups of a user are theirs: many or deep ones must not keep the walk
+// from the containers.
+func TestRunningSkipsUserManagers(t *testing.T) {
+	f := newFake(t)
+	f.group("system.slice/docker-"+idA+".scope", 7)
+	user := "user.slice/user-1000.slice/user@1000.service/"
+	f.group(user+strings.Repeat("d/", maxDepth)+"d", 9)
+	f.group(user+"docker-"+idB+".scope", 10)
+	if got, err := New(f.cgroups, f.proc).Running(); err != nil || len(got) != 1 || got[0].Id != idA {
+		t.Errorf("Running = %q, %v", shown(got), err)
+	}
+}
+
+// A container whose processes are all further down than the walk goes, or whose
+// processes it could not read, is running all the same.
+func TestRunningPopulated(t *testing.T) {
+	f := newFake(t)
+	dir := "machine.slice/libpod-" + idA + ".scope"
+	f.group(dir)
+	f.events(dir, "1")
+	f.group(dir+"/"+strings.Repeat("d/", maxDepth)+"d", 80)
+	f.group("system.slice/docker-" + idB + ".scope")
+	f.events("system.slice/docker-"+idB+".scope", "0")
+	now := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+	r := New(f.cgroups, f.proc)
+	r.now = func() time.Time { return now }
+	got, err := r.Running()
+	if err == nil || !slices.Equal(shown(got), []string{want(idA, "", "", "")}) {
+		t.Errorf("Running = %q, %v", shown(got), err)
+	}
+}
+
+// A container without a PID does not count as ended.
+func TestPopulatedIsNotEnded(t *testing.T) {
+	f := newFake(t)
+	f.group("docker/" + idA)
+	f.events("docker/"+idA, "1")
+	now := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+	r := New(f.cgroups, f.proc)
+	r.now = func() time.Time { return now }
+	r.Learn(&synapsev1.Container{Id: idA, Name: "web"})
+	for range 3 {
+		if got, err := r.Running(); err != nil || len(got) != 1 {
+			t.Fatalf("Running = %q, %v", shown(got), err)
+		}
+		now = now.Add(2 * time.Hour)
+	}
+	if r.byID[idA] == nil {
+		t.Error("forgotten")
+	}
+}
+
+func TestMainProcessIsKept(t *testing.T) {
+	f := newFake(t)
+	dir := "docker/" + idA
+	f.group(dir, 7, 9)
+	f.process(7, "old", "0::/"+dir+"\n")
+	f.process(9, "x", "0::/"+dir+"\n")
+	now := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+	r := New(f.cgroups, f.proc)
+	r.now = func() time.Time { return now }
+	walks := 0
+	read := r.read
+	r.read = func(path string, limit int64) ([]byte, error) {
+		if filepath.Base(path) == "cgroup.procs" {
+			walks++
+		}
+		return read(path, limit)
+	}
+	check := func(after time.Duration, name string, wantWalks int) {
+		t.Helper()
+		now = now.Add(after)
+		if got := r.OfPID(9).GetMainProcess(); got != name || walks != wantWalks {
+			t.Errorf("main process %q after %d walks, want %q after %d", got, walks, name, wantWalks)
+		}
+	}
+	check(0, "old", 1)
+	f.process(7, "new", "0::/"+dir+"\n")
+	check(29*time.Second, "old", 1)
+	check(time.Second, "new", 2)
+	check(-time.Hour, "new", 3) // the clock went back
+}
+
+func TestMainProcessCacheIsBounded(t *testing.T) {
+	f := newFake(t)
+	r := New(f.cgroups, f.proc)
+	for i := range maxEntries + 10 {
+		r.keepMain(fmt.Sprintf("%064x", i), "x")
+	}
+	if len(r.mains) > maxEntries {
+		t.Errorf("%d kept", len(r.mains))
 	}
 }
