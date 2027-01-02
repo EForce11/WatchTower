@@ -12,12 +12,13 @@ import (
 // discoverRoot is the root of the file system. Tests change it.
 var discoverRoot = "/"
 
-// webLogs are the default access logs of nginx and of Apache, as Debian and as
-// Red Hat name it. Caddy is not among them: it writes JSON by default, which
-// Sentry does not parse.
+// webLogs are the default access logs of nginx, of Apache as Debian and as Red
+// Hat name it, and the usual one of Caddy, which logs to the journal unless its
+// configuration names a file.
 var webLogs = []string{
 	"var/log/apache2/access.log",
 	"var/log/apache2/other_vhosts_access.log",
+	"var/log/caddy/access.log",
 	"var/log/httpd/access_log",
 	"var/log/nginx/access.log",
 }

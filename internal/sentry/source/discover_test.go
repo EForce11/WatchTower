@@ -36,6 +36,7 @@ func TestDiscover(t *testing.T) {
 				t.Errorf("%s: syslog %v, trust %v", name, f.Syslog, f.Trust)
 			}
 		}
+		slices.Sort(want) // Discover sorts by path
 		if !slices.Equal(got, want) {
 			t.Errorf("Discover(%v) = %q, want %q", journald, got, want)
 		}
@@ -43,7 +44,7 @@ func TestDiscover(t *testing.T) {
 	check(false)
 	add("var/log/auth.log", "var/log/nginx/access.log", "var/log/nginx/error.log", "var/log/apache2/other_vhosts_access.log",
 		"var/log/apache2/access.log", "var/log/caddy/access.log")
-	web := []string{"var/log/apache2/access.log", "var/log/apache2/other_vhosts_access.log"}
+	web := []string{"var/log/apache2/access.log", "var/log/apache2/other_vhosts_access.log", "var/log/caddy/access.log"}
 	check(true, append(slices.Clone(web), "var/log/nginx/access.log")...)
 	check(false, append(slices.Clone(web), "var/log/auth.log", "var/log/nginx/access.log")...)
 
