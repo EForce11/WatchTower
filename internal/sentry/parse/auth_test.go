@@ -370,3 +370,25 @@ func TestNewID(t *testing.T) {
 		t.Errorf("before 1970: %s", old)
 	}
 }
+
+// A record that may begin in the middle of a line is no attempt.
+func TestAuthUncertain(t *testing.T) {
+	for _, program := range []string{"sshd", "sudo", "su", "login"} {
+		r := record(program, 7, "Failed password for root from 203.0.113.7 port 4711 ssh2")
+		if program == "sshd" && NewAuth().Parse(r) == nil {
+			t.Fatal("no event without the mark")
+		}
+		r.Uncertain = true
+		if e := NewAuth().Parse(r); e != nil {
+			t.Errorf("%s: %v", program, e)
+		}
+	}
+	// Nor is it remembered: the certain line that follows is an attempt.
+	a, r := NewAuth(), sshd(7, "Failed password for root from 203.0.113.7 port 4711 ssh2")
+	r.Uncertain = true
+	a.Parse(r)
+	r.Uncertain = false
+	if a.Parse(r) == nil {
+		t.Error("the uncertain line was remembered")
+	}
+}

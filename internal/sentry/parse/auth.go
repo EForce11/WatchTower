@@ -113,6 +113,12 @@ type attempt struct {
 // authenticate or one that was reported already. The event has no event_id and
 // no agent_id.
 func (a *Auth) Parse(r *source.Record) *synapsev1.Event {
+	// A record that may begin in the middle of a line can name any program and
+	// address. Only streams of stdout or stderr and logs of containers can be
+	// uncertain, and sshd and sudo log by syslog.
+	if r.Uncertain {
+		return nil
+	}
 	var service string
 	var parse func(string) (attempt, bool)
 	switch r.Program {
