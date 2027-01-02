@@ -157,7 +157,8 @@ Add a line there for each false alarm that somebody reports.
 | SSH login after failures | 5 failures in 10 min, then a login without a key within 10 min | high |
 | Repeated wrong passwords for sudo | sudo gave up twice in 10 min for a user | medium |
 | Repeated failed runs of sudo | 3 runs with a wrong password in 10 min for a user, if their number is not known | medium |
-| Web path scan | 20 different paths with 404 in 60 s from an address; recommends a ban of 15 min | medium |
+| Web path scan | 20 different paths with 404 in 60 s from an address | medium |
+| Request for a known hole | what only scanners ask for, such as `/.env` or `${jndi:`; a list of examples | low |
 | Path traversal | `..` as a part of a path, `/etc/passwd` and the like | medium |
 | Path traversal with a successful answer | the same with the status 200 or 206 | high |
 | SQL injection | `union select`, a comparison that is always true, a delay | medium |
@@ -165,3 +166,9 @@ Add a line there for each false alarm that somebody reports.
 
 The others only count for these and give no finding. What the rules do not see
 is in docs/architecture.md, section 9.
+
+**No web rule has a `response` in v0.6.** A web page can make its visitor send any
+request to this server, for example with pictures. So an attacker could get the
+visitor banned. Applications and crawlers can also reach the 20 missing paths of
+"Web path scan" on their own. A failed SSH login needs a program that logs in, so
+"SSH brute force" does recommend a ban.
