@@ -23,6 +23,7 @@ const (
 	keepTime      = time.Hour        // a rotated or deleted file is read this long
 	backlogTime   = 10 * time.Minute // to finish a rotated file
 	quietTime     = time.Minute      // between two log lines or gaps of one kind
+	gzipTime      = 5 * time.Second  // until a compressed file has its time
 	jumpDistance  = 1 << 30          // bytes behind the end at which the middle is not read
 	jumpKeep      = 1 << 20          // bytes before the end at which reading then goes on
 )
@@ -31,15 +32,20 @@ const (
 //
 // After a rename the old file stays open and what is still written to it is
 // read, until the next rotation and for an hour at most. Rotated files that
-// were not seen at Path are read too, unless they are compressed.
+// were not seen at Path are read too, unless they are compressed; a compressed
+// file that was not seen being read is a gap, although it may have been.
+//
+// A rotated file has the name of the log with a number, a date or "old" after
+// it or before its extension. Numbers and dates in the names say which is
+// older; else the time of change does.
 //
 // The saved position is "inode:offset:hash", with the first 8 hex characters
 // of the SHA-256 of the last up to 64 bytes before the offset. A second one,
 // under Path+"#old", belongs to the old file.
 //
 // More than 1 GiB behind the end, reading goes on 1 MiB before it, and a
-// rotated file that is not finished after 10 minutes is given up; both are
-// gaps.
+// rotated file that is not finished after 10 minutes of reading is given up;
+// both are gaps.
 //
 // What cannot be recognized:
 //   - A truncation after which the file has grown past the offset again, if the
@@ -48,10 +54,16 @@ const (
 //     file that got the inode of the old one.
 //   - A truncation before anything of the file was read.
 //   - Lines written to a rotated file after it was given up.
-//   - A rotated file that was removed, renamed to a name without that of the
-//     log, or not changed since the one before it, before it was read.
-//   - Any file with the name of the log as a prefix and a later time of change
-//     is taken for a rotated one, such as a copy that somebody made.
+//   - A rotated file that was removed, or renamed to another form of name,
+//     before it was read.
+//   - A file with the name of a rotated one that somebody else made is read as
+//     one, unless it is a copy of the file that was read just before. A file
+//     that only has that one's beginning and same bytes where the shorter one
+//     ends is taken for a copy.
+//   - After the file of a position is lost, which rotated files were read
+//     before is only known from the position of the old file. Without it they
+//     can be read again; there is a gap then.
+//   - A position at offset 0 proves no file: another one may have its inode.
 //
 // A File must not be copied, and Run must not be called twice at the same time.
 type File struct {
@@ -72,7 +84,7 @@ type File struct {
 
 	// Replaced in tests. Zero: the defaults.
 	interval, retry, merge, linger, maxLinger time.Duration
-	keep, backlog, quiet                      time.Duration
+	keep, backlog, quiet, settle              time.Duration
 	jumpAt, jumpKeep                          int64
 	now                                       func() time.Time
 	newWatcher                                func() (*fsnotify.Watcher, error)
@@ -93,7 +105,7 @@ func (f *File) setDefaults() {
 	}{
 		{&f.interval, checkInterval}, {&f.retry, retryInterval}, {&f.merge, mergeDelay},
 		{&f.linger, lingerTime}, {&f.maxLinger, maxLingerTime}, {&f.keep, keepTime},
-		{&f.backlog, backlogTime}, {&f.quiet, quietTime},
+		{&f.backlog, backlogTime}, {&f.quiet, quietTime}, {&f.settle, gzipTime},
 	} {
 		if *d.v == 0 {
 			*d.v = d.def
@@ -123,7 +135,7 @@ type tail struct {
 	old *reader // the rotated one before it, which may still be written to
 
 	// The saved position, used when the file is first opened.
-	saved    *position3
+	saved    *filePosition
 	appeared bool // the file was not there at first: read it from its start
 
 	// A file that could not be opened is tried again after retry, or when its
@@ -133,10 +145,15 @@ type tail struct {
 		until time.Time
 	}
 
+	oldSaved bool // the position of an old file is to be restored
+
 	rotatedAt time.Time // when another file with data was first seen
-	missingAt time.Time // when Path was first seen to be missing
-	done      []readFile
-	held      map[string]*heldGap
+	// The time of reading the open file since then, and how long a record of
+	// that reading was blocked.
+	spent, blocked time.Duration
+	missingAt      time.Time // when Path was first seen to be missing
+	done           []readFile
+	held           map[string]*heldGap
 }
 
 func (f *File) newTail(out Sink) *tail {
@@ -195,14 +212,18 @@ func (f *File) Run(ctx context.Context, out Sink) error {
 func (t *tail) look(ctx context.Context) (time.Duration, error) {
 	t.flushGaps(false)
 	t.flushLog()
+	opened := t.cur != nil || t.open()
 	moreOld, err := t.readOld(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if t.cur == nil && !t.open() {
+	if !opened {
 		return t.wait(moreOld), nil
 	}
+	start := t.now()
+	t.blocked = 0
 	more, err := t.drain(ctx, t.cur)
+	t.spent += t.now().Sub(start) - t.blocked
 	if err != nil {
 		if !isReadError(err) {
 			return 0, err

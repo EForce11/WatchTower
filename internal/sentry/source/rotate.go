@@ -1,113 +1,77 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// compressed are the endings of rotated files that are not the log anymore,
-// although one can have got the inode of the log.
-var compressed = []string{".gz", ".bz2", ".xz", ".zst"}
 
 const maxDone = 16 // files that were read and are remembered
 
 // readFile is a file of the log that was read.
 type readFile struct {
 	id      fileID
-	at      position3
+	at      filePosition
 	changed time.Time
 }
 
-func isCompressed(name string) bool {
-	return slices.ContainsFunc(compressed, func(end string) bool { return strings.HasSuffix(name, end) })
-}
-
-// logNames returns the names in d that begin with that of the log, without it.
-// cut: the directory has more entries than are looked at.
-func (t *tail) logNames(d *dir) (names []string, cut bool) {
-	base := filepath.Base(t.Path)
-	all, cut, _ := d.names() // what could be read is searched
-	for _, name := range all {
-		if name != base && strings.HasPrefix(name, base) {
-			names = append(names, name)
-		}
+// newer returns the rotated files that came after the open one and are not
+// read, the oldest first. The compressed ones among them are lines that are
+// lost, if they are before the next file that can be read.
+func (t *tail) newer(d *dir, at *unix.Stat_t) (files []rotatedFile, complete bool) {
+	all, complete := t.listRotated(d)
+	// Without a name of its own, only the time says what came after it.
+	me := slices.IndexFunc(all, func(f rotatedFile) bool { return idOf(&f.st) == t.cur.id })
+	if me >= 0 {
+		all = all[me+1:]
 	}
-	return names, cut
-}
-
-// rotatedFile is a candidate for the file that is read next.
-type rotatedFile struct {
-	name string
-	st   unix.Stat_t
-}
-
-// between returns the rotated files that were changed after the one that is
-// read and are not read yet, the oldest first. lost counts the compressed
-// ones among them that were changed before limit.
-func (t *tail) between(d *dir, at *unix.Stat_t, limit time.Time) (files []rotatedFile, lost int, cut bool) {
-	since := t.cur.changed
-	names, cut := t.logNames(d)
-	for _, name := range names {
-		st, err := d.stat(name)
-		if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size == 0 || timeOf(st.Mtim).Before(since) {
-			continue
-		}
-		id := idOf(&st)
+	for i := range all {
+		f := &all[i]
+		changed, id := timeOf(f.st.Mtim), idOf(&f.st)
 		switch {
-		case isCompressed(name):
-			if !timeOf(st.Mtim).After(limit) && !t.wasRead(d, name, timeOf(st.Mtim)) {
-				lost++
+		case me < 0 && changed.Before(t.cur.changed):
+		case isCompressed(f.name):
+			if f.st.Size > 0 && !t.wasRead(changed) {
+				files = append(files, *f)
 			}
-		case id == t.cur.id || id == idOf(at) || (t.old != nil && id == t.old.id) || t.isDone(d, name, id):
-		default:
-			files = append(files, rotatedFile{name, st})
+		case id != t.cur.id && id != idOf(at) && (t.old == nil || id != t.old.id) && !t.isDone(d, f.name, id):
+			files = append(files, *f)
 		}
 	}
-	slices.SortFunc(files, func(a, b rotatedFile) int {
-		if c := timeOf(a.st.Mtim).Compare(timeOf(b.st.Mtim)); c != 0 {
-			return c
-		}
-		return strings.Compare(a.name, b.name)
-	})
-	return files, lost, cut
+	return files, complete
 }
 
-// wasRead reports whether a compressed file is a copy of one that was read: it
-// has its time of change, or its length.
-func (t *tail) wasRead(d *dir, name string, changed time.Time) bool {
-	length, isGzip := gzipLength(d, name)
-	if isGzip && length == 0 {
-		return true // an empty file that was compressed holds no lines
-	}
-	same := func(at time.Time, off int64) bool {
+// wasRead reports whether a compressed file is a copy of one that was seen
+// being read: it has its time of change.
+func (t *tail) wasRead(changed time.Time) bool {
+	same := func(at time.Time) bool {
 		// Some tools keep whole seconds only.
-		return changed.Equal(at) || (changed.Nanosecond() == 0 && changed.Unix() == at.Unix()) ||
-			(isGzip && length == uint32(off)) //nolint:gosec // modulo 2^32
+		return changed.Equal(at) || (changed.Nanosecond() == 0 && changed.Unix() == at.Unix())
 	}
 	for _, r := range []*reader{t.cur, t.old} {
 		if r == nil {
 			continue
 		}
 		var st unix.Stat_t
-		if unix.Fstat(int(r.f.Fd()), &st) == nil && same(timeOf(st.Mtim), r.off) { //nolint:gosec // a descriptor fits
+		if unix.Fstat(int(r.f.Fd()), &st) == nil && same(timeOf(st.Mtim)) { //nolint:gosec // a descriptor fits
 			return true
 		}
 	}
-	return slices.ContainsFunc(t.done, func(f readFile) bool { return same(f.changed, f.at.off) })
+	return slices.ContainsFunc(t.done, func(f readFile) bool { return same(f.changed) })
 }
 
 // isDone reports whether the file was read before. The inode alone does not
 // say so: a new file may have got it.
 func (t *tail) isDone(d *dir, name string, id fileID) bool {
-	i := slices.IndexFunc(t.done, func(f readFile) bool { return f.id == id })
-	if i < 0 {
+	if !slices.ContainsFunc(t.done, func(f readFile) bool { return f.id == id }) {
 		return false
 	}
 	f, _, err := d.open(name)
@@ -115,7 +79,52 @@ func (t *tail) isDone(d *dir, name string, id fileID) bool {
 		return false
 	}
 	defer func() { _ = f.Close() }()
-	return t.done[i].at.matches(f)
+	_, ok := t.doneAt(id, f)
+	return ok
+}
+
+// doneAt returns how far the file f was read, if it was read before.
+func (t *tail) doneAt(id fileID, f *os.File) (int64, bool) {
+	for i := len(t.done) - 1; i >= 0; i-- {
+		if t.done[i].id == id && t.done[i].at.matches(f) {
+			return t.done[i].at.off, true
+		}
+	}
+	return 0, false
+}
+
+// goOn moves r to where reading of its file stopped, if it was read before: a
+// file can come back to Path.
+func (t *tail) goOn(r *reader) {
+	if t.old != nil && t.old.id == r.id {
+		p := filePosition{t.old.id.ino, t.old.off, hashOf(t.old.last)}
+		if p.matches(r.f) {
+			r.moveTo(p.off)
+			_ = t.old.f.Close()
+			t.old = nil
+			t.Positions.Set(t.Path+oldSuffix, "")
+			return
+		}
+	}
+	if off, ok := t.doneAt(r.id, r.f); ok {
+		r.moveTo(off)
+	}
+}
+
+// isCopy reports whether f, of this size, is a copy of what was read of the
+// open file: it begins the same, and is the same where the shorter one ends. A
+// short file is read.
+func (t *tail) isCopy(f *os.File, size int64) bool {
+	end := min(size, t.cur.off)
+	if len(t.cur.head) < checkLen || end < checkLen {
+		return false
+	}
+	var head, a, b [checkLen]byte
+	_, err1 := f.ReadAt(head[:], 0)
+	_, err2 := f.ReadAt(a[:], end-checkLen)
+	_, err3 := t.cur.f.ReadAt(b[:], end-checkLen)
+	err := errors.Join(err1, err2, err3)
+	return (err == nil || errors.Is(err, io.EOF)) && bytes.Equal(head[:], t.cur.head) && a == b
 }
 
 // rotation looks whether another file is at Path now, and moves on. more: the
@@ -153,7 +162,7 @@ func (t *tail) rotation(ctx context.Context, more bool) (time.Duration, error) {
 // leave decides whether reading moves from the open file to the next one, now
 // that the file with at is at Path.
 func (t *tail) leave(ctx context.Context, d *dir, at *unix.Stat_t, more bool) (time.Duration, error) {
-	files, _, _ := t.between(d, at, time.Time{})
+	files, _ := t.newer(d, at)
 	// While the new file is empty, the writer may not have opened it yet.
 	if (at.Size == 0 && len(files) == 0) || idOf(at) == t.cur.id {
 		t.rotatedAt = time.Time{}
@@ -161,38 +170,54 @@ func (t *tail) leave(ctx context.Context, d *dir, at *unix.Stat_t, more bool) (t
 	}
 	now := t.now()
 	if t.rotatedAt.IsZero() {
-		t.rotatedAt = now
+		t.rotatedAt, t.spent = now, 0
 	}
-	waited := now.Sub(t.rotatedAt)
 	keepOld := true
 	switch {
-	case more && waited < t.backlog:
+	case more && t.spent < t.backlog:
 		return 0, nil
 	case more:
 		t.gapRest(t.cur, "the rotated file was not read to its end in time")
 		keepOld = false
-	case now.Sub(t.cur.grownAt) < t.linger && waited < t.maxLinger:
+	case now.Sub(t.cur.grownAt) < t.linger && now.Sub(t.rotatedAt) < t.maxLinger:
 		return min(t.linger, t.interval), nil
 	}
 	return t.moveOn(ctx, d, at, keepOld)
 }
 
-// moveOn opens the next file: the oldest rotated one that was not read, or the
+// moveOn opens the next file: the oldest rotated one that is not read, or the
 // one at Path. The one that is read now becomes the old one if keep is true.
 func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (time.Duration, error) {
-	files, _, _ := t.between(d, at, time.Time{})
+	files, complete := t.newer(d, at)
+	// A rotation during the look can hide a file, and moving past it would lose
+	// it. So look twice, unless the directory never rests.
+	if !t.same(d, at, files) {
+		if t.now().Sub(t.rotatedAt) < t.maxLinger {
+			return min(t.linger, t.interval), nil
+		}
+		complete = false
+	}
 	var next *reader
-	limit := timeOf(at.Mtim)
-	for i := range files {
+	lost := false
+	for i := 0; i < len(files) && next == nil; i++ {
 		c := &files[i]
-		f, st, err := d.open(c.name)
-		if err != nil {
-			t.gap("a rotated file cannot be read", c.st.Size)
+		if isCompressed(c.name) {
+			// One that is still being written does not have its time yet.
+			if t.now().Sub(timeOf(c.st.Mtim)).Abs() < t.settle {
+				return min(t.settle, t.interval), nil
+			}
+			lost = true
 			continue
 		}
-		next = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
-		limit = next.changed
-		break
+		f, st, err := d.open(c.name)
+		switch {
+		case err != nil:
+			t.gap("a rotated file cannot be read", c.st.Size)
+		case t.isCopy(f, st.Size):
+			_ = f.Close()
+		default:
+			next = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
+		}
 	}
 	if next == nil {
 		f, st, ok := t.openLog(d, filepath.Base(t.Path), at)
@@ -200,13 +225,13 @@ func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (
 			return t.interval, nil
 		}
 		next = &reader{f: f, id: idOf(&st), key: t.Path, changed: timeOf(st.Mtim)}
+		t.goOn(next)
 	}
-	_, lost, cut := t.between(d, at, limit)
-	if lost > 0 {
+	if lost {
 		t.gap("a rotated file was compressed before it was read", 0)
 	}
-	if cut {
-		t.gap("there are too many files next to the log to find all rotated ones", 0)
+	if !complete {
+		t.gap("the files next to the log cannot all be seen", 0)
 	}
 	var err error
 	if keep {
@@ -222,6 +247,16 @@ func (t *tail) moveOn(ctx context.Context, d *dir, at *unix.Stat_t, keep bool) (
 	t.cur, t.rotatedAt = next, time.Time{}
 	t.save(next)
 	return 0, nil
+}
+
+// same reports whether the same file is still at Path and the same files are
+// still newer than the open one.
+func (t *tail) same(d *dir, at *unix.Stat_t, files []rotatedFile) bool {
+	again, _ := t.newer(d, at)
+	st, err := d.stat(filepath.Base(t.Path))
+	return err == nil && idOf(&st) == idOf(at) && slices.EqualFunc(files, again, func(a, b rotatedFile) bool {
+		return a.name == b.name && idOf(&a.st) == idOf(&b.st)
+	})
 }
 
 // retire makes the file that is read the old one, and gives up the one that
@@ -300,7 +335,7 @@ func (t *tail) remember(r *reader) {
 	if unix.Fstat(int(r.f.Fd()), &st) != nil { //nolint:gosec // a descriptor fits
 		return
 	}
-	f := readFile{id: r.id, at: position3{r.id.ino, r.off, hashOf(r.last)}, changed: timeOf(st.Mtim)}
+	f := readFile{id: r.id, at: filePosition{r.id.ino, r.off, hashOf(r.last)}, changed: timeOf(st.Mtim)}
 	t.done = append(t.done, f)
 	t.done = t.done[max(0, len(t.done)-maxDone):]
 }
@@ -317,10 +352,11 @@ func (t *tail) missing(ctx context.Context, more bool) error {
 		return err
 	}
 	t.remember(t.cur)
+	// What comes back is treated as after a restart: the log may have been
+	// rotated meanwhile.
+	t.saved = &filePosition{t.cur.id.ino, t.cur.off, hashOf(t.cur.last)}
 	_ = t.cur.f.Close()
-	t.cur, t.appeared, t.missingAt = nil, true, time.Time{}
-	// So that a restart reads a new file from its start, without a gap.
-	t.Positions.Set(t.Path, (&reader{}).position())
+	t.cur, t.missingAt = nil, time.Time{}
 	return nil
 }
 

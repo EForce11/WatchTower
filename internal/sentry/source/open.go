@@ -3,6 +3,7 @@ package source
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,11 +112,11 @@ func (d *dir) names() (names []string, cut bool, err error) {
 	f := os.NewFile(uintptr(fd), d.path) //nolint:gosec // a descriptor is not negative
 	defer func() { _ = f.Close() }()
 	names, err = f.Readdirnames(maxDirEntries + 1)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
 	if len(names) > maxDirEntries {
 		return names[:maxDirEntries], true, nil
-	}
-	if len(names) > 0 {
-		err = nil
 	}
 	return names, false, err
 }

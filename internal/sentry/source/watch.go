@@ -29,7 +29,9 @@ func (f *File) watch() *watcher {
 		return w
 	}
 	w.n = n
-	go w.forward(filepath.Base(f.Path))
+	base := filepath.Base(f.Path)
+	// A rotated file can have its mark before the extension.
+	go w.forward(strings.TrimSuffix(base, filepath.Ext(base)))
 	return w
 }
 
