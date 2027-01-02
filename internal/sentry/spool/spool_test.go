@@ -86,6 +86,23 @@ func TestRestart(t *testing.T) {
 	}
 }
 
+func TestNextLimitsBytes(t *testing.T) {
+	s := realSpool(t, t.TempDir(), 4*mib)
+	for i := range 20 {
+		appendAll(t, s, event(i, info, 10<<10))
+	}
+	b, err := s.Next(t.Context(), 100, 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := proto.Size(b); n > 32<<10 || len(b.Events) < 2 {
+		t.Errorf("%d events in %d bytes", len(b.Events), n)
+	}
+	if b, err := s.Next(t.Context(), 100, 1); err != nil || len(b.Events) != 1 {
+		t.Errorf("%d events, %v, want one whatever its size", len(b.GetEvents()), err)
+	}
+}
+
 func TestAck(t *testing.T) {
 	s := realSpool(t, t.TempDir(), 4*mib)
 	for i := 1; i <= 9; i++ {
@@ -179,7 +196,7 @@ func TestNextWaits(t *testing.T) {
 	s := realSpool(t, t.TempDir(), 4*mib)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	wait := func(ctx context.Context) { _, err := s.Next(ctx, 1); done <- err }
+	wait := func(ctx context.Context) { _, err := s.Next(ctx, 1, maxBatch); done <- err }
 	stillWaits := func() {
 		t.Helper()
 		select {
@@ -212,7 +229,7 @@ func TestNextWaits(t *testing.T) {
 		t.Error(err)
 	}
 	wantClosed(t, "Next that waits", <-done)
-	_, err := s.Next(context.Background(), 1)
+	_, err := s.Next(context.Background(), 1, maxBatch)
 	wantClosed(t, "Next", err)
 	wantClosed(t, "Append", s.Append(event(2, info, 1)))
 	wantClosed(t, "Ack", s.Ack(1))

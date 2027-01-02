@@ -226,7 +226,7 @@ func (f *fixture) wantEmpty() {
 	f.link.Spool.Rewind()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if b, err := f.link.Spool.Next(ctx, 1); err == nil {
+	if b, err := f.link.Spool.Next(ctx, 1, 1); err == nil {
 		f.Fatalf("the spool still has event %s", b.GetEvents()[0].GetEventId())
 	}
 }

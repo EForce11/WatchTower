@@ -102,7 +102,7 @@ func try(t testing.TB, s *Spool, limit int) *synapsev1.EventBatch {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := s.collect(limit)
+	b, err := s.collect(limit, maxBatch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func next(t testing.TB, s *Spool, limit int) *synapsev1.EventBatch {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	b, err := s.Next(ctx, limit)
+	b, err := s.Next(ctx, limit, maxBatch)
 	if err != nil {
 		t.Fatal(err)
 	}

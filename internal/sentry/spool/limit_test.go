@@ -252,6 +252,9 @@ func TestFullDisk(t *testing.T) {
 	if begin, end := strings.Count(log.String(), `"spool: `+lines), strings.Count(log.String(), "over: "+lines); begin != 2 || end != 2 {
 		t.Errorf("log: %s", log.String())
 	}
+	if n := strings.Count(log.String(), " dropped=50\n"); n != 2 {
+		t.Errorf("the number of dropped events is %d times in the log, want 2", n)
+	}
 	if s.used < d.size() {
 		t.Errorf("%d bytes used, %d on disk", s.used, d.size())
 	}
@@ -311,11 +314,11 @@ func TestUnreadableSegment(t *testing.T) {
 	appendAll(t, s, event(1, info, 100), event(2, info, 100))
 	d.failRead = errIO
 	for range readTries - 1 {
-		if _, err := s.collect(1); err == nil {
+		if _, err := s.collect(1, maxBatch); err == nil {
 			t.Error("no error")
 		}
 	}
-	if b, err := s.collect(1); b != nil || err != nil {
+	if b, err := s.collect(1, maxBatch); b != nil || err != nil {
 		t.Errorf("got %v, %v", b, err)
 	}
 	d.failRead = nil
