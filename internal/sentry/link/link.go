@@ -88,7 +88,6 @@ func (l *Link) Run(ctx context.Context) error {
 		log = slog.Default()
 	}
 	r := &runner{Link: l, lanes: newLanes(), results: newResults(), notes: newNotes(log)}
-	r.enabled.set(true)
 
 	var others sync.WaitGroup
 	others.Go(func() { r.deliver(ctx, r.lanes.kills) })

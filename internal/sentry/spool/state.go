@@ -136,10 +136,10 @@ func (sf *stateFile) write(st *state) error {
 	if err != nil {
 		return err
 	}
-	rec := append(make([]byte, headSize, headSize+len(data)), data...)
-	if len(rec) > slotSize {
-		return fmt.Errorf("the state needs %d bytes", len(rec))
+	if len(data) > slotSize-headSize {
+		return fmt.Errorf("the state needs %d bytes", len(data))
 	}
+	rec := append(make([]byte, headSize, slotSize), data...)
 	seal(rec, sf.gen+1)
 	slot := 0
 	for slot == sf.synced || slot == sf.syncing || slot == sf.newest {

@@ -95,11 +95,12 @@ func (s *session) beat(ctx context.Context, sources []*synapsev1.SourceState) er
 		beat.RuleVersion = s.RuleVersion()
 	}
 	answer, err := s.client.Heartbeat(ctx, beat)
-	if err != nil {
-		return err
+	if err == nil {
+		s.obey(answer.GetStatus())
 	}
-	s.obey(answer.GetStatus())
-	return nil
+	// A Core that cannot answer heartbeats does not stop the events.
+	s.enabled.openUnlessSet()
+	return err
 }
 
 // obey does what the status of Core asks for. A status that it does not know
