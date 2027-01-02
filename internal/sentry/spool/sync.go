@@ -73,6 +73,7 @@ func (s *Spool) sync() error {
 	s.review()
 	if len(s.trash) > 0 {
 		s.emptyTrash()
+		s.makeRoom(queues-1, 0) // the start may have failed to
 	}
 	if want := (s.next + lead + step - 1) / step * step; want > s.bound && !s.closed {
 		s.bound, s.unsaved = want, true

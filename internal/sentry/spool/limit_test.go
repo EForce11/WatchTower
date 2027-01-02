@@ -357,3 +357,22 @@ func TestDamageOnFullDiskIsNotForgotten(t *testing.T) {
 		t.Error("no gap")
 	}
 }
+
+// If the files over the limit cannot be removed at the start, that is made up
+// for without an event.
+func TestLowerLimitWhenRemovingFails(t *testing.T) {
+	d := newMemDisk(1)
+	s := memSpool(t, d, mib, 2000, "a", nil)
+	for i := range 100 {
+		appendAll(t, s, event(i, info, 500))
+	}
+	d.failRemove = errIO
+	s = memSpool(t, d, stateSize+10_000, 2000, "a", nil)
+	d.failRemove = nil
+	if err := s.sync(); err != nil {
+		t.Fatal(err)
+	}
+	if d.size() > stateSize+10_000 {
+		t.Errorf("%d bytes", d.size())
+	}
+}
