@@ -1,0 +1,86 @@
+// Package container says which container a process belongs to. It reads only
+// /proc and the cgroup tree.
+package container
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
+
+var (
+	anyID = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
+	// Docker, Podman, CRI-O, containerd, Kubernetes, LXC and systemd-nspawn.
+	containerPart = regexp.MustCompile(`^(docker-.*\.scope|docker|libpod.*|(crio|cri-containerd)-.*|kubepods.*|lxc.*|machine-.*|machine\.slice)$`)
+	conmonScope   = regexp.MustCompile(`^libpod-conmon-([0-9a-f]{64})\.scope$`)
+	userManager   = regexp.MustCompile(`^user@\d+\.service$`)
+)
+
+// IDFromCgroup returns the ID of the container in which a process with this
+// cgroup path runs, or "" if it runs in none or the ID is not known. A conmon
+// that watches a container does not run in it. An ID is taken only from outside
+// user@N.service: below it the cgroups belong to the user, who can give them
+// any name.
+func IDFromCgroup(path string) string {
+	if !InContainer(path) {
+		return ""
+	}
+	if _, ok := Conmon(path); ok {
+		return ""
+	}
+	if m := anyID.FindStringSubmatch(path); m != nil && !ofUser(strings.Split(path[1:], "/")) {
+		return m[1]
+	}
+	return ""
+}
+
+// InContainer reports whether a part of the cgroup path belongs to a container.
+// This is so for the scope of a conmon too, so ask Conmon first.
+func InContainer(path string) bool {
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	return slices.ContainsFunc(strings.Split(path[1:], "/"), ofContainer)
+}
+
+// Conmon reports whether path is the scope of the process with which Podman
+// watches a container, and of which container. The ID is "" below
+// user@N.service. Podman puts conmon next to the container, below the same
+// slice, so a scope inside a container is none.
+func Conmon(path string) (id string, ok bool) {
+	if !strings.HasPrefix(path, "/") {
+		return "", false
+	}
+	parts := strings.Split(path[1:], "/")
+	m := conmonScope.FindStringSubmatch(parts[len(parts)-1])
+	if m == nil || !conmonParents(parts[:len(parts)-1]) {
+		return "", false
+	}
+	if ofUser(parts) {
+		return "", true
+	}
+	return m[1], true
+}
+
+// conmonParents reports whether a scope of conmon can be there: below slices,
+// or below the service manager of a user, but not inside a container.
+func conmonParents(parts []string) bool {
+	for i, p := range parts {
+		switch {
+		case i == 0 && p == "machine.slice":
+		case ofContainer(p):
+			return false
+		case !strings.HasSuffix(p, ".slice") && !userManager.MatchString(p):
+			return false
+		}
+	}
+	return true
+}
+
+func ofContainer(part string) bool {
+	return containerPart.MatchString(part) || anyID.MatchString(part)
+}
+
+func ofUser(parts []string) bool {
+	return slices.ContainsFunc(parts, userManager.MatchString)
+}
