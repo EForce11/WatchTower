@@ -1,0 +1,10 @@
+# A guessed password looks like this. Near it: somebody who mistypes five times
+# and then remembers.
+title: SSH login after failures
+id: 495fa62b-a7ec-406d-9b58-97b0837fdfed
+correlation:
+  type: temporal_ordered
+  rules: [461b9a4c-b837-42e3-837b-17c2687ba821, 2a21066f-1fff-45c1-a74e-d83e096221c1]
+  group-by: [src.ip]
+  timespan: 10m
+level: high

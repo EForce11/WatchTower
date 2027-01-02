@@ -1,0 +1,8 @@
+match:
+  - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, auth.attempts: 3, user.name: alice }
+  - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, auth.attempts: 6, user.name: alice }
+no_match:
+  - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, auth.attempts: 1, user.name: alice }
+  - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, auth.attempts: 2, user.name: alice }
+  - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice }
+  - { class: authentication, auth.service: sudo, auth.outcome: success, auth.method: password, user.name: alice }

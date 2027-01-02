@@ -1,0 +1,10 @@
+# Near it: several people behind one address who all mistype within 5 minutes.
+title: SSH user enumeration
+id: 0a466d15-2705-46dd-b5aa-98f3d4d01308
+correlation:
+  type: value_count
+  rules: [8f0c6c1e-1f6b-4c3e-9a3e-0b5f8e6b2a11]
+  group-by: [src.ip]
+  timespan: 5m
+  condition: { field: user.name, gte: 5 }
+level: medium

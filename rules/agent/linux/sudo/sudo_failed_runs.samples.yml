@@ -1,0 +1,11 @@
+match:
+  - { repeat: 3, every: 5m, event: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice } }
+no_match:
+  # Two runs with a typo, each with a good password after it.
+  - - { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice }
+    - { after: 3s, event: { class: authentication, auth.service: sudo, auth.outcome: success, auth.method: password, user.name: alice } }
+    - { after: 5m, event: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice } }
+    - { after: 3s, event: { class: authentication, auth.service: sudo, auth.outcome: success, auth.method: password, user.name: alice } }
+  - { repeat: 10, every: 6m, event: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice } }
+  - - { repeat: 2, every: 1m, event: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: alice } }
+    - { after: 1m, event: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.method: password, user.name: bob } }

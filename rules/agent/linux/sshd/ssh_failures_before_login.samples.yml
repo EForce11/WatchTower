@@ -1,0 +1,5 @@
+match:
+  - { repeat: 5, every: 2m, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+no_match:
+  - { repeat: 4, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+  - { repeat: 20, every: 3m, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }

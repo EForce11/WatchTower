@@ -1,0 +1,10 @@
+# sudo gave up after all its questions (three by default). The number is there
+# only if no line of PAM came first, see sudo_failed_run.yml.
+title: sudo gave up after wrong passwords
+id: c2c484af-ce09-4acd-8f3e-431c41b26fd7
+logsource: { product: linux, service: sudo }
+detection:
+  sel: { class: authentication, auth.service: sudo, auth.outcome: failure, auth.attempts: '*' }
+  few: { auth.attempts: [1, 2] }
+  condition: sel and not few
+level: low

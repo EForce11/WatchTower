@@ -1,0 +1,6 @@
+match:
+  - { repeat: 20, every: 189s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+no_match:
+  # A script with an old password, every 4 minutes.
+  - { repeat: 200, every: 240s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+  - { repeat: 19, every: 1s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }

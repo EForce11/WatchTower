@@ -1,0 +1,13 @@
+# Three runs, not two, because a run with one typo looks like one with three wrong
+# passwords. sudo does not ask again for some minutes after a good password, so
+# three of them in 10 minutes are rare. No response, as for
+# sudo_wrong_passwords.yml.
+title: Repeated failed runs of sudo
+id: fba7b438-8724-48f3-90b6-1a39b319ecd7
+correlation:
+  type: event_count
+  rules: [b2bcf1d3-3b6f-4173-82c1-6cfb84c93799]
+  group-by: [user.name]
+  timespan: 10m
+  condition: { gte: 3 }
+level: medium

@@ -1,7 +1,15 @@
+# A failed login, which alone means nothing. It counts for other rules only if
+# the event has an address.
+#
+# Keys do not count: a client offers all keys of its agent, so an administrator
+# with six of them has five failures in one login, and nobody guesses a key. An
+# attempt that sshd logs only when the connection ends, as on hosts that allow
+# only keys, has the method "none" and counts.
 title: SSH authentication failure
 id: 8f0c6c1e-1f6b-4c3e-9a3e-0b5f8e6b2a11
 logsource: { product: linux, service: sshd }
 detection:
   sel: { class: authentication, auth.service: sshd, auth.outcome: failure }
-  condition: sel
+  key: { auth.method: [publickey, hostbased, gssapi-with-mic, gssapi-keyex] }
+  condition: sel and not key
 level: low

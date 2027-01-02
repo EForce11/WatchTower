@@ -1,0 +1,11 @@
+# A run of sudo with at least one wrong password, as PAM reports it. This is what
+# a default Debian or Ubuntu gives: one event for each run, without the number of
+# wrong passwords.
+title: sudo run with a wrong password
+id: b2bcf1d3-3b6f-4173-82c1-6cfb84c93799
+logsource: { product: linux, service: sudo }
+detection:
+  sel: { class: authentication, auth.service: sudo, auth.outcome: failure }
+  counted: { auth.attempts: '*' }
+  condition: sel and not counted
+level: low

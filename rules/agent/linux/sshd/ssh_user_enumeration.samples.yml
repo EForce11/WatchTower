@@ -1,0 +1,20 @@
+match:
+  - - { after: 70s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: admin } }
+    - { after: 70s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: oracle } }
+    - { after: 70s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: test } }
+    - { after: 70s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: pi } }
+    - { after: 70s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: ubuntu } }
+no_match:
+  # One name again and again is a brute force.
+  - { repeat: 50, every: 5s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: password, src.ip: 203.0.113.7, user.name: root } }
+  # A family of four, each with a typo.
+  - - { after: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: alice } }
+    - { after: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: bob } }
+    - { after: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: carol } }
+    - { after: 10s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: dave } }
+  # Slower than 5 in 5 minutes.
+  - - { after: 80s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: admin } }
+    - { after: 80s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: oracle } }
+    - { after: 80s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: test } }
+    - { after: 80s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: pi } }
+    - { after: 80s, event: { class: authentication, auth.service: sshd, auth.outcome: failure, auth.method: none, src.ip: 203.0.113.7, user.name: ubuntu } }
