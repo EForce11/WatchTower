@@ -451,7 +451,7 @@ func parseNPM(line string, cut bool) (a access, ok bool) {
 	if p == nil {
 		// Cut before the peer.
 		a.cut = true
-		return a, cut || strings.HasPrefix(" [Client ", rest)
+		return a, cut || strings.HasPrefix(" [Client ", rest) //nolint:gocritic // rest is its start
 	}
 	a.peer, rest = p[1], rest[len(p[0]):]
 	more := npmRest.FindString(rest)
@@ -474,11 +474,8 @@ var errFormat = errors.New("not the expected format")
 // cannot leave. request.client_ip can come from a header and is not used.
 // Names of fields are compared exactly, and none that is used may come twice.
 func parseCaddy(line string, cut bool) (a access, ok bool) {
-	var whole json.RawMessage
-	if err := json.Unmarshal([]byte(line), &whole); err != nil {
-		// A Decoder says of every value that ends too early that it does.
-		atEnd := errors.Is(json.NewDecoder(strings.NewReader(line)).Decode(&whole), io.ErrUnexpectedEOF)
-		if !cut && !atEnd {
+	if !json.Valid([]byte(line)) {
+		if !cut && !endsEarly(line) {
 			return a, false
 		}
 		cut = true
@@ -488,7 +485,7 @@ func parseCaddy(line string, cut bool) (a access, ok bool) {
 	err := object(c.d, 1, map[string]func(int) error{
 		"logger": c.text(&c.logger), "request": c.request, "status": c.status, "ts": c.time,
 	})
-	if !c.hasRequest || c.logger != "http.log.access" && !strings.HasPrefix(c.logger, "http.log.access.") {
+	if !c.hasRequest || !isAccessLogger(c.logger) {
 		return a, false
 	}
 	switch {
@@ -515,6 +512,18 @@ func parseCaddy(line string, cut bool) (a access, ok bool) {
 	// Several header lines are one list (RFC 9110, 5.3).
 	c.a.forwarded = strings.Join(c.forwardedFor, ", ")
 	return c.a, true
+}
+
+// isAccessLogger reports whether an entry is of an access log of Caddy.
+func isAccessLogger(name string) bool {
+	return name == "http.log.access" || strings.HasPrefix(name, "http.log.access.")
+}
+
+// endsEarly reports whether line is JSON as far as it goes. A Decoder says of
+// every value that ends too early that it does.
+func endsEarly(line string) bool {
+	var v json.RawMessage
+	return errors.Is(json.NewDecoder(strings.NewReader(line)).Decode(&v), io.ErrUnexpectedEOF)
 }
 
 // caddyReader reads the fields of an entry that are used.

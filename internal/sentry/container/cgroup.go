@@ -52,18 +52,19 @@ func placedByRuntime(parents []string, name string) bool {
 		return parents[0] == "system.slice" && !slices.ContainsFunc(parents[:n-1], func(p string) bool { return !isSlice(p) })
 	}
 	kubernetes := len(parents) > 0 && strings.HasPrefix(parents[0], "kubepods")
-	for _, p := range parents {
-		plain := !strings.Contains(p, ".")
-		switch {
-		case isSlice(p):
-		case p == "docker" || p == "libpod_parent":
-		case plain && (strings.HasPrefix(p, "kubepods") || strings.HasPrefix(p, "pod")):
-		case kubernetes && (p == "besteffort" || p == "burstable"):
-		default:
-			return false
-		}
+	return !slices.ContainsFunc(parents, func(p string) bool { return !runtimeParent(p, kubernetes) })
+}
+
+// runtimeParent reports whether a runtime of the host can have a cgroup below p.
+func runtimeParent(p string, kubernetes bool) bool {
+	plain := !strings.Contains(p, ".")
+	switch {
+	case isSlice(p), p == "docker", p == "libpod_parent":
+		return true
+	case plain && (strings.HasPrefix(p, "kubepods") || strings.HasPrefix(p, "pod")):
+		return true
 	}
-	return true
+	return kubernetes && (p == "besteffort" || p == "burstable")
 }
 
 // isSlice reports whether p is a slice of the host: not one of a guest.
