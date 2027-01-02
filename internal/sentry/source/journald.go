@@ -517,10 +517,10 @@ func (j *Journald) works(ctx context.Context, p *position) bool {
 
 // stuck reports whether a damaged entry after the position stops journalctl. In
 // an older boot it was read without --follow, so its failure is enough. In the
-// current one it is started again without: it must end with success (then there is merely nothing new)
-// or print a new entry (then reading goes on). If it does neither, it must
-// still be able to print the newest entry; otherwise it does not work at all,
-// and skipping would only lose entries.
+// current one it is started again without: it must end with success (then there
+// is merely nothing new) or print a new entry (then reading goes on). If it
+// does neither, it must still be able to print the newest entry; otherwise it
+// does not work at all, and skipping would only lose entries.
 func (j *Journald) stuck(ctx context.Context, p *position) bool {
 	ctx, cancel := context.WithTimeout(ctx, availableFor)
 	defer cancel()
@@ -633,7 +633,9 @@ func microseconds(b []byte) int64 {
 
 // ending says how a run of journalctl ended.
 type ending struct {
-	// silent: it was stopped because the first entry did not come in time.
+	// silent: it was stopped because it printed nothing for too long: its
+	// first entry did not come in time or, without --follow, the next one or
+	// the end did not.
 	silent bool
 	stderr string
 	// partial is the time of an entry that was cut off, in µs, and partialBoot
