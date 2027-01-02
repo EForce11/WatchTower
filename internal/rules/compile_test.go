@@ -68,7 +68,11 @@ func TestCompileErrors(t *testing.T) {
 		{"no title", strings.Replace(outcome(1, "x"), "title: D1", "title: ''", 1), "title"},
 		{"unknown custom key", outcome(1, "x") + "custom: { foo: 1 }\n", "foo"},
 		{"unknown requirement", outcome(1, "x") + "custom: { requires: [ebpf] }\n", "ebpf"},
-		{"generate false", outcome(1, "x") + "custom: { generate: false }\n", "generate"},
+		{"expensive re", det(1, "  sel: { http.path|re: 'a.{0,100}b' }\n  condition: sel"), "http.path|re: the expression is too expensive"},
+		{"expensive re in another form", det(1, "  sel: { http.path|re: '(?i)(\\w{1,10}x){1,10}' }\n  condition: sel"), "expensive"},
+		{"expensive wildcards", det(1, "  sel: { http.path: 'a"+strings.Repeat("?", 200)+"' }\n  condition: sel"), "expensive"},
+		{"generate is text", outcome(1, "x") + "custom: { generate: 'true' }\n", "generate"},
+		{"generate false, but nobody references it", outcome(1, "x") + "custom: { generate: false }\n", "generate"},
 		{"unknown action", outcome(1, "x") + "custom: { response: { action: BAN_PERM, ttl: 1h } }\n", "BAN_PERM"},
 		{"response without ttl", outcome(1, "x") + "custom: { response: { action: BAN_TEMP } }\n", "ttl"},
 		{"response for too long", outcome(1, "x") + "custom: { response: { action: BAN_TEMP, ttl: 8d } }\n", "ttl"},
@@ -100,7 +104,7 @@ func TestCompileErrors(t *testing.T) {
 		{"no rules", corr(2, ok), "rules"},
 		{"rule twice", corr(2, ok, 1, 1), uid(1)},
 		{"unknown rule", corr(2, ok, 9), uid(9)},
-		{"rule that references itself", corr(2, ok, 2), "cycle"},
+		{"rule that references itself", corr(2, ok, 2) + "custom: { generate: true }\n", "cycle"},
 		{"agent rule that references a core rule", corr(2, ok, 4), "core"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,9 +130,46 @@ func TestCompileErrors(t *testing.T) {
 
 func TestCycle(t *testing.T) {
 	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 5 }"
-	_, _, err := Compile(rulesFS(outcome(1, "x"), corr(2, body, 1, 4), corr(3, body, 2), corr(4, body, 3)), tierA)
+	const silent = "custom: { generate: false }\n"
+	_, _, err := Compile(rulesFS(outcome(1, "x"), corr(2, body, 1, 4)+silent, corr(3, body, 2)+silent, corr(4, body, 3)+silent), tierA)
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// Whether a correlation goes silent must never be a surprise.
+func TestReferencedCorrelationMustSayGenerate(t *testing.T) {
+	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 1 }"
+	for custom, want := range map[string]string{
+		"":                              "error",
+		"custom: { scope: agent }\n":    "error",
+		"custom: { generate: false }\n": "C3",
+		"custom: { generate: true }\n":  "C2 C3",
+	} {
+		e, _, err := Compile(rulesFS(outcome(1, "failure"), corr(2, body, 1)+custom, corr(3, body, 2)), tierA)
+		if want == "error" {
+			if err == nil || !strings.Contains(err.Error(), "C2") || !strings.Contains(err.Error(), "generate") {
+				t.Errorf("%q: %v", custom, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&feed{e: e}).at(0, failure("i")); got != want {
+			t.Errorf("%q: got %q, want %q", custom, got, want)
+		}
+	}
+}
+
+// What a rule pack needs must stay below the limit.
+func TestOrdinaryExpressionsAreAccepted(t *testing.T) {
+	for _, re := range []string{
+		`(?i)\bunion\b.*\bselect\b`, `(?i)union\s+(all\s+)?select`, `^\d{1,3}(\.\d{1,3}){3}$`, `[0-9a-f]{64}`,
+		`(?i)\b(or|and)\b\s*["]?\w+["]?\s*=\s*["]?\w+`, `(?i)\b(sleep|benchmark|pg_sleep|waitfor)\s*\(`,
+		"(?i)(;|\\||&&|\\$\\(|`)\\s*(cat|id|wget|curl|bash|sh|nc|python3?|perl|whoami|uname|ls|ping)\\b",
+	} {
+		mustCompile(t, det(1, "  sel: { http.query|re: '"+re+"' }\n  condition: sel"))
 	}
 }
 
@@ -162,7 +203,7 @@ func TestInactive(t *testing.T) {
 	const body = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 1 }"
 	texts := []string{
 		outcome(1, "failure") + "custom: { requires: [process_exec] }\n",
-		corr(2, body, 1, 4),
+		corr(2, body, 1, 4) + "custom: { generate: false }\n",
 		corr(3, body, 2),
 		outcome(4, "failure"),
 		outcome(5, "failure"),

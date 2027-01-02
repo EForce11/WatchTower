@@ -40,17 +40,11 @@ func (r *Rule) parseCustom(n *yaml.Node) error {
 				err = fmt.Errorf("%q is not agent or core", r.Scope)
 			}
 		case "requires":
-			r.requires, err = scalars(e.value)
-			for _, name := range r.requires {
-				if requirements[name] == nil {
-					err = fmt.Errorf("unknown requirement %q", name)
-				}
-			}
+			r.requires, err = parseRequires(e.value)
 		case "generate":
-			// It can only lift the silence of a referenced rule. false would
-			// look as if it could silence another one.
-			if r.generate = e.value.ShortTag() == "!!bool" && e.value.Value == "true"; !r.generate {
-				err = errors.New("can only be true")
+			generate := e.value.Value == "true"
+			if r.generate = &generate; e.value.ShortTag() != "!!bool" || !generate && e.value.Value != "false" {
+				err = errors.New("is not true or false")
 			}
 		case "response":
 			r.response, err = parseResponse(e.value)
@@ -62,6 +56,16 @@ func (r *Rule) parseCustom(n *yaml.Node) error {
 		}
 	}
 	return nil
+}
+
+func parseRequires(n *yaml.Node) ([]string, error) {
+	names, err := scalars(n)
+	for _, name := range names {
+		if requirements[name] == nil {
+			return nil, fmt.Errorf("unknown requirement %q", name)
+		}
+	}
+	return names, err
 }
 
 func parseResponse(n *yaml.Node) (*Response, error) {

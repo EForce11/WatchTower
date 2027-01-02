@@ -22,9 +22,12 @@ type Engine struct {
 	mu      sync.Mutex
 	start   time.Time // arrival of the first event
 	latest  int64     // latest arrival, since start
-	uses    uint64
+	seq     uint64
 	groups  map[groupKey]*group
-	times   int // that the groups have room for, together
+	lists   []*groupList // of all correlations
+	times   int          // that the groups have room for, together
+	keys    []uint64     // for add
+	seen    map[uint64]struct{}
 	evicted uint64
 }
 
@@ -46,13 +49,14 @@ type Finding struct {
 	// them. Empty: nobody but the service itself can have written them.
 	Trust string
 	// Group has the values that the events of a correlation share, by WES path,
-	// each at most 256 bytes long. An attacker can choose them.
+	// each at most 256 bytes long. An attacker can choose them. If Trust is
+	// "container", container.id is there too, or container.name without an ID.
 	Group map[string]string
 	// Count is the number of events, of different values for value_count, and of
-	// rules for temporal and temporal_ordered. A correlation gives its finding
-	// as soon as its condition is true, so this is not the size of an attack.
+	// rules for temporal and temporal_ordered, that made the condition true. It
+	// is not the size of an attack.
 	Count int
-	// First and Last are times of arrival.
+	// First and Last are the own times of the events.
 	First, Last time.Time
 	Response    *Response // nil: none is recommended
 	EventIDs    []string  // at most 20, the oldest first
@@ -95,13 +99,9 @@ func newEngine(rules []Rule, mapping map[string]string, tier synapsev1.Collector
 		maxGroups: maxGroups,
 		maxTimes:  maxTimes,
 		groups:    map[groupKey]*group{},
+		seen:      map[uint64]struct{}{},
 	}
-	referenced := map[string]bool{}
-	for _, r := range ordered {
-		for _, id := range r.Correlates {
-			referenced[id] = true
-		}
-	}
+	referenced := referencedIDs(rules)
 	var inactive []Inactive
 	reasons := map[string]string{} // of the inactive rules, by ID
 	index := map[string]int{}      // of the active rules, by ID
@@ -115,11 +115,14 @@ func newEngine(rules []Rule, mapping map[string]string, tier synapsev1.Collector
 			inactive = append(inactive, Inactive{Title: r.Title, Reason: reason})
 			continue
 		}
-		a := &activeRule{Rule: r, silent: referenced[r.ID] && !r.generate}
+		a := &activeRule{Rule: r, silent: referenced[r.ID] && (r.generate == nil || !*r.generate)}
 		if r.detection != nil {
 			e.setSlots(r.detection, mapping, slots)
 		} else {
 			a.corr = newCorrelator(r.correlation, mapping, index)
+			for i := range a.corr.lists {
+				e.lists = append(e.lists, &a.corr.lists[i])
+			}
 		}
 		index[r.ID] = len(e.rules)
 		e.rules = append(e.rules, a)
@@ -156,12 +159,10 @@ func (r *Rule) inactive(tier synapsev1.CollectorTier, reasons map[string]string)
 	return ""
 }
 
-// Eval evaluates an event. now is its arrival, and must come from time.Now, so
-// that windows do not depend on changes of the clock. at is the time that the
-// event itself has: if that is longer ago than the window of a correlation, the
-// event does not count for it. Without that time, or if it is in the future,
-// only the arrival decides. id is the UUID of the event; another one is missing
-// in the findings of correlations.
+// Eval evaluates an event. now is its arrival, and must come from time.Now. at is
+// the time that the event itself has, which decides what is in a window; if it
+// is zero, the arrival is taken. id is the UUID of the event; another one is
+// missing in the findings of correlations.
 func (e *Engine) Eval(now, at time.Time, id string, f Fields) []Finding {
 	findings, _ := e.eval(now, at, id, f)
 	return findings
@@ -169,6 +170,9 @@ func (e *Engine) Eval(now, at time.Time, id string, f Fields) []Finding {
 
 // eval also returns which rules the event is an occurrence of.
 func (e *Engine) eval(now, at time.Time, id string, f Fields) (findings []Finding, occurs []bool) {
+	if at.IsZero() {
+		at = now
+	}
 	occurs = make([]bool, len(e.rules))
 	ev := make(event, len(e.slots))
 	for i, path := range e.slots {
@@ -181,7 +185,7 @@ func (e *Engine) eval(now, at time.Time, id string, f Fields) (findings []Findin
 		occurs[i] = true
 		if !r.silent {
 			fd := r.finding(f)
-			fd.Count, fd.First, fd.Last, fd.EventIDs = 1, now, now, []string{id}
+			fd.Count, fd.First, fd.Last, fd.EventIDs = 1, at, at, []string{id}
 			findings = append(findings, fd)
 		}
 	}
@@ -193,8 +197,8 @@ func (r *activeRule) finding(f Fields) Finding {
 	return Finding{RuleID: r.ID, Title: r.Title, Level: levels[r.Level], Trust: f[trustPath], Response: r.response}
 }
 
-// Evicted returns how many groups were removed before their window was over,
-// because there were too many. Each can have hidden an attack.
+// Evicted returns how many groups were removed before they were over, because
+// there were too many. Each can have hidden an attack.
 func (e *Engine) Evicted() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
