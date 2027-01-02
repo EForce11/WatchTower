@@ -94,6 +94,13 @@ func TestPieces(t *testing.T) {
 		"conmon, a claim that stays":     {m{c("6", full), c("6", part), c("0", part), c("6", full), c("6", full), c("0", full), c("6", full)}, "ucUuuu."},
 		"conmon, another container":      {m{c("6", full), conmon("b", "6", full), c("6", part), conmon("b", "6", full), c("6", full)}, "uuc.u"},
 		"conmon, odd priority":           {m{c("x", full), c("x", full), c("", part), c("x", full)}, "u.cu"},
+		// The two cases that the rule does not see: the last entry is the rest of
+		// a line and passes as certain. The state began inside a line of stdout,
+		// and the rest claims the priority that stderr made known.
+		"conmon, not seen: began inside a line": {m{c("3", full), c("3", full)}, "u."},
+		// Both streams had a cut line, and the rest of that of stderr claimed
+		// "<6>".
+		"conmon, not seen: both streams": {m{c("6", full), c("3", full), c("6", part), c("3", part), c("6", full), c("3", full), c("6", full)}, "uucUuu."},
 		// A user cannot speak for the container of root.
 		"rootless": {m{rootless("a", "6", full), rootless("a", "6", full), c("6", full), rootless("a", "6", part), c("6", full), c("6", full)}, "u.uc.."},
 		// A conmon that is not where the host runs one.
