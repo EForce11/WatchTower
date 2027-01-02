@@ -1,0 +1,233 @@
+package link
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/EForce11/WatchTower/internal/sentry/spool"
+	synapsev1 "github.com/EForce11/WatchTower/pkg/synapse/v1"
+)
+
+const (
+	maxOpen   = 4   // batches without an acknowledgement
+	batchSize = 500 // events
+	ackWait   = time.Minute
+	readAgain = time.Second // after the spool could not be read
+)
+
+var (
+	errNoAck  = fmt.Errorf("Core did not acknowledge any events for %s", ackWait)
+	errBadAck = errors.New("Core acknowledged events that were never sent")
+	errEnded  = errors.New("Core ended the stream")
+)
+
+type eventStream = grpc.BidiStreamingClient[synapsev1.StreamEventsRequest, synapsev1.StreamEventsResponse]
+
+// events sends the events of the spool on one stream until it breaks.
+func (s *session) events(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stream, err := s.client.StreamEvents(ctx)
+	if err != nil {
+		return 0, err
+	}
+	s.Spool.Rewind()
+	open := newOpenBatches(func() { cancel(errNoAck) })
+	defer open.stop()
+	var sender sync.WaitGroup
+	sender.Go(func() {
+		if err := s.send(ctx, stream, open); err != nil {
+			cancel(err)
+		}
+	})
+	cancel(s.receive(stream, open)) // has no effect if something else was first
+	// A sender that still took batches from the spool after the next Rewind would
+	// keep them from being sent, and a later acknowledgement would cover them.
+	sender.Wait()
+	err = context.Cause(ctx)
+	if errors.Is(err, errNoAck) || errors.Is(err, errBadAck) {
+		return open.worked(start), err // the time without an answer does not count
+	}
+	return time.Since(start), err
+}
+
+// send sends batches until ctx ends. An error of the stream shows in receive.
+func (s *session) send(ctx context.Context, stream eventStream, open *openBatches) error {
+	for open.reserve(ctx) {
+		batch, err := s.nextBatch(ctx)
+		if err != nil {
+			return err
+		}
+		if !s.enabled.wait(ctx) {
+			return nil
+		}
+		batch.AgentId = s.agentID
+		for _, ev := range batch.GetEvents() {
+			ev.AgentId = s.agentID
+		}
+		// Before Send, because the answer can come before it returns.
+		open.add(batch.GetBatchSeq())
+		s.sent.Store(max(s.sent.Load(), batch.GetBatchSeq()))
+		if err := stream.Send(&synapsev1.StreamEventsRequest{Batch: batch}); err != nil {
+			return nil //nolint:nilerr // receive gets the reason
+		}
+	}
+	return nil
+}
+
+func (s *session) nextBatch(ctx context.Context) (*synapsev1.EventBatch, error) {
+	for {
+		batch, err := s.Spool.Next(ctx, batchSize)
+		if err == nil {
+			s.notes.ok("reading the spool")
+			return batch, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, spool.ErrClosed) {
+			return nil, err
+		}
+		s.notes.fail("reading the spool", err)
+		pause(ctx, readAgain)
+	}
+}
+
+// receive takes acknowledgements until the stream ends.
+func (s *session) receive(stream eventStream, open *openBatches) error {
+	for {
+		answer, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return errEnded
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.acknowledged(answer.GetLastBatchSeq()); err != nil {
+			return err
+		}
+		if open.done(answer.GetLastBatchSeq()) {
+			s.notes.ok("events")
+		}
+	}
+}
+
+// acknowledged passes the number on to the spool, which then forgets the events.
+// It can be above what was sent on this stream: Core may have kept batches of an
+// earlier one whose answer was lost.
+func (s *session) acknowledged(seq uint64) error {
+	if sent := s.sent.Load(); seq > sent {
+		return fmt.Errorf("%w: number %d, the highest sent is %d", errBadAck, seq, sent)
+	}
+	return s.Spool.Ack(seq)
+}
+
+// openBatches are the batches of a stream that Core has not acknowledged. It
+// calls expired if Core acknowledges none of them for ackWait.
+type openBatches struct {
+	places chan struct{}
+
+	mu    sync.Mutex // protects the fields below
+	seqs  []uint64
+	last  time.Time // of an acknowledgement that closed a batch
+	timer *time.Timer
+}
+
+func newOpenBatches(expired func()) *openBatches {
+	o := &openBatches{places: make(chan struct{}, maxOpen), timer: time.AfterFunc(ackWait, expired)}
+	o.timer.Stop()
+	return o
+}
+
+// reserve waits until another batch may be open.
+func (o *openBatches) reserve(ctx context.Context) bool {
+	select {
+	case o.places <- struct{}{}:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (o *openBatches) add(seq uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.seqs = append(o.seqs, seq)
+	if len(o.seqs) == 1 {
+		o.timer.Reset(ackWait)
+	}
+}
+
+// done closes the batches up to seq and says whether there was one.
+func (o *openBatches) done(seq uint64) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n := 0
+	for n < len(o.seqs) && o.seqs[n] <= seq {
+		<-o.places
+		n++
+	}
+	if n == 0 {
+		return false
+	}
+	o.seqs = o.seqs[n:]
+	o.last = time.Now()
+	o.timer.Stop()
+	if len(o.seqs) > 0 {
+		o.timer.Reset(ackWait)
+	}
+	return true
+}
+
+func (o *openBatches) worked(start time.Time) time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return max(o.last.Sub(start), 0)
+}
+
+func (o *openBatches) stop() { o.timer.Stop() }
+
+// gate holds the events back while Core has disabled the sensor.
+type gate struct {
+	mu     sync.Mutex
+	open   bool
+	opened chan struct{} // closed when it opens; nil if nobody waits
+}
+
+// set opens or closes the gate and says whether that is a change.
+func (g *gate) set(open bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if open && g.opened != nil {
+		close(g.opened)
+		g.opened = nil
+	}
+	changed := g.open != open
+	g.open = open
+	return changed
+}
+
+// wait returns when the gate is open, or false when ctx ends.
+func (g *gate) wait(ctx context.Context) bool {
+	for {
+		g.mu.Lock()
+		if g.open {
+			g.mu.Unlock()
+			return ctx.Err() == nil
+		}
+		if g.opened == nil {
+			g.opened = make(chan struct{})
+		}
+		opened := g.opened
+		g.mu.Unlock()
+		select {
+		case <-opened:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
