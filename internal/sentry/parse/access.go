@@ -22,22 +22,26 @@ import (
 // header, X-Forwarded-For and the user name of basic authentication. The
 // address of an event is the peer of the connection, and for each format below
 // it is taken from a place in the line that no such text comes before or can
-// move. This holds for the formats as they are described. A format that puts
-// text of the client in front, such as one that begins with X-Forwarded-For,
-// can look exactly like the common format, and cannot be recognized. Nor can it
-// be seen what the server itself takes for the peer: Nginx Proxy Manager sets
-// it from the header X-Real-IP if the sender is in a private network or in the
-// ranges of a CDN, and Apache with HostnameLookups writes a name that whoever
-// controls the reverse DNS of the client chooses, which can look like an
-// address.
+// move. This holds for whole lines in the formats as they are described, and
+// for the first piece of a line that was cut. Loggers send what follows the cut
+// as lines of their own, which begin with text of the client; the sources hand
+// on none of those (source.Record.Cut).
+//
+// A format that puts any text of the client in front of the address, such as
+// X-Forwarded-For or $http_host, can look exactly like the common format, and
+// cannot be recognized. Nor can it be seen what the server itself takes for the
+// peer: Nginx Proxy Manager sets it from the header X-Real-IP if the sender is
+// in a private network or in the ranges of a CDN, and Apache with
+// HostnameLookups writes a name that whoever controls the reverse DNS of the
+// client chooses, which can look like an address.
 
 const (
-	maxVerb      = 16   // bytes of http.method
-	maxPath      = 1024 // bytes of http.path
-	maxAgent     = 256  // bytes of http.user_agent
-	maxQuery     = 4096 // bytes of Request.Query
-	maxForwarded = 1024 // bytes of Request.ForwardedFor
-	maxNesting   = 20   // of the JSON of Caddy
+	maxVerb      = 16       // bytes of http.method
+	maxPath      = 1024     // bytes of http.path
+	maxAgent     = 256      // bytes of http.user_agent
+	maxForwarded = 1024     // bytes of Request.ForwardedFor
+	maxMatched   = 16 << 10 // bytes of Request.Path and Request.Query, as of a line
+	maxNesting   = 20       // of the JSON of Caddy
 
 	future = 24 * time.Hour
 )
@@ -45,9 +49,11 @@ const (
 // Request is an HTTP request of an access log.
 type Request struct {
 	Event *synapsev1.Event // without event_id and agent_id
-	// Query is the text after "?" as the client sent it. It is matched in
-	// memory and never leaves Sentry, as it often holds secrets.
-	Query string
+	// Path is the decoded path as a whole, of which the event has the start.
+	// Query is the text after "?" or "#" as the client sent it. Both are
+	// matched in memory, so that padding cannot hide what a request asks for.
+	// Query never leaves Sentry, as it often holds secrets.
+	Path, Query string
 	// ForwardedFor is the header X-Forwarded-For, which the client chooses but
 	// for what trusted proxies added at its end. If it is too long, its end is
 	// kept.
@@ -59,7 +65,8 @@ type access struct {
 	peer      string // an address, or a host name
 	port      string
 	time      time.Time // zero: unreadable
-	status    int
+	status    int       // 0: unknown
+	cut       bool
 	method    string
 	target    string
 	userAgent string
@@ -69,21 +76,23 @@ type access struct {
 // Access reads a line of an access log, or returns nil if it is none. The
 // formats are the common and combined ones of nginx, Apache (also
 // vhost_combined) and Traefik, those of Nginx Proxy Manager, and the JSON of
-// Caddy.
+// Caddy. Of a line that was cut, or has no end, it reports what stands before
+// the cut, with attrs["cut"] and the status 0 unless it is there.
 func Access(r *source.Record) *Request {
 	var a access
 	var ok bool
 	switch {
 	case strings.HasPrefix(r.Text, "{"):
-		a, ok = parseCaddy(r.Text)
+		a, ok = parseCaddy(r.Text, r.Cut)
 	case strings.HasPrefix(r.Text, "["):
-		a, ok = parseNPM(r.Text)
+		a, ok = parseNPM(r.Text, r.Cut)
 	default:
-		a, ok = parseCLF(r.Text)
+		a, ok = parseCLF(r.Text, r.Cut)
 	}
-	if !ok || a.status < 100 || a.status > 999 {
+	if !ok || a.status != 0 && (a.status < 100 || a.status > 999) {
 		return nil
 	}
+	a.cut = a.cut || r.Cut
 	return a.requestOf(r)
 }
 
@@ -93,14 +102,15 @@ func (a *access) requestOf(r *source.Record) *Request {
 		at = r.Time
 	}
 	path, query := splitTarget(a.target)
+	path = clean(percentDecode(path), maxMatched)
 	e := &synapsev1.Event{
 		Time:     timestamppb.New(at),
 		Class:    synapsev1.EventClass_EVENT_CLASS_HTTP_ACTIVITY,
 		Severity: synapsev1.Severity_SEVERITY_INFO,
 		Http: &synapsev1.Http{
 			Method:    method(a.method),
-			Path:      clean(percentDecode(path), maxPath),
-			Status:    uint32(a.status), //nolint:gosec // 100 to 999
+			Path:      clean(path, maxPath),
+			Status:    uint32(a.status), //nolint:gosec // 0 or 100 to 999
 			UserAgent: clean(a.userAgent, maxAgent),
 		},
 		Container: r.Container,
@@ -114,6 +124,9 @@ func (a *access) requestOf(r *source.Record) *Request {
 	} else if a.peer != "" {
 		e.Attrs["src_host"] = clean(a.peer, maxHost)
 	}
+	if a.cut {
+		e.Attrs["cut"] = "true"
+	}
 	switch r.Trust {
 	case source.TrustForgeable:
 		e.Attrs["source_trust"] = "forgeable"
@@ -124,7 +137,7 @@ func (a *access) requestOf(r *source.Record) *Request {
 	if len(e.Attrs) == 0 {
 		e.Attrs = nil
 	}
-	return &Request{Event: e, Query: clean(query, maxQuery), ForwardedFor: forwarded(a.forwarded)}
+	return &Request{Event: e, Path: path, Query: clean(query, maxMatched), ForwardedFor: forwarded(a.forwarded)}
 }
 
 func method(s string) string {
@@ -137,13 +150,12 @@ func method(s string) string {
 var authority = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://[^/]*`)
 
 // splitTarget splits the target of a request into its path, still encoded, and
-// the text after "?".
+// the text after "?", or after "#" if that comes first.
 func splitTarget(target string) (path, query string) {
 	path = target
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
+		path, query = path[:i], path[i+1:]
 	}
-	_, query, _ = strings.Cut(target, "?")
 	if m := authority.FindString(path); m != "" {
 		if path = path[len(m):]; path == "" {
 			path = "/"
@@ -229,6 +241,25 @@ func quote(s string) int {
 	return -1
 }
 
+var statusAndSize = regexp.MustCompile(`^ \d{3} (?:\d+|-)(?: |$)`)
+
+// requestField reads the request of the common format. nginx and Apache escape
+// its quotes, but Traefik does not, and a target has no space: the request ends
+// at the first quote that a status and a size follow, or else at the first
+// quote.
+func requestField(s string) (request, rest string, ok bool) {
+	for i := 1; i < len(s); {
+		n := quote(s[i:])
+		if n < 0 {
+			break
+		}
+		if i += n + 1; statusAndSize.MatchString(s[i:]) {
+			return s[1 : i-1], s[i:], true
+		}
+	}
+	return field(s)
+}
+
 // field reads a field in quotes at the start of s, which ends at the first
 // quote that is not escaped.
 func field(s string) (value, rest string, ok bool) {
@@ -256,9 +287,10 @@ const (
 )
 
 var (
-	timeBeforeRequest = regexp.MustCompile(` ` + clfTime + ` $`)
-	vhost             = regexp.MustCompile(`:\d{1,5}$`)
-	afterRequest      = regexp.MustCompile(`^ (\d{3})(?: [^ "]+|$)`) // status and size
+	requestStart = regexp.MustCompile(` ` + clfTime + ` "`)
+	vhost        = regexp.MustCompile(`:\d{1,5}$`)
+	afterRequest = regexp.MustCompile(`^ (\d{3})(?: [^ "]+|$)`) // status and size
+	cutStatus    = regexp.MustCompile(`^ ?\d{0,2}$`)
 	// An unescaped quote that opens a text follows a time only before the
 	// request.
 	anotherRequest = regexp.MustCompile(clfTime + ` "[^ ]`)
@@ -276,55 +308,66 @@ var (
 // after the configured server name, and only the server writes what comes
 // before it. Then comes "-" for ident, which tells the two layouts apart. The
 // user name is the first text of the client. It can hold spaces and brackets,
-// but nginx and Apache escape its quotes, so the first quote that is not
-// escaped opens the request (after the `""` that Apache writes for an empty
-// name), and the time stands right before it.
+// but nginx and Apache escape its quotes, so the first time followed by a quote
+// that is not escaped is that of the request.
 //
 // Traefik escapes neither the user name nor the request, and writes the header
 // X-Forwarded-For in the place of the peer if it trusts the sender. A header
 // that holds a whole line is seen by the real request that follows it, and the
 // line is refused; a header that holds one address cannot be told apart.
-func parseCLF(line string) (a access, ok bool) {
+func parseCLF(line string, cut bool) (a access, ok bool) {
 	peer, user, ok := clfPeer(line)
 	if !ok {
 		return a, false
 	}
-	open := quote(line)
-	if open >= 0 && open == user && strings.HasPrefix(line[open:], `"" [`) {
-		if n := quote(line[open+2:]); n >= 0 {
-			open += 2 + n
-		}
-	}
-	if open < 0 {
-		return a, false
-	}
-	t := timeBeforeRequest.FindStringSubmatchIndex(line[:open])
-	if len(t) == 0 || t[0] < user || anotherRequest.MatchString(line[open+1:]) {
-		return a, false
-	}
-	request, rest, ok := field(line[open:])
-	if !ok {
-		return a, false
-	}
-	m := afterRequest.FindStringSubmatch(rest)
-	if m == nil {
-		return a, false
-	}
 	a.peer = peer
-	a.time, _ = time.Parse(clfLayout, line[t[2]:t[3]])
-	a.status, _ = strconv.Atoi(m[1])
-	a.method, a.target = requestLine(unescape(request))
-	a.userAgent, a.forwarded = clfFields(rest[len(m[0]):])
+	t := requestStart.FindStringSubmatchIndex(line[user:])
+	if t == nil {
+		// Cut before the request: only the peer is certain.
+		_, _, isAddress := address(peer, "0")
+		return a, cut && isAddress
+	}
+	open := user + t[1] - 1
+	if anotherRequest.MatchString(line[open+1:]) {
+		return a, false
+	}
+	a.time, _ = time.Parse(clfLayout, line[user+t[2]:user+t[3]])
+	request, rest, ok := requestField(line[open:])
+	var m []string
+	if ok {
+		m = afterRequest.FindStringSubmatch(rest)
+	}
+	switch {
+	case m != nil:
+		a.status, _ = strconv.Atoi(m[1])
+		a.method, a.target = requestLine(unescape(request))
+		a.userAgent, a.forwarded = clfFields(rest[len(m[0]):])
+	case ok && cutStatus.MatchString(rest):
+		a.cut = true
+		a.method, a.target = requestLine(unescape(request))
+	case !ok || cut: // in a cut line of Traefik, a quote of the target
+		a.cut = true
+		a.method, a.target = requestLine(unescape(withoutEnd(line[open+1:])))
+	default:
+		return a, false
+	}
 	return a, true
+}
+
+// What a cut can leave behind: a part of the version or of an escape.
+var cutEnd = regexp.MustCompile(`( +H(T(T(P(/[\d.]*)?)?)?)?|\\(x[0-9A-Fa-f]?)?)$`)
+
+func withoutEnd(request string) string {
+	return cutEnd.ReplaceAllString(request, "")
 }
 
 // clfPeer returns the peer of a line and where its user name begins.
 func clfPeer(line string) (peer string, user int, ok bool) {
 	f := strings.SplitN(line, " ", 4)
 	switch {
-	case len(f) == 4 && f[1] == "-":
+	case len(f) >= 3 && f[1] == "-":
 		return f[0], len(f[0]) + len(" - "), true
-	case len(f) == 4 && f[2] == "-" && vhost.MatchString(f[0]):
+	case len(f) >= 3 && f[2] == "-" && vhost.MatchString(f[0]):
 		// An IPv6 address with no ident "-" after it is no server name.
 		_, _, isAddress := address(f[0], "0")
 		return f[1], len(f[0]) + len(f[1]) + len("  - "), !isAddress
@@ -353,14 +396,17 @@ func clfFields(s string) (userAgent, forwarded string) {
 	return userAgent, forwarded
 }
 
-var httpVersion = regexp.MustCompile(` HTTP/\d(\.\d)?$`)
+var httpVersion = regexp.MustCompile(` +HTTP/\d+(\.\d+)?$`)
 
-// requestLine splits "method target version". What is no HTTP gives nothing.
+// requestLine splits "method target version". Servers accept spaces around the
+// target and at the end. What is no HTTP gives nothing.
 func requestLine(s string) (verb, target string) {
+	s = strings.TrimRight(s, " ")
 	version := httpVersion.FindString(s)
 	verb, target, ok := strings.Cut(strings.TrimSuffix(s, version), " ")
-	// HTTP/0.9 has no version.
-	if !ok || version == "" && (method(verb) == "other" || !strings.HasPrefix(target, "/") || strings.Contains(target, " ")) {
+	target = strings.Trim(target, " ")
+	isTarget := strings.HasPrefix(target, "/") || authority.MatchString(target)
+	if !ok || version == "" && (method(verb) == "other" || !isTarget) {
 		return "", ""
 	}
 	return verb, target
@@ -368,7 +414,8 @@ func requestLine(s string) (verb, target string) {
 
 var (
 	npmHead = regexp.MustCompile(`^` + clfTime + ` [-A-Z0-9 ,:]*?(\d{3}) - ([-A-Z_]+) https? [^"]*"`)
-	npmPeer = regexp.MustCompile(`^ \[Client ([^\] ]*)\] \[Length [^\]]*\] \[Gzip [^\]]*\] (\[Sent-to [^"]*\] )?`)
+	npmPeer = regexp.MustCompile(`^ \[Client ([^\] ]*)\]`)
+	npmRest = regexp.MustCompile(`^ \[Length [^\]]*\] \[Gzip [^\]]*\] (\[Sent-to [^"]*\] )?`)
 )
 
 // parseNPM reads the formats "proxy" and "standard" of Nginx Proxy Manager
@@ -381,26 +428,37 @@ var (
 // nginx escapes their quotes, so the first quote of the line opens the URI, and
 // the first quote after it that is not escaped closes it. The peer follows
 // right there. The status stands before any text of the client.
-func parseNPM(line string) (a access, ok bool) {
+func parseNPM(line string, cut bool) (a access, ok bool) {
 	h := npmHead.FindStringSubmatch(line)
 	if h == nil {
 		return a, false
 	}
-	uri, rest, ok := field(line[len(h[0])-1:])
-	if !ok {
-		return a, false
-	}
-	p := npmPeer.FindStringSubmatch(rest)
-	if p == nil {
-		return a, false
-	}
 	a.time, _ = time.Parse(clfLayout, h[1])
 	a.status, _ = strconv.Atoi(h[2])
-	a.method, a.peer = h[3], p[1]
+	a.method = h[3]
+	quoted := line[len(h[0])-1:]
+	uri, rest, ok := field(quoted)
+	if !ok {
+		a.cut, uri = true, withoutEnd(quoted[1:])
+	}
 	if a.target = unescape(uri); a.target == "-" {
 		a.target = ""
 	}
-	if agent, _, ok := field(rest[len(p[0]):]); ok && agent != "-" {
+	if a.cut {
+		return a, true
+	}
+	p := npmPeer.FindStringSubmatch(rest)
+	if p == nil {
+		// Cut before the peer.
+		a.cut = true
+		return a, cut || strings.HasPrefix(" [Client ", rest)
+	}
+	a.peer, rest = p[1], rest[len(p[0]):]
+	more := npmRest.FindString(rest)
+	if more == "" {
+		return a, cut
+	}
+	if agent, _, ok := field(rest[len(more):]); ok && agent != "-" {
 		a.userAgent = unescape(agent)
 	}
 	return a, true
@@ -415,20 +473,41 @@ var errFormat = errors.New("not the expected format")
 // takes from the connection. Text of the client is in JSON strings, which it
 // cannot leave. request.client_ip can come from a header and is not used.
 // Names of fields are compared exactly, and none that is used may come twice.
-func parseCaddy(line string) (a access, ok bool) {
-	if !json.Valid([]byte(line)) {
-		return a, false
+func parseCaddy(line string, cut bool) (a access, ok bool) {
+	var whole json.RawMessage
+	if err := json.Unmarshal([]byte(line), &whole); err != nil {
+		// A Decoder says of every value that ends too early that it does.
+		atEnd := errors.Is(json.NewDecoder(strings.NewReader(line)).Decode(&whole), io.ErrUnexpectedEOF)
+		if !cut && !atEnd {
+			return a, false
+		}
+		cut = true
 	}
-	c := caddyReader{d: json.NewDecoder(strings.NewReader(line))}
+	c := caddyReader{d: json.NewDecoder(strings.NewReader(line)), line: line, cut: cut}
 	c.d.UseNumber()
 	err := object(c.d, 1, map[string]func(int) error{
 		"logger": c.text(&c.logger), "request": c.request, "status": c.status, "ts": c.time,
 	})
-	if err != nil || !c.hasRequest || c.logger != "http.log.access" && !strings.HasPrefix(c.logger, "http.log.access.") {
+	if !c.hasRequest || c.logger != "http.log.access" && !strings.HasPrefix(c.logger, "http.log.access.") {
 		return a, false
 	}
-	if _, err := c.d.Token(); !errors.Is(err, io.EOF) {
+	switch {
+	case cut:
+		// What was read before the end counts. A field that may come twice
+		// still refuses the line, and so does a list that a proxy appends to.
+		if errors.Is(err, errFormat) || c.a.peer == "" && c.a.target == "" {
+			return a, false
+		}
+		if !c.hasForwardedFor {
+			c.forwardedFor = nil
+		}
+		c.a.cut = true
+	case err != nil || c.a.status == 0:
 		return a, false
+	default:
+		if _, err := c.d.Token(); !errors.Is(err, io.EOF) {
+			return a, false
+		}
 	}
 	if len(c.agent) > 0 {
 		c.a.userAgent = c.agent[0]
@@ -441,9 +520,12 @@ func parseCaddy(line string) (a access, ok bool) {
 // caddyReader reads the fields of an entry that are used.
 type caddyReader struct {
 	d                   *json.Decoder
+	line                string
+	cut                 bool   // the line has no end
 	a                   access // its status is 0 if there is none
 	logger              string
 	hasRequest          bool
+	hasForwardedFor     bool // the whole list was read
 	agent, forwardedFor []string
 }
 
@@ -451,29 +533,75 @@ func (c *caddyReader) request(depth int) error {
 	c.hasRequest = true
 	return object(c.d, depth, map[string]func(int) error{
 		"remote_ip": c.text(&c.a.peer), "remote_port": c.text(&c.a.port), "method": c.text(&c.a.method),
-		"uri": c.text(&c.a.target), "headers": c.headers,
+		"uri": c.uri, "headers": c.headers,
 	})
+}
+
+// uri reads the target, or as much of it as there is.
+func (c *caddyReader) uri(depth int) error {
+	from := c.d.InputOffset()
+	err := c.text(&c.a.target)(depth)
+	if err != nil && c.cut {
+		c.a.target = openString(c.line[from:])
+	}
+	return err
+}
+
+// openString returns the text of a string that has no end, after ":".
+func openString(s string) string {
+	s = strings.TrimLeft(s, ": \t")
+	if !strings.HasPrefix(s, `"`) {
+		return ""
+	}
+	// Up to an escape and a rune can be cut in half.
+	for end := len(s); end > 0 && end > len(s)-8; end-- {
+		var v string
+		if json.Unmarshal([]byte(s[:end]+`"`), &v) == nil {
+			return v
+		}
+	}
+	return ""
 }
 
 func (c *caddyReader) headers(depth int) error {
 	return object(c.d, depth, map[string]func(int) error{
-		"User-Agent": c.list(&c.agent), "X-Forwarded-For": c.list(&c.forwardedFor),
+		"User-Agent": c.list(&c.agent), "X-Forwarded-For": func(depth int) error {
+			err := c.list(&c.forwardedFor)(depth)
+			c.hasForwardedFor = err == nil
+			return err
+		},
 	})
 }
 
 func (c *caddyReader) status(depth int) error {
 	t, err := value(c.d, depth)
+	if err != nil {
+		return err
+	}
 	n, ok := t.(json.Number)
-	if err != nil || !ok {
+	if !ok {
 		return errFormat
 	}
-	c.a.status, err = strconv.Atoi(string(n))
-	return err
+	// A number at the end of a cut line may have lost digits.
+	if c.cut && c.d.InputOffset() >= int64(len(c.line)) {
+		return nil
+	}
+	status, err := strconv.Atoi(string(n))
+	if err != nil {
+		return errFormat
+	}
+	if status == 0 {
+		status = 200 // no handler wrote a response
+	}
+	c.a.status = status
+	return nil
 }
 
 func (c *caddyReader) time(depth int) error {
 	t, err := value(c.d, depth)
-	c.a.time = caddyTime(t)
+	if !c.cut || c.d.InputOffset() < int64(len(c.line)) {
+		c.a.time = caddyTime(t)
+	}
 	return err
 }
 
@@ -481,8 +609,11 @@ func (c *caddyReader) time(depth int) error {
 func (c *caddyReader) text(to *string) func(int) error {
 	return func(depth int) error {
 		t, err := value(c.d, depth)
+		if err != nil {
+			return err
+		}
 		s, ok := t.(string)
-		if err != nil || !ok {
+		if !ok {
 			return errFormat
 		}
 		*to = s
@@ -493,7 +624,10 @@ func (c *caddyReader) text(to *string) func(int) error {
 // list reads an array of strings.
 func (c *caddyReader) list(to *[]string) func(int) error {
 	return func(depth int) error {
-		if t, err := c.d.Token(); err != nil || t != json.Delim('[') || depth > maxNesting {
+		switch t, err := c.d.Token(); {
+		case err != nil:
+			return err
+		case t != json.Delim('[') || depth > maxNesting:
 			return errFormat
 		}
 		for c.d.More() {
@@ -511,14 +645,20 @@ func (c *caddyReader) list(to *[]string) func(int) error {
 // object reads an object at this depth and calls fields[name] to read the value
 // of each field with such a name, which may come only once.
 func object(d *json.Decoder, depth int, fields map[string]func(depth int) error) error {
-	if t, err := d.Token(); err != nil || t != json.Delim('{') || depth > maxNesting {
+	switch t, err := d.Token(); {
+	case err != nil:
+		return err
+	case t != json.Delim('{') || depth > maxNesting:
 		return errFormat
 	}
 	seen := map[string]bool{}
 	for d.More() {
 		t, err := d.Token()
+		if err != nil {
+			return err
+		}
 		name, ok := t.(string)
-		if err != nil || !ok {
+		if !ok {
 			return errFormat
 		}
 		if read := fields[name]; read != nil {
