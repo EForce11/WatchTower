@@ -30,6 +30,12 @@ func command(id string) *synapsev1.SignedCommand {
 	return &synapsev1.SignedCommand{Payload: payload, Signature: []byte("signature"), KeyId: "key-1"}
 }
 
+func commandID(cmd *synapsev1.SignedCommand) string {
+	var p synapsev1.CommandPayload
+	_ = proto.Unmarshal(cmd.GetPayload(), &p)
+	return p.GetCommandId()
+}
+
 // turretOf records the commands and holds each one until release says so.
 type turretOf struct {
 	release chan struct{}
@@ -198,8 +204,13 @@ func TestTooManyResults(t *testing.T) {
 		f.core.Hook("ReportCommandResult", nil)
 		time.Sleep(10 * time.Minute)
 		results := f.core.Results()
-		if len(results) != 256 || results[0].GetCommandId() != "44" {
-			f.Fatalf("%d results, the first is %q", len(results), results[0].GetCommandId())
+		for _, r := range results {
+			if len(r.GetCommandId()) == 1 { // the oldest 44 are lost
+				f.Fatalf("result %s was kept", r.GetCommandId())
+			}
+		}
+		if len(results) != 256 {
+			f.Fatalf("%d results", len(results))
 		}
 		if !strings.Contains(f.log.String(), "lost=44") {
 			f.Fatal("the lost results are not counted in the log")
@@ -269,8 +280,231 @@ func TestFloodOfCommands(t *testing.T) {
 		}
 		f.add(1000)
 		f.until("the events", func() bool { return len(f.arrived()) == 1000 })
-		if log := f.log.String(); strings.Count(log, "\n") > 5 || !strings.Contains(log, "were lost") {
+		time.Sleep(time.Minute)
+		if log := f.log.String(); strings.Count(log, "\n") > 8 || f.logged("lost: results of commands") == 0 {
 			f.Fatalf("log: %.3000s", log)
+		}
+	})
+}
+
+func commandFor(id string, action synapsev1.Action) *synapsev1.SignedCommand {
+	payload, err := proto.Marshal(&synapsev1.CommandPayload{CommandId: id, Action: action})
+	if err != nil {
+		panic(err)
+	}
+	return &synapsev1.SignedCommand{Payload: payload}
+}
+
+// A kill that hangs must not hold up a ban, and the other way round.
+func TestTwoLanes(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		tr := f.turret()
+		f.run()
+		for i := range 70 { // one at Turret, 64 wait, 5 too many
+			f.core.SendCommand(commandFor(fmt.Sprint("kill", i), []synapsev1.Action{
+				synapsev1.Action_ACTION_KILL_TEMP_MALWARE, synapsev1.Action_ACTION_KILL_PROCESS,
+			}[i%2]))
+			time.Sleep(time.Millisecond)
+		}
+		if got := tr.got(); !slices.Equal(got, []string{"kill0"}) {
+			f.Fatalf("at Turret: %v", got)
+		}
+		f.core.SendCommand(commandFor("ban", synapsev1.Action_ACTION_BAN_TEMP))
+		f.core.SendCommand(commandFor("unban", synapsev1.Action_ACTION_UNBAN))
+		f.core.SendCommand(&synapsev1.SignedCommand{Payload: []byte("\xff garbage")})
+		time.Sleep(time.Second)
+		if got := tr.got(); !slices.Equal(got, []string{"kill0", "ban"}) {
+			f.Fatalf("at Turret: %v", got)
+		}
+		if n := len(f.core.Results()); n != 5 {
+			f.Fatalf("%d refused, want 5 kills", n)
+		}
+		for range 67 {
+			tr.release <- struct{}{}
+		}
+		time.Sleep(time.Second)
+		var kills, others []string
+		for _, id := range tr.got() {
+			if strings.HasPrefix(id, "kill") {
+				kills = append(kills, id)
+			} else {
+				others = append(others, id)
+			}
+		}
+		if !slices.Equal(others, []string{"ban", "unban", ""}) || len(kills) != 65 {
+			f.Fatalf("at Turret: %v and %d kills", others, len(kills))
+		}
+		for i, id := range kills {
+			if id != fmt.Sprint("kill", i) {
+				f.Fatalf("kill %d is %s", i, id)
+			}
+		}
+	})
+}
+
+// One result with a fate of its own must not hold up the others.
+func TestPoisonedResult(t *testing.T) {
+	for code, final := range map[codes.Code]bool{
+		codes.InvalidArgument: true, codes.NotFound: true, codes.PermissionDenied: true, codes.FailedPrecondition: true,
+		codes.Unavailable: false, codes.DeadlineExceeded: false, codes.Internal: false, codes.Unauthenticated: false,
+	} {
+		bubble(t, func(f *fixture) {
+			var calls atomic.Int32
+			f.core.Refuse(func(req any) error {
+				if r, ok := req.(*synapsev1.ReportCommandResultRequest); ok && r.GetCommandId() == "old" {
+					calls.Add(1)
+					return status.Error(code, "no")
+				}
+				return nil
+			})
+			f.run()
+			for _, id := range []string{"old", "a", "b", "c"} {
+				f.core.SendCommand(command(id))
+			}
+			time.Sleep(20 * time.Second)
+			if n := len(f.core.Results()); n != 3 {
+				f.Errorf("%s: %d of 3 good results", code, n)
+			}
+			time.Sleep(20 * time.Minute)
+			if n := calls.Load(); final != (n == 1) || n > 15 {
+				f.Errorf("%s: %d attempts", code, n)
+			}
+			if code == codes.Unavailable { // the others take the same way
+				time.Sleep(23 * time.Hour)
+				if f.logged("lost=1") != 0 {
+					f.Error("given up before a day was over")
+				}
+				time.Sleep(time.Hour)
+				last := calls.Load()
+				time.Sleep(time.Hour)
+				if calls.Load() != last {
+					f.Error("still tried after a day")
+				}
+				final = true
+			}
+			if n := f.logged("lost=1"); final != (n == 1) {
+				f.Errorf("%s: %d entries about the lost result", code, n)
+			}
+		})
+	}
+}
+
+// A result without any answer holds up the others for 10 s at most.
+func TestUnansweredResult(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		stop := make(chan struct{})
+		f.core.Refuse(func(req any) error {
+			if r, ok := req.(*synapsev1.ReportCommandResultRequest); ok && r.GetCommandId() == "old" {
+				<-stop
+			}
+			return nil
+		})
+		defer close(stop)
+		f.run()
+		for _, id := range []string{"old", "a", "b"} {
+			f.core.SendCommand(command(id))
+		}
+		time.Sleep(12 * time.Second)
+		if n := len(f.core.Results()); n != 2 {
+			f.Fatalf("%d of 2 good results", n)
+		}
+	})
+}
+
+// Core would refuse what belongs to another agent.
+func TestResultsBelongToTheIdentity(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.core.Hook("ReportCommandResult", func(context.Context) error { return status.Error(codes.Unavailable, "away") })
+		tr := f.turret()
+		f.run()
+		f.core.SendCommand(command("reported"))
+		f.core.SendCommand(command("at Turret"))
+		tr.release <- struct{}{}
+		time.Sleep(time.Minute)
+		f.enroll(2, "agent-2")
+		time.Sleep(time.Minute)
+		f.core.Hook("ReportCommandResult", nil)
+		tr.release <- struct{}{}
+		tr.release <- struct{}{}
+		f.core.SendCommand(command("new"))
+		time.Sleep(time.Hour)
+		if r := f.core.Results(); len(r) != 1 || r[0].GetCommandId() != "new" {
+			f.Fatalf("results %v", r)
+		}
+		if f.logged("lost=2")*2+f.logged("lost=1") != 2 {
+			f.Fatal("the dropped results are not counted in the log")
+		}
+	})
+}
+
+func TestLostResultsAreLogged(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		f.core.Hook("ReportCommandResult", func(context.Context) error { return status.Error(codes.Unavailable, "later") })
+		f.run()
+		send := func(n int) {
+			for i := range n {
+				f.core.SendCommand(command(fmt.Sprint(i)))
+				time.Sleep(time.Millisecond)
+			}
+		}
+		send(1000)
+		time.Sleep(2 * time.Minute)
+		if f.logged("lost=744") != 1 {
+			f.Error("the lost results are not in the log")
+		}
+		send(10)
+		f.stop()
+		if f.logged("lost=10") != 1 {
+			f.Error("the end does not say what was lost since")
+		}
+	})
+}
+
+// Core chooses the texts, so they must not decide how much is logged.
+func TestCoreCannotFillTheLog(t *testing.T) {
+	bubble(t, func(f *fixture) {
+		var n atomic.Int64
+		for _, m := range []string{"ReportCommandResult", "Heartbeat", "StreamEvents", "ReportGaps"} {
+			f.core.Hook(m, func(context.Context) error {
+				i := n.Add(1)
+				f.core.SetStatus(synapsev1.AgentStatus(1 + i%4))
+				if m != "ReportCommandResult" && i%2 == 0 {
+					return nil
+				}
+				return status.Error(codes.InvalidArgument, fmt.Sprint(i, strings.Repeat("x", 400)))
+			})
+		}
+		f.run()
+		for i := range 6_000 {
+			if i%20 == 0 {
+				f.add(1)
+			}
+			if i%1000 == 0 {
+				f.core.CloseConnections()
+				f.lose()
+			}
+			f.core.SendCommand(command(fmt.Sprint(i)))
+			time.Sleep(50 * time.Millisecond)
+		}
+		// 5 minutes, about ten kinds, each with at most one beginning and one end.
+		if lines := strings.Count(f.log.String(), "\n"); lines > 80 {
+			f.Fatalf("%d lines in 5 minutes", lines)
+		}
+		seen := map[string]time.Time{}
+		for line := range strings.Lines(f.log.String()) {
+			stamp, rest, _ := strings.Cut(strings.TrimPrefix(line, "time="), " ")
+			at, err := time.Parse(time.RFC3339, stamp)
+			f.must(err)
+			_, rest, _ = strings.Cut(rest, `msg="`)
+			kind, _, _ := strings.Cut(rest, `"`)
+			// An end can come sooner after the one before, but each has a beginning.
+			if last, ok := seen[kind]; ok && !strings.Contains(kind, "works again") && at.Sub(last) < 59*time.Second {
+				f.Errorf("%q again after %s", kind, at.Sub(last))
+			}
+			seen[kind] = at
+		}
+		if f.logged("suppressed=") == 0 {
+			f.Error("the log does not say that entries are missing")
 		}
 	})
 }

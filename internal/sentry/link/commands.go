@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -17,21 +18,44 @@ import (
 )
 
 const (
-	maxQueue     = 64  // commands that wait for Turret
+	maxQueue     = 64  // commands of one lane that wait for Turret
 	maxResults   = 256 // results that wait for Core
 	maxCommandID = 64  // bytes; Turret refuses longer ones
 
-	lostInterval = time.Minute // between two log entries about lost results
+	// resultWait is how long one result can hold up the others.
+	resultWait = 10 * time.Second
+	// maxTries is how long Core is asked to take a result. It counts from the
+	// first attempt, so a Core that was away for longer still gets it.
+	maxTries = 24 * time.Hour
 )
 
 // carrier gives a command to Turret, once, and returns the result for Core.
 type carrier func(context.Context, *synapsev1.SignedCommand) (synapsev1.TurretResult, string)
 
+// order is a command and the agent that Core sent it to.
+type order struct {
+	cmd     *synapsev1.SignedCommand
+	id      string // empty if there is none that Turret would accept
+	agentID string
+}
+
+// lanes are the commands that wait for Turret. A kill can take 30 s, and must
+// not hold up a ban that is valid for two minutes only.
+type lanes struct{ kills, others chan order }
+
+func newLanes() lanes {
+	return lanes{kills: make(chan order, maxQueue), others: make(chan order, maxQueue)}
+}
+
 // commands takes commands from Core until the stream breaks. It never waits for
 // Turret.
 func (s *session) commands(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	stream, err := s.client.CommandStream(ctx, &synapsev1.CommandStreamRequest{AgentId: s.agentID})
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stream, err := openStream(cancel, func() (grpc.ServerStreamingClient[synapsev1.CommandStreamResponse], error) {
+		return s.client.CommandStream(ctx, &synapsev1.CommandStreamRequest{AgentId: s.agentID})
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -51,26 +75,53 @@ func (s *session) commands(ctx context.Context) (time.Duration, error) {
 	}
 }
 
-// accept puts a command into the queue, or refuses it. Turret judges it: here
-// only its size counts.
-func (r *runner) accept(cmd *synapsev1.SignedCommand) {
+// accept puts a command into its lane, or refuses it. Turret judges it: here
+// only its size counts. What the payload says about itself is not verified, and
+// at worst chooses the wrong lane.
+func (s *session) accept(cmd *synapsev1.SignedCommand) {
 	if cmd == nil {
 		cmd = &synapsev1.SignedCommand{}
 	}
+	o := order{cmd: cmd, agentID: s.agentID}
+	lane := s.lanes.others
+	var p synapsev1.CommandPayload
+	if err := proto.Unmarshal(cmd.GetPayload(), &p); err == nil {
+		if len(p.GetCommandId()) <= maxCommandID {
+			o.id = p.GetCommandId()
+		}
+		switch p.GetAction() {
+		case synapsev1.Action_ACTION_KILL_TEMP_MALWARE, synapsev1.Action_ACTION_KILL_PROCESS:
+			lane = s.lanes.kills
+		}
+	}
 	if size := proto.Size(request(cmd)); size > synapsev1.MaxFrameBytes {
-		r.results.add(failure(cmd, fmt.Sprintf("the command has %d bytes, and Turret takes at most %d; it was not sent", size, synapsev1.MaxFrameBytes)))
+		s.finished(o, synapsev1.TurretResult_TURRET_RESULT_FAILED,
+			fmt.Sprintf("the command has %d bytes, and Turret takes at most %d; it was not sent", size, synapsev1.MaxFrameBytes))
 		return
 	}
 	select {
-	case r.queue <- cmd:
+	case lane <- o:
 	default:
-		r.results.add(failure(cmd, fmt.Sprintf("busy: %d commands wait already; this one was not sent", maxQueue)))
+		s.finished(o, synapsev1.TurretResult_TURRET_RESULT_FAILED,
+			fmt.Sprintf("busy: %d commands wait already; this one was not sent", maxQueue))
 	}
 }
 
-// deliver gives the commands to Turret, one after the other. It goes on without
-// a connection to Core: what was accepted is done.
-func (r *runner) deliver(ctx context.Context) {
+// finished keeps the result of a command for Core.
+func (r *runner) finished(o order, res synapsev1.TurretResult, detail string) {
+	if !r.results.add(&result{
+		agentID: o.agentID,
+		request: &synapsev1.ReportCommandResultRequest{CommandId: o.id, Result: res, Detail: detail},
+	}) {
+		r.loseResult("too many waited for Core")
+	}
+}
+
+func (r *runner) loseResult(reason string) { r.notes.lose("results of commands", 1, reason) }
+
+// deliver gives the commands of a lane to Turret, one after the other. It goes
+// on without a connection to Core: what was accepted is done.
+func (r *runner) deliver(ctx context.Context, lane <-chan order) {
 	carry := r.carry
 	if carry == nil {
 		c := newCourier(r.Turret)
@@ -86,48 +137,40 @@ func (r *runner) deliver(ctx context.Context) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-		case cmd := <-r.queue:
-			r.notes.log.Debug("link: command for Turret", "key_id", quote(cmd.GetKeyId(), maxKey), "bytes", proto.Size(cmd))
-			result, detail := carry(ctx, cmd)
-			r.results.add(&synapsev1.ReportCommandResultRequest{CommandId: commandID(cmd), Result: result, Detail: detail})
+		case o := <-lane:
+			res, detail := carry(ctx, o.cmd)
+			r.finished(o, res, detail)
 		}
 	}
 }
 
-func failure(cmd *synapsev1.SignedCommand, detail string) *synapsev1.ReportCommandResultRequest {
-	return &synapsev1.ReportCommandResultRequest{
-		CommandId: commandID(cmd), Result: synapsev1.TurretResult_TURRET_RESULT_FAILED, Detail: detail,
-	}
+// result is a result that Core does not have yet.
+type result struct {
+	agentID string // who got the command; for another one Core would refuse it
+	request *synapsev1.ReportCommandResultRequest
+
+	delay delay
+	first time.Time // attempt
+	next  time.Time // attempt; zero before the first one
 }
 
-// commandID reads the ID for the result, and nothing else. It is empty if there
-// is none that Turret would accept.
-func commandID(cmd *synapsev1.SignedCommand) string {
-	var p synapsev1.CommandPayload
-	if err := proto.Unmarshal(cmd.GetPayload(), &p); err != nil || len(p.GetCommandId()) > maxCommandID {
-		return ""
-	}
-	return p.GetCommandId()
-}
-
-// results are the results that Core does not have yet.
+// results are in the order in which they are tried.
 type results struct {
 	added chan struct{}
 
-	mu    sync.Mutex // protects the fields below
-	items []*synapsev1.ReportCommandResultRequest
-	lost  int
-	told  time.Time // when takeLost gave a number last
+	mu    sync.Mutex // protects items and the times in them
+	items []*result
 }
 
 func newResults() *results { return &results{added: make(chan struct{}, 1)} }
 
-// add keeps a result. If there are too many, the oldest one is lost.
-func (q *results) add(r *synapsev1.ReportCommandResultRequest) {
+// add keeps a result. If there are too many, the oldest one goes, and add
+// returns false.
+func (q *results) add(r *result) bool {
 	q.mu.Lock()
-	if len(q.items) == maxResults {
+	full := len(q.items) == maxResults
+	if full {
 		q.items = slices.Delete(q.items, 0, 1)
-		q.lost++
 	}
 	q.items = append(q.items, r)
 	q.mu.Unlock()
@@ -135,81 +178,97 @@ func (q *results) add(r *synapsev1.ReportCommandResultRequest) {
 	case q.added <- struct{}{}:
 	default:
 	}
+	return !full
 }
 
-func (q *results) all() []*synapsev1.ReportCommandResultRequest {
+// due returns the result whose turn it is, new ones first, or how long to wait.
+func (q *results) due() (*result, time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return slices.Clone(q.items)
+	if len(q.items) == 0 {
+		return nil, time.Hour // add ends the wait
+	}
+	r := slices.MinFunc(q.items, func(a, b *result) int { return a.next.Compare(b.next) })
+	if wait := time.Until(r.next); wait > 0 {
+		return nil, wait
+	}
+	return r, 0
 }
 
-// remove forgets a result that Core has.
-func (q *results) remove(r *synapsev1.ReportCommandResultRequest) {
+// remove forgets a result and says whether it was still there.
+func (q *results) remove(r *result) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.items, r)
+	if i >= 0 {
+		q.items = slices.Delete(q.items, i, i+1)
+	}
+	return i >= 0
+}
+
+// later moves a result to the end.
+func (q *results) later(r *result, wait time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if i := slices.Index(q.items, r); i >= 0 { // it may be lost meanwhile
-		q.items = slices.Delete(q.items, i, i+1)
+		r.next = time.Now().Add(wait)
+		q.items = append(slices.Delete(q.items, i, i+1), r)
 	}
 }
 
-// takeLost returns how many were lost and not logged yet. A Core that floods the
-// sensor with commands must not flood its log, so there is a number only once
-// per interval.
-func (q *results) takeLost() int {
+func (q *results) waiting() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.lost == 0 || !q.told.IsZero() && time.Since(q.told) < lostInterval {
-		return 0
-	}
-	n := q.lost
-	q.lost, q.told = 0, time.Now()
-	return n
+	return len(q.items)
 }
 
-// report sends the results to Core.
-func (s *session) report(ctx context.Context) (time.Duration, error) {
-	start := time.Now()
-	for {
-		if err := s.reportAll(ctx); err != nil {
-			return time.Since(start), err
-		}
-		select {
-		case <-ctx.Done():
-			return time.Since(start), ctx.Err()
-		case <-s.results.added:
-		}
-	}
-}
-
-// reportAll tries each result once. One that Core does not take does not hold
-// up the others, unless Core takes none at the moment.
-func (s *session) reportAll(ctx context.Context) error {
-	var failed error
-	for _, r := range s.results.all() {
-		err := s.reportOne(ctx, r)
-		code := status.Code(err)
-		switch code {
-		case codes.OK:
-			s.results.remove(r)
-			s.notes.ok("results of commands")
-			if n := s.results.takeLost(); n > 0 {
-				s.notes.log.Error("link: results of commands were lost, because too many waited for Core", "lost", n)
+// report sends the results to Core until ctx ends. Each has its own fate, so
+// that one that Core does not take does not hold up the others.
+func (s *session) report(ctx context.Context) {
+	for ctx.Err() == nil {
+		r, wait := s.results.due()
+		if r == nil {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+			case <-s.results.added:
+			case <-t.C:
 			}
-		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition:
-			s.results.remove(r) // another attempt would end the same way
-			s.notes.fail("a result that Core refuses; it is dropped", err)
-		case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unauthenticated, codes.PermissionDenied:
-			return err
-		default:
-			failed = err
+			t.Stop()
+			continue
 		}
+		if r.agentID != s.agentID {
+			s.drop(r, "this sensor has a new identity")
+			continue
+		}
+		s.reportOne(ctx, r)
 	}
-	return failed
 }
 
-func (s *session) reportOne(ctx context.Context, r *synapsev1.ReportCommandResultRequest) error {
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	_, err := s.client.ReportCommandResult(ctx, r)
-	return err
+func (s *session) reportOne(ctx context.Context, r *result) {
+	if r.first.IsZero() {
+		r.first = time.Now()
+	}
+	call, cancel := context.WithTimeout(ctx, resultWait)
+	_, err := s.client.ReportCommandResult(call, r.request)
+	cancel()
+	switch {
+	case err == nil || status.Code(err) == codes.AlreadyExists: // Core has it
+		s.results.remove(r)
+		s.notes.ok("results of commands")
+	case final(err):
+		s.drop(r, explain(err))
+	case !pause(ctx, settle): // the connection is gone, and not the fault of r
+	case time.Since(r.first) > maxTries:
+		s.drop(r, explain(err))
+	default:
+		s.notes.fail("results of commands", err)
+		s.results.later(r, r.delay.next(0, err))
+	}
+}
+
+func (s *session) drop(r *result, reason string) {
+	if s.results.remove(r) {
+		s.loseResult(reason)
+	}
 }

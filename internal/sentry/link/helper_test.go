@@ -1,6 +1,7 @@
 package link
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -42,11 +45,15 @@ type fixture struct {
 	conns []*conn
 	mute  bool // new connections are cut off, see conn
 	next  int  // ID of the next event
+
+	throttled bool         // set before run: the uplink has a rate
+	rate      atomic.Int64 // bytes per second; 0 is no limit
 }
 
 // conn can go silent, like a cable that was pulled.
 type conn struct {
 	net.Conn
+	queue chan []byte // of a slow uplink; nil if it is not slow
 	once  sync.Once
 	muted chan struct{}
 }
@@ -58,7 +65,44 @@ func (c *conn) Write(p []byte) (int, error) {
 	case <-c.muted:
 		return len(p), nil
 	default:
+	}
+	if c.queue == nil {
 		return c.Conn.Write(p)
+	}
+	// The sender does not wait, as with the large buffers of a real system.
+	select {
+	case c.queue <- bytes.Clone(p):
+		return len(p), nil
+	case <-c.muted:
+		return len(p), nil
+	}
+}
+
+func (c *conn) Close() error {
+	c.mute()
+	return c.Conn.Close()
+}
+
+// crawl sends the queue at the given rate, in order.
+func (c *conn) crawl(rate *atomic.Int64) {
+	for {
+		select {
+		case <-c.muted:
+			return
+		case p := <-c.queue:
+			for part := range slices.Chunk(p, 1000) {
+				if r := rate.Load(); r > 0 {
+					select {
+					case <-c.muted: // a goroutine must not outlive the bubble
+						return
+					case <-time.After(time.Duration(len(part)) * time.Second / time.Duration(r)):
+					}
+				}
+				if _, err := c.Conn.Write(part); err != nil {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -67,10 +111,13 @@ func bubble(t *testing.T, f func(*fixture)) {
 	synctest.Test(t, func(t *testing.T) { f(newFixture(t)) })
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return fixtureWith(t, fakecore.Options{}) }
+
+func fixtureWith(t *testing.T, o fakecore.Options) *fixture { //nolint:gocritic // options are passed once
 	f := &fixture{T: t, log: &testenv.LogBuffer{}, stop: func() {}}
 	wire := bufconn.Listen(1 << 20)
-	f.core = fakecore.Start(t, fakecore.Options{Listener: wire})
+	o.Listener = wire
+	f.core = fakecore.Start(t, o)
 	log := slog.New(slog.NewTextHandler(f.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	f.link = &Link{
 		Address: "core.test:1", StateDir: f.private(), Version: "1.2.3", Log: log,
@@ -83,6 +130,10 @@ func newFixture(t *testing.T) *fixture {
 				return nil, err
 			}
 			c := &conn{Conn: raw, muted: make(chan struct{})}
+			if f.throttled {
+				c.queue = make(chan []byte, 10_000)
+				go c.crawl(&f.rate)
+			}
 			if f.mute {
 				c.mute()
 			}
@@ -125,9 +176,15 @@ func (f *fixture) openSpool(dir string) *spool.Spool {
 // enroll puts identity n in place, as enroll.Enroll does.
 func (f *fixture) enroll(n int, agentID string) {
 	f.Helper()
+	f.enrollWith(n, agentID, nil)
+}
+
+// enrollWith changes the certificate before it is signed.
+func (f *fixture) enrollWith(n int, agentID string, change func(*x509.Certificate)) {
+	f.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	f.must(err)
-	cert, err := f.core.Issue(&key.PublicKey, agentID, nil)
+	cert, err := f.core.Issue(&key.PublicKey, agentID, change)
 	f.must(err)
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	f.must(err)
@@ -178,6 +235,29 @@ func (f *fixture) add(n int) {
 			Class: synapsev1.EventClass_EVENT_CLASS_AUTHENTICATION, Severity: synapsev1.Severity_SEVERITY_LOW,
 		}))
 	}
+}
+
+// big stores n events of about 2.1 KB, so that their size limits a batch.
+func (f *fixture) big(n int) {
+	f.Helper()
+	for range n {
+		f.next++
+		f.must(f.link.Spool.Append(&synapsev1.Event{
+			EventId: fmt.Sprint(f.next), Time: timestamppb.Now(), RawExcerpt: strings.Repeat("x", 2100),
+			Class: synapsev1.EventClass_EVENT_CLASS_AUTHENTICATION, Severity: synapsev1.Severity_SEVERITY_LOW,
+		}))
+	}
+}
+
+// logged counts the lines of the log that have text.
+func (f *fixture) logged(text string) int {
+	n := 0
+	for line := range strings.Lines(f.log.String()) {
+		if strings.Contains(line, text) {
+			n++
+		}
+	}
+	return n
 }
 
 // until waits up to an hour of the bubble.

@@ -19,7 +19,15 @@ const (
 	changePoll = 5 * time.Second
 )
 
-var errRenewal = errors.New("the certificate of this sensor expires soon; enroll it again (wt-sentry enroll --force)")
+const (
+	maxSourceName   = 64  // bytes
+	maxSourceReason = 256 // bytes
+)
+
+var (
+	errRenewal  = errors.New("the certificate of this sensor expires soon; enroll it again (wt-sentry enroll --force)")
+	errDisabled = errors.New("Core has disabled this sensor; events stay in the spool")
+)
 
 // heartbeats sends one at once, one per interval, and one when a source starts
 // or stops working.
@@ -48,12 +56,23 @@ func (s *session) heartbeats(ctx context.Context) (time.Duration, error) {
 	}
 }
 
+// sources returns the states in a form that can be sent: a reason can hold a
+// path, which can have any bytes, and protobuf refuses what is not UTF-8.
 func (s *session) sources() []*synapsev1.SourceState {
 	if s.Sources == nil {
 		return nil
 	}
-	return s.Sources()
+	given := s.Sources()
+	states := make([]*synapsev1.SourceState, 0, len(given))
+	for _, src := range given {
+		states = append(states, &synapsev1.SourceState{
+			Name: clean(src.GetName(), maxSourceName), Ok: src.GetOk(), Reason: clean(src.GetReason(), maxSourceReason),
+		})
+	}
+	return states
 }
+
+func clean(s string, limit int) string { return cut(strings.ToValidUTF8(s, "\uFFFD"), limit) }
 
 // stateOf says which sources work. A new reason alone waits for the next
 // heartbeat.
@@ -88,15 +107,13 @@ func (s *session) beat(ctx context.Context, sources []*synapsev1.SourceState) er
 func (s *session) obey(status synapsev1.AgentStatus) {
 	switch status {
 	case synapsev1.AgentStatus_AGENT_STATUS_DISABLED:
-		if s.enabled.set(false) {
-			s.notes.log.Warn("link: Core has disabled this sensor; events stay in the spool")
-		}
+		s.enabled.set(false)
+		s.notes.fail("sending events", errDisabled)
 	case synapsev1.AgentStatus_AGENT_STATUS_OK,
 		synapsev1.AgentStatus_AGENT_STATUS_CONFIG_UPDATE_PENDING,
 		synapsev1.AgentStatus_AGENT_STATUS_CERT_RENEWAL_REQUIRED:
-		if s.enabled.set(true) {
-			s.notes.log.Info("link: Core has enabled this sensor again")
-		}
+		s.enabled.set(true)
+		s.notes.ok("sending events")
 	}
 	switch status {
 	case synapsev1.AgentStatus_AGENT_STATUS_CERT_RENEWAL_REQUIRED:
