@@ -15,15 +15,19 @@ var connections = flag.Int("connections", 1000, "connections per setting of Test
 // TestAuthModel plays whole connections to sshd, with the lines that it writes
 // at LogLevel INFO or VERBOSE for a client that chooses its user name and the
 // ID of its certificate. Every connection gives a failure with the address of
-// the client, and no event has another address.
+// the client, and no event has another address. With lost, 30 % of them end
+// without the last line; then the PID keeps its state, and only a wrong address
+// is an error.
 func TestAuthModel(t *testing.T) {
 	for _, cfg := range []struct {
 		maxAuthTries int
 		verbose      bool
 		pids         int // how soon a PID is used again
+		lost         bool
 	}{
-		{6, false, 60}, {6, true, 60}, {1, false, 60},
-		{1, false, 1 << 30}, {6, false, 1 << 30}, {6, true, 1 << 30}, {1, true, 1 << 30},
+		{6, false, 60, false}, {6, true, 60, false}, {1, false, 60, false},
+		{1, false, 1 << 30, false}, {6, false, 1 << 30, false}, {6, true, 1 << 30, false}, {1, true, 1 << 30, false},
+		{6, false, 60, true}, {6, true, 60, true}, {1, false, 60, true},
 	} {
 		t.Run(fmt.Sprintf("%+v", cfg), func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(3)) //nolint:gosec // repeatable
@@ -31,6 +35,10 @@ func TestAuthModel(t *testing.T) {
 			now := at
 			for c := range *connections {
 				lines, peer, fails := connectionLines(rnd, cfg.maxAuthTries, cfg.verbose)
+				lost := cfg.lost && rnd.Intn(10) < 3
+				if lost {
+					lines = lines[:len(lines)-1]
+				}
 				events, addresses := 0, 0
 				for _, line := range lines {
 					r := sshd(c%cfg.pids+1, line)
@@ -48,7 +56,7 @@ func TestAuthModel(t *testing.T) {
 						t.Fatalf("connection %d: address %s, peer %s\n%.200s", c, ip, peer, line)
 					}
 				}
-				if addresses == 0 || events > fails+2 {
+				if addresses == 0 && !lost || events > fails+2 {
 					t.Fatalf("connection %d: %d events for %d failures, %d with the address\n%s", c, events, fails, addresses, strings.Join(lines, "\n"))
 				}
 				now = now.Add(time.Millisecond)

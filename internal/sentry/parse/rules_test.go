@@ -79,6 +79,10 @@ func publickey(user, addr string) string {
 	return "Failed publickey for " + user + " from " + addr + " port 4711 ssh2: ED25519 SHA256:AbCd"
 }
 
+func connectionFrom(addr string) string {
+	return "Connection from " + addr + " port 4711 on 192.0.2.1 port 22"
+}
+
 func closedBy(user, addr string) string {
 	return "Connection closed by authenticating user " + user + " " + addr + " port 4711 [preauth]"
 }
@@ -125,17 +129,24 @@ func TestAuthCut(t *testing.T) {
 func TestAuthPeer(t *testing.T) {
 	run(t, map[string][]step2{
 		"filled": {
-			{pid: 7, text: password("root", peer1), want: "FAIL " + peer1},
+			{pid: 7, text: connectionFrom(peer1), want: "-"},
 			{pid: 7, text: cert("Failed", "root", peer1), want: "FAIL " + peer1},
 			{pid: 7, text: cert("Accepted", "root", peer1), want: "SUCC " + peer1},
 			{pid: 7, text: cert("Failed", "root", peer1), want: "FAIL ?"}, // forgotten
 		},
-		"only for the same user": {
+		// The password can belong to an earlier connection of the same PID.
+		"not for a user who exists": {
 			{pid: 7, text: password("root", peer1), want: "FAIL " + peer1},
-			{pid: 7, text: cert("Accepted", "alice", peer1), want: "SUCC ?"},
+			{pid: 7, text: cert("Failed", "root", peer2), want: "FAIL ?"},
+			{pid: 7, text: cert("Accepted", "root", peer2), want: "SUCC ?"},
+		},
+		"only for the same unknown user": {
+			{pid: 7, text: "Invalid user a from " + peer1 + " port 4711", want: "FAIL " + peer1},
+			{pid: 7, text: "Failed password for invalid user b from " + peer1 + " port 47", want: "-"},
+			{pid: 7, text: "Failed password for invalid user c from " + peer1 + " port 47", want: "FAIL ?"},
 		},
 		"only for 10 minutes": {
-			{pid: 7, text: password("root", peer1), want: "FAIL " + peer1},
+			{pid: 7, text: connectionFrom(peer1), want: "-"},
 			{after: 10 * time.Minute, pid: 7, text: cert("Failed", "root", peer1), want: "FAIL " + peer1},
 			{after: 20*time.Minute + time.Second, pid: 7, text: cert("Failed", "root", peer1), want: "FAIL ?"},
 		},
@@ -215,7 +226,12 @@ func TestAuthForged(t *testing.T) {
 			{pid: 8, forged: true, text: end, want: "FAIL " + peer1},
 			{pid: 8, text: end, want: "FAIL " + peer1},
 		},
+		"late address in a forged end": {
+			{pid: 9, text: cert("Failed", "root", peer1), want: "FAIL ?"},
+			{pid: 9, forged: true, text: end, want: "FAIL " + peer1},
+		},
 		"forged end of a real connection": {
+			{pid: 9, text: connectionFrom(peer1), want: "-"},
 			{pid: 9, text: pw, want: "FAIL " + peer1},
 			{pid: 9, forged: true, text: end, want: "-"}, // explained
 			{pid: 9, forged: true, text: closedBy("root", peer2), want: "FAIL " + peer2},
