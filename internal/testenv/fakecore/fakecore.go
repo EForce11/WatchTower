@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -38,6 +39,8 @@ type Options struct {
 	Answer func(*synapsev1.EnrollAgentRequest, *synapsev1.EnrollAgentResponse) error
 	// Listener replaces the one on 127.0.0.1, for tests without a network.
 	Listener net.Listener
+	// MaxStreams limits the streams of one connection; 0 means no limit.
+	MaxStreams uint32
 }
 
 // Core is a running fake Core. Its methods may be called from any goroutine.
@@ -52,6 +55,8 @@ type Core struct {
 	noAck       bool
 	acks        func(uint64) []uint64
 	hooks       map[string]func(context.Context) error // by method
+	refuse      func(any) error
+	clock       func() time.Time
 	status      synapsev1.AgentStatus
 	tokens      map[string]bool // not used yet
 	agents      int
@@ -83,7 +88,12 @@ func Start(t testing.TB, o Options) *Core {
 		}
 	}
 	c.listener = &listener{Listener: l, conns: map[net.Conn]bool{}}
+	streams := o.MaxStreams
+	if streams == 0 {
+		streams = math.MaxUint32
+	}
 	s := grpc.NewServer(
+		grpc.MaxConcurrentStreams(streams),
 		grpc.WaitForHandlers(true), // nothing of it runs after the test
 		grpc.Creds(credentials.NewTLS(c.tlsConfig(t))),
 		// Without this, gRPC cuts a client whose keepalive pings come more often
@@ -91,6 +101,9 @@ func Start(t testing.TB, o Options) *Core {
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, i *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 			if err := c.admit(ctx, i.FullMethod); err != nil {
+				return nil, err
+			}
+			if err := c.judge(req); err != nil {
 				return nil, err
 			}
 			return h(ctx, req)
@@ -129,6 +142,7 @@ func (c *Core) tlsConfig(t testing.TB) *tls.Config {
 		Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}},
 		ClientAuth:   tls.VerifyClientCertIfGiven, // admit requires it
 		ClientCAs:    agents,
+		Time:         c.now,
 		MaxVersion:   c.o.MaxTLSVersion,
 	}
 }
@@ -150,6 +164,16 @@ func (c *Core) admit(ctx context.Context, fullMethod string) error {
 		return hook(ctx)
 	}
 	return nil
+}
+
+func (c *Core) judge(req any) error {
+	c.mu.Lock()
+	refuse := c.refuse
+	c.mu.Unlock()
+	if refuse == nil {
+		return nil
+	}
+	return refuse(req)
 }
 
 // agentOf returns the agent ID in the client certificate of the call.
@@ -212,6 +236,31 @@ func (c *Core) Hook(method string, f func(context.Context) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.hooks[method] = f
+}
+
+// Refuse has f look at each request that is no stream. Its error is the answer.
+// nil removes it.
+func (c *Core) Refuse(f func(req any) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refuse = f
+}
+
+// Clock replaces the clock that certificates of agents are checked with. nil
+// gives the real one again.
+func (c *Core) Clock(f func() time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clock = f
+}
+
+func (c *Core) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.clock == nil {
+		return time.Now()
+	}
+	return c.clock()
 }
 
 // SetStatus sets the status that heartbeats are answered with.
