@@ -208,11 +208,11 @@ func checkRules(rules []Rule, mapping map[string]string) error {
 	bad := func(r *Rule, format string, a ...any) {
 		errs = append(errs, fmt.Errorf("%s: %q: %s", r.Path, r.Title, fmt.Sprintf(format, a...)))
 	}
-	referenced := referencedIDs(rules)
+	references := referencesTo(rules)
 	byID := map[string]*Rule{}
 	for i := range rules {
 		r := &rules[i]
-		if err := r.checkGenerate(referenced[r.ID]); err != nil {
+		if err := r.checkGenerate(references[r.ID] != nil); err != nil {
 			bad(r, "custom.generate: %v", err)
 		}
 		if !uuidRE.MatchString(r.ID) {
@@ -252,12 +252,12 @@ func checkRules(rules []Rule, mapping map[string]string) error {
 	return errors.Join(errs...)
 }
 
-// referencedIDs returns the IDs of the rules that a correlation references.
-func referencedIDs(rules []Rule) map[string]bool {
-	out := map[string]bool{}
+// referencesTo returns the correlations that reference a rule, by its ID.
+func referencesTo(rules []Rule) map[string][]*Rule {
+	out := map[string][]*Rule{}
 	for i := range rules {
 		for _, id := range rules[i].Correlates {
-			out[id] = true
+			out[id] = append(out[id], &rules[i])
 		}
 	}
 	return out

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io/fs"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,7 +41,8 @@ type activeRule struct {
 	corr   *correlator // of a correlation
 }
 
-// Inactive is a rule that cannot work on this machine.
+// Inactive is a rule that cannot work on this machine, or that only feeds
+// correlations of which none works here.
 type Inactive struct{ Title, Reason string }
 
 // Finding is what a rule found.
@@ -64,8 +67,8 @@ type Finding struct {
 }
 
 // Compile loads and checks all rules below fsys. The engine has the rules of the
-// scope agent that can work on the tier; the others of that scope are returned
-// with the reason.
+// scope agent that can work on the tier and have an effect there; the others of
+// that scope are returned with the reason.
 func Compile(fsys fs.FS, tier synapsev1.CollectorTier) (*Engine, []Inactive, error) {
 	rules, mapping, err := load(fsys)
 	if err != nil {
@@ -102,21 +105,19 @@ func newEngine(rules []Rule, mapping map[string]string, tier synapsev1.Collector
 		groups:    map[groupKey]*group{},
 		seen:      map[uint64]int{},
 	}
-	referenced := referencedIDs(rules)
+	references := referencesTo(rules)
+	reasons := missing(ordered, references, tier, withCore)
 	var inactive []Inactive
-	reasons := map[string]string{} // of the inactive rules, by ID
-	index := map[string]int{}      // of the active rules, by ID
+	index := map[string]int{} // of the active rules, by ID
 	slots := map[string]int{}
 	for _, r := range ordered {
-		if r.Scope == scopeCore && !withCore {
+		if reason := reasons[r.ID]; reason != "" {
+			if r.Scope == scopeAgent || withCore {
+				inactive = append(inactive, Inactive{Title: r.Title, Reason: reason})
+			}
 			continue
 		}
-		if reason := r.inactive(tier, reasons); reason != "" {
-			reasons[r.ID] = reason
-			inactive = append(inactive, Inactive{Title: r.Title, Reason: reason})
-			continue
-		}
-		a := &activeRule{Rule: r, silent: referenced[r.ID] && (r.generate == nil || !*r.generate)}
+		a := &activeRule{Rule: r, silent: r.isSilent(references[r.ID])}
 		if r.detection != nil {
 			e.setSlots(r.detection, mapping, slots)
 		} else {
@@ -143,6 +144,41 @@ func (e *Engine) setSlots(d *detection, mapping map[string]string, slots map[str
 		}
 		f.slot = slot
 	}
+}
+
+// missing returns why rules are not in the engine, by their ID. ordered has what a
+// correlation references before it.
+func missing(ordered []*Rule, references map[string][]*Rule, tier synapsev1.CollectorTier, withCore bool) map[string]string {
+	reasons := map[string]string{}
+	for _, r := range ordered {
+		if r.Scope == scopeCore && !withCore {
+			reasons[r.ID] = "has the scope core"
+		} else if reason := r.inactive(tier, reasons); reason != "" {
+			reasons[r.ID] = reason
+		}
+	}
+	// A silent rule without a correlation that works would say nothing, and
+	// nobody would know.
+	for _, r := range slices.Backward(ordered) {
+		if reasons[r.ID] != "" || !r.isSilent(references[r.ID]) {
+			continue
+		}
+		var why []string
+		for _, c := range references[r.ID] {
+			if reasons[c.ID] != "" {
+				why = append(why, fmt.Sprintf("%q %s", c.Title, reasons[c.ID]))
+			}
+		}
+		if len(why) == len(references[r.ID]) {
+			reasons[r.ID] = "gives no finding of its own, and no correlation that references it works here: " + strings.Join(why, "; ")
+		}
+	}
+	return reasons
+}
+
+// isSilent reports whether the rule gives no finding of its own.
+func (r *Rule) isSilent(references []*Rule) bool {
+	return len(references) > 0 && (r.generate == nil || !*r.generate)
 }
 
 // inactive returns why a rule cannot work, or "".

@@ -2,6 +2,7 @@ package rules
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -271,21 +272,62 @@ func TestInactive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(inactive) != 3 {
+		if len(inactive) != 4 {
 			t.Fatalf("inactive: %v", inactive)
 		}
-		for i, title := range []string{"D1", "C2", "C3"} {
+		// D4 is a building block of C2 only.
+		for i, title := range []string{"D1", "D4", "C2", "C3"} {
 			if inactive[i].Title != title || !strings.Contains(inactive[i].Reason, "process_exec") {
 				t.Errorf("%+v", inactive[i])
 			}
 		}
-		// D4 stays a building block, also if what uses it is inactive.
 		if got := (&feed{e: e}).at(0, failure("i")); got != "D5" {
 			t.Errorf("got %q", got)
 		}
 	}
 	if got := (&feed{e: mustCompile(t, texts...)}).at(0, failure("i")); got != "D5 C3" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A detection that only feeds correlations says nothing without them, and that
+// must be seen.
+func TestInactiveWithoutItsCorrelations(t *testing.T) {
+	const (
+		body   = "type: event_count, group-by: [src.ip], timespan: 60s, condition: { gte: 1 }"
+		needs  = "custom: { requires: [process_exec] }\n"
+		core   = "custom: { scope: core }\n"
+		silent = "custom: { generate: false }\n"
+		loud   = "custom: { generate: true }\n"
+	)
+	for _, tc := range []struct {
+		name     string
+		rules    []string
+		inactive []string // titles
+		reason   string   // of the first
+		found    string
+	}{
+		{"inactive", []string{service(1, "failure"), corr(2, body, 1) + needs}, []string{"D1", "C2"}, `"C2" requires process_exec`, ""},
+		{"of Core", []string{service(1, "failure"), corr(2, body, 1) + core}, []string{"D1"}, `"C2" has the scope core`, ""},
+		{"both", []string{service(1, "failure"), corr(2, body, 1) + core, corr(3, body, 1) + needs}, []string{"D1", "C3"}, `"C2" has the scope core; "C3" requires`, ""},
+		{"one works", []string{service(1, "failure"), corr(2, body, 1) + core, corr(3, body, 1)}, nil, "", "C3"},
+		{"gives findings of its own", []string{service(1, "failure") + loud, corr(2, body, 1) + needs}, []string{"C2"}, "process_exec", "D1"},
+		{"over a silent correlation", []string{service(1, "failure"), corr(2, body, 1) + silent, corr(3, body, 2) + core}, []string{"D1", "C2"}, `"C2" gives no finding`, ""},
+	} {
+		e, inactive, err := Compile(rulesFS(tc.rules...), tierC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, i := range inactive {
+			got = append(got, i.Title)
+		}
+		if !slices.Equal(got, tc.inactive) || got != nil && !strings.Contains(inactive[0].Reason, tc.reason) {
+			t.Errorf("%s: %q", tc.name, inactive)
+		}
+		if got := (&feed{e: e}).at(0, failure("i")); got != tc.found {
+			t.Errorf("%s: found %q, want %q", tc.name, got, tc.found)
+		}
 	}
 }
 

@@ -110,7 +110,7 @@ for values with `?`. The pack may have 4 expressions (a test checks it), and
 | Key below `custom` | Meaning |
 |---|---|
 | `scope` | `agent` (default) or `core`. Rules of Core are checked, but not loaded by the agent, and rules of the agent cannot reference them |
-| `requires` | list of what the rule needs. `process_exec`: Tier A or B. Elsewhere the rule is inactive, and so is a correlation that references it |
+| `requires` | list of what the rule needs. `process_exec`: Tier A or B. Elsewhere the rule is inactive, and so is a correlation that references it. A rule without findings of its own is inactive too if no correlation that references it works on the machine, for example because all have the scope `core` |
 | `generate` | only for a rule that a correlation references. `true`: it gives findings of its own; `false`: it does not, which is the default for a detection |
 | `response` | recommendation to Core: `{ action: BAN_TEMP, ttl: 900s }` (at most 7 days) or `RATE_LIMIT` (at most 15 minutes) |
 
