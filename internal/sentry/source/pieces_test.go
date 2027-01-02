@@ -1,9 +1,13 @@
 package source
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // seen is what the pieces say about a sequence of entries: "-" dropped, "c" the
@@ -143,5 +147,63 @@ func TestCutRecord(t *testing.T) {
 	r, _ := recordOf(fields("_COMM", "conmon", "MESSAGE", "line\n"))
 	if r.Text != "line" {
 		t.Errorf("text %q", r.Text)
+	}
+}
+
+// fed runs a Journald on these entries, and returns the texts of its records.
+func fed(t *testing.T, saved *Positions, entries ...map[string][]byte) []string {
+	t.Helper()
+	s := &sink{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &Journald{
+		Positions: saved, Log: slog.New(slog.DiscardHandler),
+		boot: func() string { return "" },
+		read: func(_ context.Context, _ []string, _ time.Duration, handle func(map[string][]byte) error) (ending, error) {
+			for i, f := range entries {
+				f["__CURSOR"] = []byte(fakeCursor(i + 1))
+				f["__REALTIME_TIMESTAMP"] = fmt.Appendf(nil, "%d", (t0+int64(i)+1)*1_000_000)
+				if err := handle(f); err != nil {
+					return ending{}, err
+				}
+			}
+			cancel()
+			return ending{}, ctx.Err()
+		},
+	}
+	_ = j.Run(ctx, s)
+	return s.lines()
+}
+
+func entry(f map[string][]byte, text string) map[string][]byte {
+	f["MESSAGE"] = []byte("line " + text)
+	return f
+}
+
+func TestJournaldForgetsAtAGap(t *testing.T) {
+	got := fed(t, &Positions{},
+		entry(conmon("a", "6", false), "uncertain"),
+		entry(conmon("a", "6", false), "one"),
+		// journald says that it dropped entries.
+		entry(fields("_TRANSPORT", "driver", "_UID", "0", "_COMM", "systemd-journal"), "x"),
+		fields("_TRANSPORT", "driver", "_UID", "0", "_COMM", "systemd-journal", "MESSAGE", "Suppressed 5 messages from a.service"),
+		entry(conmon("a", "6", false), "after the gap"),
+		entry(conmon("a", "6", false), "two"),
+	)
+	if want := []string{"one", "x", "Suppressed 5 messages from a.service", "two"}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// The entry of the saved position was passed on before the restart. If it was
+// broken, the next one is its rest.
+func TestJournaldReadsTheEntryOfThePosition(t *testing.T) {
+	got := fed(t, savedAt(t, fakeCursor(1)),
+		entry(stream("s", "line-max"), "broken"),
+		entry(stream("s", ""), "the rest"),
+		entry(stream("s", ""), "next"),
+	)
+	if want := []string{"next"}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
