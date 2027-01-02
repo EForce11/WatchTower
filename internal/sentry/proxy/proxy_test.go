@@ -102,10 +102,12 @@ func TestResolve(t *testing.T) {
 		{name: "Worker behind Cloudflare and nginx", peer: nginx, header: forged + ", " + worker + ", " + edge, src: unknown},
 		{name: "client in the ranges", peer: edge, header: forged + ", " + within, src: unknown},
 		{name: "listed hop between", peer: edge, header: forged + ", " + within + ", 172.18.0.3", src: unknown},
+		{name: "Worker through a tunnel with preset", peer: "127.0.0.1", header: forged + ", " + worker, src: unknown},
+		{name: "Worker direct", peer: worker, header: forged},
 		// A tunnel client is listed and no address of Cloudflare's servers is
-		// in the chain, so the preset takes the Worker for one. The preset is
-		// not for tunnels (architecture.md, §9).
-		{name: "Worker through a tunnel with preset", peer: "127.0.0.1", header: forged + ", " + worker, src: forged},
+		// in the chain, so the preset takes another client in the ranges for
+		// one. The preset is not for tunnels (architecture.md, §9).
+		{name: "client in the ranges through a tunnel with preset", peer: "127.0.0.1", header: forged + ", " + within, src: forged},
 		{name: "Worker through a tunnel", peer: "127.0.0.1", header: forged + ", " + worker, src: worker, noCloudflare: true},
 		{name: "listed range of Cloudflare", peer: edge, header: client + ", " + within + ", " + within, src: client,
 			trustedInAlso: "104.16.0.0/16"},
