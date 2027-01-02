@@ -59,9 +59,11 @@ journalctl does not say when something is missing, so Sentry checks it:
 - `auth.log` and `secure` are read only if journald is not available. Their events carry `attrs.source_trust=forgeable`, `doctor` warns about it, and Core must not ban on them alone (input for v0.7).
 - Web server logs: autodetected default paths of nginx, Apache and Caddy, plus paths from the configuration (for example the log folder of Nginx Proxy Manager).
 - The tail follows a file across rename, create and copy-truncate, stores inode, offset and a short hash of the bytes before it, and opens with `O_NOFOLLOW|O_NONBLOCK`; only regular files are read. In the path of a container log no part may be a symbolic link.
-- After a rename, the old file is still read until the next rotation, for 1 hour at most. Uncompressed rotated files in between are read too; a compressed one that was not read is a gap.
-- More than 1 GiB behind the end of a file is skipped, and a rotated file that is not finished after 10 minutes is given up; both are gaps.
-- Not seen: lines written to a file after it was given up; a rotated file that was removed or renamed away from the name of the log before it was read; a file refilled so that the bytes before the offset are the same.
+- After a rename, the old file is still read until the next rotation, for 1 hour at most. Uncompressed rotated files in between are read too. A compressed one that was not seen being read is a gap, also if it may have been read before a restart.
+- A rotated file has the name of the log plus a number, a date or `old`, after the name or before its extension, and optionally a compression ending. Numbers and dates in the names give the order, else the time of change.
+- More than 1 GiB behind the end of a file is skipped, and a rotated file that is not finished after 10 minutes of reading is given up; both are gaps.
+- Not seen: lines written to a file after it was given up; a rotated file that was removed or renamed to another form of name before it was read; a file refilled so that the bytes before the offset are the same.
+- A file with such a name that somebody else made is read as a rotated one, unless it is a copy of the file read just before. If the file of the saved position is lost, rotated files that were read before may be read again; there is a gap then.
 - A line is at most 16 KiB. The rest is discarded up to the next newline and counted.
 
 ### 3.3 Container logs
